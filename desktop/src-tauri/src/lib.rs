@@ -1,14 +1,33 @@
+use std::io::Write;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, RunEvent};
+use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
-const SERVER_BASE_URL: &str = "http://127.0.0.1:8000";
-const API_V1_URL: &str = "http://127.0.0.1:8000/v1";
+const DEFAULT_PORT: u16 = 8000;
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+fn log_desktop_error(msg: &str) {
+    eprintln!("{}", msg);
+    let log_path = std::env::temp_dir().join("tendou-studio.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(file, "[{}] {}", ts, msg);
+    }
+}
 
 #[cfg(windows)]
 struct WinJobGuard {
@@ -32,13 +51,48 @@ impl Drop for WinJobGuard {
 
 struct ManagedBackend {
     child: Option<Child>,
+    port: u16,
+    base_url: String,
+    api_v1_url: String,
     #[cfg(windows)]
     _win_job: Option<WinJobGuard>,
 }
 
 struct BackendState(Mutex<ManagedBackend>);
 
-fn is_server_healthy() -> bool {
+#[tauri::command]
+fn get_backend_url(state: tauri::State<'_, BackendState>) -> String {
+    state
+        .0
+        .lock()
+        .map(|g| g.base_url.clone())
+        .unwrap_or_else(|_| format!("http://127.0.0.1:{}", DEFAULT_PORT))
+}
+
+fn resolve_preferred_port() -> u16 {
+    std::env::var("TENDOU_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_PORT)
+}
+
+fn allocate_backend_port(preferred: u16) -> u16 {
+    if let Ok(listener) = TcpListener::bind(("127.0.0.1", preferred)) {
+        drop(listener);
+        return preferred;
+    }
+    if let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) {
+        if let Ok(addr) = listener.local_addr() {
+            let port = addr.port();
+            drop(listener);
+            return port;
+        }
+    }
+    preferred
+}
+
+fn is_server_healthy(base_url: &str) -> bool {
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(800))
         .build()
@@ -47,7 +101,7 @@ fn is_server_healthy() -> bool {
         Err(_) => return false,
     };
     client
-        .get(format!("{}/health", SERVER_BASE_URL))
+        .get(format!("{}/health", base_url))
         .send()
         .map(|r| r.status().is_success())
         .unwrap_or(false)
@@ -68,6 +122,25 @@ fn find_project_root() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             candidates.push(parent.to_path_buf());
+            candidates.push(parent.join("resources"));
+            if let Some(grandparent) = parent.parent() {
+                candidates.push(grandparent.join("share").join("tendou-launcher"));
+                candidates.push(grandparent.join("lib").join("tendou-studio"));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            candidates.push(PathBuf::from(&home).join(".local/share/tendou-launcher"));
+            candidates.push(PathBuf::from(&home).join("tendou-launcher"));
+        }
+        candidates.push(PathBuf::from("/opt/tendou-launcher"));
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(local_app).join("TendouLauncher"));
         }
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -149,33 +222,47 @@ fn attach_child_to_kill_on_close_job(child: &Child) -> Option<WinJobGuard> {
 }
 
 fn spawn_backend_if_needed() -> ManagedBackend {
-    if is_server_healthy() {
+    let preferred_port = resolve_preferred_port();
+    let preferred_base = format!("http://127.0.0.1:{}", preferred_port);
+    if is_server_healthy(&preferred_base) {
         return ManagedBackend {
             child: None,
+            port: preferred_port,
+            api_v1_url: format!("{}/v1", preferred_base),
+            base_url: preferred_base,
             #[cfg(windows)]
             _win_job: None,
         };
     }
 
     let Some(root) = find_project_root() else {
-        eprintln!("[Tendou Studio] Could not locate atlas_server.py; waiting for external server.");
+        log_desktop_error("[Tendou Studio] Could not locate atlas_server.py; waiting for external server.");
         return ManagedBackend {
             child: None,
+            port: preferred_port,
+            api_v1_url: format!("{}/v1", preferred_base),
+            base_url: preferred_base,
             #[cfg(windows)]
             _win_job: None,
         };
     };
+
+    let port = allocate_backend_port(preferred_port);
+    let base_url = format!("http://127.0.0.1:{}", port);
+    let api_v1_url = format!("{}/v1", base_url);
 
     let py = resolve_python_executable(&root);
     let server_script = root.join("atlas_server.py");
 
     let mut cmd = Command::new(&py);
     cmd.current_dir(&root)
+        .env_remove("__EGL_VENDOR_LIBRARY_FILENAMES")
+        .env_remove("WEBKIT_DISABLE_DMABUF_RENDERER")
         .arg(&server_script)
         .arg("--host")
         .arg("127.0.0.1")
         .arg("--port")
-        .arg("8000")
+        .arg(port.to_string())
         .arg("--no-auto-start-engine")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -184,7 +271,28 @@ fn spawn_backend_if_needed() -> ManagedBackend {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        #[cfg(target_os = "linux")]
+        let parent_pid = unsafe { libc::getpid() };
         cmd.process_group(0);
+        #[cfg(target_os = "linux")]
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGTERM as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::raise(libc::SIGTERM);
+                }
+                Ok(())
+            });
+        }
     }
 
     #[cfg(windows)]
@@ -200,21 +308,30 @@ fn spawn_backend_if_needed() -> ManagedBackend {
             let win_job = attach_child_to_kill_on_close_job(&child);
             // Wait briefly (up to ~2.5s) for FastAPI /health so WebView opens connected without an initial error flash
             for _ in 0..17 {
-                if is_server_healthy() {
+                if is_server_healthy(&base_url) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(150));
             }
             ManagedBackend {
                 child: Some(child),
+                port,
+                base_url,
+                api_v1_url,
                 #[cfg(windows)]
                 _win_job: win_job,
             }
         }
         Err(err) => {
-            eprintln!("[Tendou Studio] Failed to spawn backend via {:?}: {}", py, err);
+            log_desktop_error(&format!(
+                "[Tendou Studio] Failed to spawn backend via {:?} on port {}: {}",
+                py, port, err
+            ));
             ManagedBackend {
                 child: None,
+                port,
+                base_url,
+                api_v1_url,
                 #[cfg(windows)]
                 _win_job: None,
             }
@@ -224,62 +341,102 @@ fn spawn_backend_if_needed() -> ManagedBackend {
 
 fn shutdown_managed_backend(app: &AppHandle) {
     if let Some(state) = app.try_state::<BackendState>() {
-        if let Ok(mut guard) = state.0.lock() {
-            if let Some(mut child) = guard.child.take() {
-                // Request graceful VRAM release via Studio API first
-                if let Ok(client) = reqwest::blocking::Client::builder()
-                    .timeout(Duration::from_secs(2))
-                    .build()
-                {
-                    let _ = client
-                        .post(format!("{}/api/ui/engine/stop", SERVER_BASE_URL))
-                        .send();
-                }
-
-                #[cfg(unix)]
-                {
-                    let pid = child.id() as libc::pid_t;
-                    unsafe {
-                        libc::kill(-pid, libc::SIGTERM);
-                    }
-                    let mut exited = false;
-                    for _ in 0..15 {
-                        if matches!(child.try_wait(), Ok(Some(_))) {
-                            exited = true;
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    if !exited {
-                        unsafe {
-                            libc::kill(-pid, libc::SIGKILL);
-                        }
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                }
-
+        let (base_url, child_opt) = match state.0.lock() {
+            Ok(mut guard) => {
                 #[cfg(windows)]
                 {
+                    // Take child first; WinJobGuard drops after grace period below
+                }
+                (guard.base_url.clone(), guard.child.take())
+            }
+            Err(_) => return,
+        };
+
+        if let Some(mut child) = child_opt {
+            // Request graceful VRAM release via Studio API first
+            if let Ok(client) = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(4))
+                .build()
+            {
+                let _ = client
+                    .post(format!("{}/api/ui/engine/stop", base_url))
+                    .send();
+            }
+
+            #[cfg(unix)]
+            {
+                let pid = child.id() as libc::pid_t;
+                unsafe {
+                    libc::kill(-pid, libc::SIGTERM);
+                }
+                let mut exited = false;
+                for _ in 0..90 {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if !exited {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
-                    guard._win_job = None; // Drops Win32 Job Object -> guarantees zero zombies
+                }
+            }
+
+            #[cfg(windows)]
+            {
+                let mut exited = false;
+                for _ in 0..20 {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if !exited {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                if let Ok(mut guard) = state.0.lock() {
+                    guard._win_job = None;
                 }
             }
         }
     }
 }
 
+fn initiate_graceful_exit(app: &AppHandle) {
+    if SHUTTING_DOWN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.eval("window.dispatchEvent(new CustomEvent('tendou-app-closing'));");
+        let _ = win.hide();
+    }
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        shutdown_managed_backend(&app_handle);
+        app_handle.exit(0);
+    });
+}
+
 fn copy_text_to_clipboard(text: &str) {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
         if let Ok(mut proc) = Command::new("cmd")
             .args(["/C", "clip"])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
         {
             if let Some(mut stdin) = proc.stdin.take() {
-                use std::io::Write;
                 let _ = stdin.write_all(text.as_bytes());
             }
             let _ = proc.wait();
@@ -292,9 +449,14 @@ fn copy_text_to_clipboard(text: &str) {
             ("xclip", &["-selection", "clipboard"][..]),
             ("xsel", &["--clipboard", "--input"][..]),
         ] {
-            if let Ok(mut proc) = Command::new(bin).args(args).stdin(Stdio::piped()).spawn() {
+            if let Ok(mut proc) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
                 if let Some(mut stdin) = proc.stdin.take() {
-                    use std::io::Write;
                     let _ = stdin.write_all(text.as_bytes());
                 }
                 if proc.wait().map(|s| s.success()).unwrap_or(false) {
@@ -316,18 +478,43 @@ fn show_main_window(app: &AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let managed = spawn_backend_if_needed();
+    let backend_port = managed.port;
+    let backend_base_url = managed.base_url.clone();
+    let backend_api_v1_url = managed.api_v1_url.clone();
+    let base_url_json =
+        serde_json::to_string(&backend_base_url).unwrap_or_else(|_| "\"http://127.0.0.1:8000\"".to_string());
+    let init_script = format!(
+        "if (window.__TENDOU_API_BASE__ !== {0}) {{ window.__TENDOU_API_BASE__ = {0}; window.dispatchEvent(new CustomEvent('tendou-api-base', {{ detail: {0} }})); }}",
+        base_url_json
+    );
+    let page_load_script = init_script.clone();
+    let setup_base_url = backend_base_url.clone();
+    let setup_api_v1_url = backend_api_v1_url.clone();
+    let setup_init_script = init_script;
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_opener::init())
         .manage(BackendState(Mutex::new(managed)))
-        .setup(|app| {
+        .invoke_handler(tauri::generate_handler![get_backend_url])
+        .on_page_load(move |webview, _payload| {
+            let _ = webview.eval(page_load_script.as_str());
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if !SHUTTING_DOWN.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    initiate_graceful_exit(window.app_handle());
+                }
+            }
+        })
+        .setup(move |app| {
             let open_item = MenuItem::with_id(app, "open", "Open Tendou Studio", true, None::<&str>)?;
             let restart_item = MenuItem::with_id(app, "restart", "Restart Engine", true, None::<&str>)?;
             let copy_item = MenuItem::with_id(
                 app,
                 "copy_url",
-                format!("Copy API URL ({})", API_V1_URL),
+                format!("Copy API URL ({})", setup_api_v1_url),
                 true,
                 None::<&str>,
             )?;
@@ -336,29 +523,34 @@ pub fn run() {
 
             let tray_menu = Menu::with_items(app, &[&open_item, &restart_item, &copy_item, &sep, &quit_item])?;
 
+            let restart_base_url = setup_base_url.clone();
+            let copy_api_url = setup_api_v1_url.clone();
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
-                .tooltip("Tendou Studio v0.16.3 — Hybrid MoE Inference Engine (127.0.0.1:8000)")
-                .on_menu_event(|app, event| match event.id.as_ref() {
+                .tooltip(format!(
+                    "Tendou Studio v0.17.1 — Hybrid MoE Inference Engine (127.0.0.1:{})",
+                    backend_port
+                ))
+                .on_menu_event(move |app, event| match event.id.as_ref() {
                     "open" => show_main_window(app),
                     "restart" => {
-                        std::thread::spawn(|| {
+                        let url = format!("{}/api/ui/engine/restart", restart_base_url);
+                        std::thread::spawn(move || {
                             if let Ok(client) = reqwest::blocking::Client::builder()
                                 .timeout(Duration::from_secs(30))
                                 .build()
                             {
                                 let _ = client
-                                    .post(format!("{}/api/ui/engine/restart", SERVER_BASE_URL))
+                                    .post(url)
                                     .header("Content-Type", "application/json")
                                     .body("{}")
                                     .send();
                             }
                         });
                     }
-                    "copy_url" => copy_text_to_clipboard(API_V1_URL),
+                    "copy_url" => copy_text_to_clipboard(&copy_api_url),
                     "quit" => {
-                        shutdown_managed_backend(app);
-                        app.exit(0);
+                        initiate_graceful_exit(app);
                     }
                     _ => {}
                 })
@@ -373,6 +565,12 @@ pub fn run() {
                     }
                 });
 
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.eval(setup_init_script.as_str());
+                if let Some(icon) = app.default_window_icon() {
+                    let _ = win.set_icon(icon.clone());
+                }
+            }
             if let Some(icon) = app.default_window_icon() {
                 tray_builder = tray_builder.icon(icon.clone());
             }

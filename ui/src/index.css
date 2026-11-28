@@ -32,6 +32,12 @@
     --td-red-soft: rgba(255, 69, 58, 0.12);
     --td-code-bg: #0c0c0f;
     --td-user-bubble: #232329;
+    --td-syn-kw: #c792ea;
+    --td-syn-str: #a5e887;
+    --td-syn-num: #f78c6c;
+    --td-syn-com: #6c7086;
+    --td-syn-fn: #82aaff;
+    --td-syn-type: #ffcb6b;
     --td-shadow-card: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 12px 32px rgba(0, 0, 0, 0.32);
     --td-shadow-float: 0 1px 0 rgba(255, 255, 255, 0.06) inset, 0 20px 50px rgba(0, 0, 0, 0.48);
   }
@@ -66,6 +72,12 @@
     --td-red-soft: rgba(215, 0, 21, 0.1);
     --td-code-bg: #f3f3f6;
     --td-user-bubble: #e8e8ed;
+    --td-syn-kw: #7c3aed;
+    --td-syn-str: #15803d;
+    --td-syn-num: #c2410c;
+    --td-syn-com: #6b7280;
+    --td-syn-fn: #0369a1;
+    --td-syn-type: #a16207;
     --td-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.04);
     --td-shadow-float: 0 2px 6px rgba(0, 0, 0, 0.05), 0 18px 40px rgba(0, 0, 0, 0.08);
   }
@@ -208,4 +220,53 @@ input[type='range'] {
 
 .td-stream-cursor {
   animation: td-cursor 0.9s ease-in-out infinite;
+}
+
+/* Editorial Markdown & KaTeX Math Rendering */
+.td-markdown {
+  color: var(--td-ink);
+  font-size: 14.5px;
+  line-height: 1.72;
+  word-break: break-word;
+}
+
+.td-markdown > *:first-child {
+  margin-top: 0 !important;
+}
+
+.td-markdown > *:last-child {
+  margin-bottom: 0 !important;
+}
+
+.td-markdown .katex {
+  font-size: 1.04em;
+  color: var(--td-ink);
+}
+
+.td-math-display {
+  margin: 0.9rem 0;
+  padding: 0.75rem 1rem;
+  border-radius: 12px;
+  background: var(--td-surface-2);
+  border: 1px solid var(--td-border);
+  overflow-x: auto;
+  overflow-y: hidden;
+  text-align: center;
+}
+
+.td-math-display .katex-display {
+  margin: 0 !important;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.15rem 0;
+}
+
+.td-markdown-muted {
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--td-ink-2);
+}
+
+.td-markdown-muted .katex {
+  color: var(--td-ink-2);
 }

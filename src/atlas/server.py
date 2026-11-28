@@ -50,7 +50,17 @@ def _resolve_version() -> str:
                 return val
     except OSError:
         pass
-    return "0.16.3-stable"
+    return "0.17.1-stable"
+
+
+def _resolve_repo_rel_path(path_str: Optional[str]) -> Optional[str]:
+    if not path_str or not str(path_str).strip():
+        return None
+    p = os.path.normpath(str(path_str).strip())
+    if os.path.isabs(p):
+        return p
+    base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    return os.path.normpath(os.path.join(base_dir, p))
 
 
 TENDOU_VERSION = _resolve_version()
@@ -72,6 +82,27 @@ try:
     logging.getLogger().addHandler(_file_handler)
 except Exception as _log_e:
     logger.warning(f"Failed to initialize rotating file logger: {_log_e}")
+
+try:
+    from src.atlas.ui_config import (
+        detect_model_family,
+        gguf_has_embedded_mtp,
+        sanitize_settings_for_model,
+        warn_mtp_mode_alias_once,
+    )
+except ImportError:
+    try:
+        from ui_config import (
+            detect_model_family,
+            gguf_has_embedded_mtp,
+            sanitize_settings_for_model,
+            warn_mtp_mode_alias_once,
+        )
+    except ImportError:
+        detect_model_family = None
+        gguf_has_embedded_mtp = None
+        sanitize_settings_for_model = None
+        warn_mtp_mode_alias_once = None
 
 try:
     from src.atlas.autotune import (
@@ -118,15 +149,27 @@ DEFAULT_CTX_SIZE = parse_ctx_size(os.environ.get("TENDOU_CTX_SIZE", 65536))
 
 
 def resolve_model_preset(model_key: str) -> Optional[tuple[str, str]]:
-    """Resolves short model presets ('35b', '38b') to (model_path, model_id)."""
+    """Resolves short model presets ('35b', '36b', '38b') to (model_path, model_id)."""
     k = model_key.lower().strip()
-    if k in ("35b", "qwen3.6-35b", "qwen3.6", "35"):
+    if k in ("35b", "36b", "qwen3.6-35b", "qwen3.6", "35", "36"):
         user_home = os.path.expanduser("~")
         candidates = [
+            "/mnt/Ortak/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
+            os.path.join(user_home, ".cache", "huggingface", "hub", "models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF", "snapshots", "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d", "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"),
+            r"C:\Users\Ali\.cache\huggingface\hub\models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF\snapshots\5bc3e238d916f48a861bac2f8a1990a0e9b7e98d\Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
             "/mnt/Ortak/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-GGUF/snapshots/a483e9e6cbd595906af30beda3187c2663a1118c/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
             os.path.join(user_home, ".cache", "huggingface", "hub", "models--unsloth--Qwen3.6-35B-A3B-GGUF", "snapshots", "a483e9e6cbd595906af30beda3187c2663a1118c", "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"),
             r"C:\Users\Ali\.cache\huggingface\hub\models--unsloth--Qwen3.6-35B-A3B-GGUF\snapshots\a483e9e6cbd595906af30beda3187c2663a1118c\Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
         ]
+        for hub_root in (
+            "/mnt/Ortak/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots",
+            os.path.join(user_home, ".cache", "huggingface", "hub", "models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF", "snapshots"),
+        ):
+            if os.path.isdir(hub_root):
+                for snap in sorted(os.listdir(hub_root), reverse=True):
+                    cand = os.path.join(hub_root, snap, "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
+                    if cand not in candidates:
+                        candidates.insert(0, cand)
         for c in candidates:
             if os.path.exists(c):
                 return c, "qwen3.6-35b"
@@ -142,6 +185,8 @@ def _resolve_default_engine_path() -> str:
     base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if os.name != "nt":
         linux_candidates = [
+            os.path.join(base_dir, "releases", "tendou-v0.17.1-stable", "bin", "tendou-engine"),
+            os.path.join(base_dir, "releases", "tendou-v0.17.0-stable", "bin", "tendou-engine"),
             os.path.join(base_dir, "releases", "tendou-v0.16.3-stable", "bin", "tendou-engine"),
             os.path.join(base_dir, "releases", "tendou-v0.16.2-stable", "bin", "tendou-engine"),
             os.path.join(base_dir, "releases", "tendou-v0.16.1-stable", "bin", "tendou-engine"),
@@ -156,13 +201,15 @@ def _resolve_default_engine_path() -> str:
         for c in linux_candidates:
             if os.path.exists(c):
                 return c
-        return os.path.join(base_dir, "releases", "tendou-v0.16.3-stable", "bin", "tendou-engine")
+        return os.path.join(base_dir, "releases", "tendou-v0.17.1-stable", "bin", "tendou-engine")
 
     candidates = [
-        os.path.join(base_dir, "releases", "tendou-v0.16.3-stable", "bin", "tendou-engine.exe"),
-        os.path.join(base_dir, "releases", "tendou-v0.16.2-stable", "bin", "tendou-engine.exe"),
+        os.path.join(base_dir, "releases", "tendou-v0.17.1-stable", "bin", "tendou-engine.exe"),
+        os.path.join(base_dir, "releases", "tendou-v0.17.0-stable", "bin", "tendou-engine.exe"),
         os.path.join(base_dir, "llama.cpp", "build", "bin", "Release", "tendou-engine.exe"),
         os.path.join(base_dir, "llama.cpp", "build", "bin", "Release", "llama-atlas-engine.exe"),
+        os.path.join(base_dir, "releases", "tendou-v0.16.3-stable", "bin", "tendou-engine.exe"),
+        os.path.join(base_dir, "releases", "tendou-v0.16.2-stable", "bin", "tendou-engine.exe"),
         os.path.join(base_dir, "releases", "tendou-v0.16.1-stable", "bin", "tendou-engine.exe"),
         os.path.join(base_dir, "releases", "tendou-v0.16.0-stable", "bin", "tendou-engine.exe"),
         os.path.join(base_dir, "releases", "tendou-v0.15.0-stable", "bin", "tendou-engine.exe"),
@@ -174,7 +221,7 @@ def _resolve_default_engine_path() -> str:
     for c in candidates:
         if os.path.exists(c):
             return c
-    return os.path.join(base_dir, "releases", "tendou-v0.16.3-stable", "bin", "tendou-engine.exe")
+    return os.path.join(base_dir, "releases", "tendou-v0.17.1-stable", "bin", "tendou-engine.exe")
 
 DEFAULT_EXE_PATH = _resolve_default_engine_path()
 DEFAULT_MTP_PATH = os.environ.get("TENDOU_MTP_PATH") or os.environ.get("ATLAS_MTP_PATH") or (
@@ -196,6 +243,7 @@ class _GateWaiter:
         "session_id",
         "future",
         "allow_affinity_boost",
+        "req_id",
         "cancelled",
         "granted",
     )
@@ -208,6 +256,7 @@ class _GateWaiter:
         session_id: Optional[str],
         future: "asyncio.Future[int]",
         allow_affinity_boost: bool = True,
+        req_id: Optional[str] = None,
     ):
         self.priority = priority
         self.seq = seq
@@ -215,6 +264,7 @@ class _GateWaiter:
         self.session_id = session_id
         self.future = future
         self.allow_affinity_boost = allow_affinity_boost
+        self.req_id = req_id
         self.cancelled = False
         self.granted = False
 
@@ -224,7 +274,7 @@ class _GateWaiter:
 
 class _PriorityEngineGate:
     """
-    Priority & session-affinity scheduler replacing coarse FIFO asyncio.Lock.
+    Multi-slot priority & session-affinity scheduler supporting n_parallel concurrent slots.
 
     Priority tiers:
       - 0: fast-lane / short requests (explicit priority=0 or n_predict <= 64 and len(prompt) < 1024)
@@ -236,8 +286,12 @@ class _PriorityEngineGate:
       priority <= 1, ordered FIFO by enqueue sequence within the same effective priority.
     """
 
-    def __init__(self, aging_s: Optional[float] = None):
-        self._locked: bool = False
+    def __init__(self, aging_s: Optional[float] = None, max_slots: int = 1):
+        self._max_slots: int = max(1, int(max_slots))
+        self._active_slots: int = 0
+        self._active_req_ids: List[str] = []
+        self._active_sessions: Dict[str, Optional[str]] = {}
+        self._anon_seq: int = 0
         self._waiters: List[_GateWaiter] = []
         self._seq: int = 0
         self._active_session_id: Optional[str] = None
@@ -253,7 +307,19 @@ class _PriorityEngineGate:
             return 15.0
 
     def locked(self) -> bool:
-        return self._locked
+        return self._active_slots >= self._max_slots
+
+    @property
+    def active_slots(self) -> int:
+        return self._active_slots
+
+    @property
+    def max_slots(self) -> int:
+        return self._max_slots
+
+    @property
+    def active_req_ids(self) -> List[str]:
+        return list(self._active_req_ids)
 
     @property
     def queue_depth(self) -> int:
@@ -291,6 +357,12 @@ class _PriorityEngineGate:
             heapq.heapify(live)
             self._waiters = live
 
+    def _alloc_slot_key(self, req_id: Optional[str]) -> str:
+        if req_id:
+            return str(req_id)
+        self._anon_seq += 1
+        return f"slot-{self._anon_seq}"
+
     async def acquire(
         self,
         priority: Optional[int] = None,
@@ -298,6 +370,7 @@ class _PriorityEngineGate:
         *,
         prompt: str = "",
         n_predict: int = 512,
+        req_id: Optional[str] = None,
     ) -> int:
         allow_affinity_boost = priority is None
         resolved_prio = self.resolve_priority(
@@ -306,8 +379,11 @@ class _PriorityEngineGate:
             session_id=session_id,
             priority=priority,
         )
-        if not self._locked:
-            self._locked = True
+        if self._active_slots < self._max_slots:
+            slot_key = self._alloc_slot_key(req_id)
+            self._active_slots += 1
+            self._active_req_ids.append(slot_key)
+            self._active_sessions[slot_key] = session_id
             self._active_session_id = session_id
             if session_id:
                 self._last_session_id = session_id
@@ -315,6 +391,7 @@ class _PriorityEngineGate:
 
         loop = asyncio.get_running_loop()
         self._seq += 1
+        slot_key = self._alloc_slot_key(req_id)
         waiter = _GateWaiter(
             priority=resolved_prio,
             seq=self._seq,
@@ -322,6 +399,7 @@ class _PriorityEngineGate:
             session_id=session_id,
             future=loop.create_future(),
             allow_affinity_boost=allow_affinity_boost,
+            req_id=slot_key,
         )
         heapq.heappush(self._waiters, waiter)
         try:
@@ -330,17 +408,29 @@ class _PriorityEngineGate:
             waiter.cancelled = True
             self._prune_waiters()
             if waiter.granted:
-                self.release()
+                self.release(slot_key)
             raise
 
-    def release(self) -> None:
-        if not self._locked:
+    def release(self, req_id: Optional[str] = None) -> None:
+        if self._active_slots <= 0:
             raise RuntimeError("Lock is not acquired.")
 
+        removed_key: Optional[str] = None
+        if req_id is not None and str(req_id) in self._active_req_ids:
+            removed_key = str(req_id)
+            self._active_req_ids.remove(removed_key)
+        elif self._active_req_ids:
+            removed_key = self._active_req_ids.pop()
+        if removed_key is not None:
+            self._active_sessions.pop(removed_key, None)
+
         self._prune_waiters()
-        if not self._waiters:
-            self._locked = False
-            self._active_session_id = None
+        if not self._waiters or self._active_slots > self._max_slots:
+            self._active_slots -= 1
+            if self._active_req_ids:
+                self._active_session_id = self._active_sessions.get(self._active_req_ids[-1])
+            else:
+                self._active_session_id = None
             return
 
         now = time.monotonic()
@@ -369,11 +459,52 @@ class _PriorityEngineGate:
 
         chosen = self._waiters.pop(best_idx)
         heapq.heapify(self._waiters)
+        chosen_key = chosen.req_id or self._alloc_slot_key(None)
+        self._active_req_ids.append(chosen_key)
+        self._active_sessions[chosen_key] = chosen.session_id
         self._active_session_id = chosen.session_id
         if chosen.session_id:
             self._last_session_id = chosen.session_id
         chosen.granted = True
         chosen.future.set_result(best_eff_prio)
+
+    def debug_state(self) -> Dict[str, Any]:
+        self._prune_waiters()
+        now = time.monotonic()
+        aging_s = self._get_aging_seconds()
+        queued_by_priority: Dict[str, int] = {"0": 0, "1": 0, "2": 0}
+        waiters_info: List[Dict[str, Any]] = []
+        for w in self._waiters:
+            eff_prio = w.priority
+            if (
+                w.allow_affinity_boost
+                and w.session_id
+                and self._last_session_id
+                and w.session_id == self._last_session_id
+                and eff_prio > 1
+            ):
+                eff_prio = 1
+            if (now - w.enqueue_ts) >= aging_s and eff_prio > 1:
+                eff_prio = 1
+            k = str(eff_prio)
+            queued_by_priority[k] = queued_by_priority.get(k, 0) + 1
+            waiters_info.append({
+                "req_id": w.req_id,
+                "session_id": w.session_id,
+                "priority": w.priority,
+                "effective_priority": eff_prio,
+                "wait_sec": round(max(0.0, now - w.enqueue_ts), 2),
+            })
+        return {
+            "active_slots": self._active_slots,
+            "max_slots": self._max_slots,
+            "queue_depth": len(self._waiters),
+            "queued_by_priority": queued_by_priority,
+            "active_req_ids": list(self._active_req_ids),
+            "active_session_id": self._active_session_id,
+            "last_session_id": self._last_session_id,
+            "waiters": waiters_info,
+        }
 
     @asynccontextmanager
     async def slot(
@@ -383,18 +514,21 @@ class _PriorityEngineGate:
         *,
         prompt: str = "",
         n_predict: int = 512,
+        req_id: Optional[str] = None,
     ):
+        slot_key = self._alloc_slot_key(req_id)
         await self.acquire(
             priority=priority,
             session_id=session_id,
             prompt=prompt,
             n_predict=n_predict,
+            req_id=slot_key,
         )
         try:
             yield
         finally:
-            if self._locked:
-                self.release()
+            if self._active_slots > 0:
+                self.release(slot_key)
 
     async def __aenter__(self) -> "_PriorityEngineGate":
         await self.acquire()
@@ -437,6 +571,11 @@ def _backend_generate_extra_kwargs(
     if repeat_penalty is not None and (has_varkw or "repeat_penalty" in params):
         extra["repeat_penalty"] = repeat_penalty
     return extra
+
+
+def _backend_is_pld_only(backend: Any) -> bool:
+    """Returns True only when the active backend runs in pure Prompt-Lookup Decoding ('pld') mode."""
+    return str(getattr(backend, "mtp", "off") or "off").strip().lower() == "pld"
 
 
 # ---------------------------------------------------------------------------
@@ -532,10 +671,19 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         fp8_kv: Optional[bool] = None,
         vram_layer_cap: Optional[str] = None,
         ram_lock_policy: Optional[str] = None,
+        aexp_path: Optional[str] = None,
+        mtp_aexp_path: Optional[str] = None,
+        atlas_car: bool = False,
+        atlas_car_ratio: float = 2.0,
+        atlas_coldcap: bool = False,
+        atlas_relax_alpha: float = 0.0,
+        atlas_entropy_k1: bool = False,
+        n_parallel: int = 1,
     ):
         self.exe_path = exe_path
         self.model_path = model_path
         self.threads = threads
+        self.n_parallel = max(1, min(8, int(n_parallel or 1)))
         self.boost = boost
         self._explicit_boost_level = boost_level
         self.boost_level = int(boost_level) if boost_level is not None else 2
@@ -547,6 +695,13 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         self.fp8_kv = fp8_kv
         self.vram_layer_cap = vram_layer_cap
         self.ram_lock_policy = ram_lock_policy
+        self.aexp_path = aexp_path
+        self.mtp_aexp_path = mtp_aexp_path
+        self.atlas_car = bool(atlas_car)
+        self.atlas_car_ratio = float(atlas_car_ratio)
+        self.atlas_coldcap = bool(atlas_coldcap)
+        self.atlas_relax_alpha = float(atlas_relax_alpha)
+        self.atlas_entropy_k1 = bool(atlas_entropy_k1)
         self.tlep = tlep or (os.environ.get("ATLAS_TLEP") in ("1", "true"))
         self.tlep_max_depth = tlep_max_depth
         self.tlep_min_guard_ms = tlep_min_guard_ms
@@ -593,8 +748,10 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
 
         self.proc: Optional[asyncio.subprocess.Process] = None
         self.ready_event = asyncio.Event()
-        self.active_queues: Dict[str, asyncio.Queue] = {}
-        self.engine_gate = _PriorityEngineGate()
+        self._pending_requests: Dict[str, asyncio.Queue] = {}
+        self.active_queues = self._pending_requests
+        self._stdin_lock = asyncio.Lock()
+        self.engine_gate = _PriorityEngineGate(max_slots=self.n_parallel)
         self.lock = self.engine_gate
         self.prefix_fork_counts: Dict[str, int] = {
             "root_anchor": 0,
@@ -605,19 +762,56 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         self._reader_task: Optional[asyncio.Task] = None
         self._stderr_task: Optional[asyncio.Task] = None
         self._is_ready = False
+        self._stopping = False
         self._start_time = 0.0
         self.stderr_lines: deque = deque(maxlen=2000)
         self.last_heartbeat: Optional[Dict[str, Any]] = None
         self.last_heartbeat_ts: float = 0.0
 
     def _build_cmd(self) -> List[str]:
+        # Sanitize model-specific assets & 38B 64K VRAM guard BEFORE resolving eff_gpu_layers and CLI flags
+        eff_mtp = self.mtp
+        eff_mtp_loc = self.mtp_loc
+        eff_mtp_path = self.mtp_path
+        eff_aexp_path = self.aexp_path
+        eff_mtp_aexp_path = self.mtp_aexp_path
+        eff_ctx_size = self.ctx_size
+        if sanitize_settings_for_model is not None and self.model_path:
+            sanitized = sanitize_settings_for_model(
+                {
+                    "model_path": self.model_path,
+                    "gpu": self.gpu,
+                    "ctx_size": eff_ctx_size,
+                    "aexp_path": eff_aexp_path,
+                    "mtp": eff_mtp,
+                    "mtp_loc": eff_mtp_loc,
+                    "mtp_path": eff_mtp_path,
+                    "mtp_aexp_path": eff_mtp_aexp_path,
+                },
+                model_path=self.model_path,
+            )
+            eff_aexp_path = sanitized.get("aexp_path")
+            eff_mtp = str(sanitized.get("mtp") or "off")
+            eff_mtp_loc = sanitized.get("mtp_loc")
+            eff_mtp_path = sanitized.get("mtp_path")
+            eff_mtp_aexp_path = sanitized.get("mtp_aexp_path")
+            eff_ctx_size = int(sanitized.get("ctx_size") or eff_ctx_size)
+            if (eff_mtp != self.mtp) or (eff_aexp_path != self.aexp_path) or (eff_mtp_path != self.mtp_path) or (eff_ctx_size != self.ctx_size):
+                logger.info(
+                    "Sanitized v0.17 assets for model '%s': mtp=%s->%s, ctx=%s->%s, aexp=%s->%s, mtp_path=%s->%s",
+                    os.path.basename(self.model_path),
+                    self.mtp, eff_mtp, self.ctx_size, eff_ctx_size, self.aexp_path, eff_aexp_path, self.mtp_path, eff_mtp_path,
+                )
+
         cmd = [
             self.exe_path,
             "-m", self.model_path,
             "--ipc",
             "-t", str(self.threads),
-            "-c", str(self.ctx_size),
+            "-c", str(eff_ctx_size),
         ]
+        if not any(arg in ("--atlas-parallel", "--parallel") for arg in self.extra_args):
+            cmd.extend(["--atlas-parallel", str(self.n_parallel)])
         if self.gpu:
             has_gpu_layers = any(arg in ("-ngl", "--n-gpu-layers", "--atlas-gpu-layers") for arg in self.extra_args)
             if (
@@ -631,7 +825,7 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                     _auto_plan = compute_auto_plan(
                         probe_hardware(),
                         inspect_model_topology(self.model_path),
-                        ctx_size=self.ctx_size,
+                        ctx_size=eff_ctx_size,
                         explicit_vram_layer_cap=self.vram_layer_cap,
                         explicit_cache_type_k=self.cache_type_k,
                         explicit_cache_type_v=self.cache_type_v,
@@ -651,17 +845,34 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
             else:
                 cap_s = str(self.vram_layer_cap).strip() if self.vram_layer_cap is not None else ""
                 eff_gpu_layers = int(cap_s) if cap_s.isdigit() else 2
-            if not has_gpu_layers and self.mtp and self.mtp != "off" and self.gpu_layers is None:
-                # In full VRAM MTP mode, 8GB VRAM must house target dense layers + 2.15GB MTP draft head.
-                # Setting target gpu_expert_layers=0 frees VRAM, keeping MTP 100% resident in VRAM.
-                # In hybrid mode (mtp == "hybrid" or mtp_loc == "hybrid"), draft MoE experts stay in host RAM
-                # (~250-800MB VRAM used), allowing target model to retain GPU layers without WDDM PCIe paging!
-                if self.mtp == "vram" and self.mtp_loc != "hybrid":
+            is_embedded_small_mtp = bool(
+                self.model_path
+                and detect_model_family is not None
+                and gguf_has_embedded_mtp is not None
+                and detect_model_family(self.model_path) == "qwen3.6-35b"
+                and gguf_has_embedded_mtp(self.model_path)
+            )
+            eff_vram_cache = self.vram_cache
+            if not has_gpu_layers and eff_mtp and eff_mtp != "off" and self.gpu_layers is None:
+                # In full VRAM MTP mode:
+                # - 38B external MTP (2.15 GiB) needs target gpu_expert_layers=0 so 8 GiB VRAM stays clear.
+                # - 35B embedded blk.40 MTP (~364 MiB) fits alongside GPU MoE layers + dynamic VRAM cache;
+                #   reserve ~420 MiB rather than zeroing trunk VRAM acceleration.
+                if eff_mtp == "vram" and eff_mtp_loc != "hybrid":
+                    if is_embedded_small_mtp:
+                        if _auto_plan is None and eff_gpu_layers >= 2:
+                            eff_gpu_layers = max(1, eff_gpu_layers - 1)
+                        if eff_vram_cache > 2600:
+                            eff_vram_cache = 2600
+                    else:
+                        eff_gpu_layers = 0
+                        eff_vram_cache = 0
+            elif not has_gpu_layers and eff_mtp and eff_mtp != "off" and eff_gpu_layers == 2:
+                if eff_mtp == "vram" and eff_mtp_loc != "hybrid" and not is_embedded_small_mtp:
                     eff_gpu_layers = 0
-            elif not has_gpu_layers and self.mtp and self.mtp != "off" and eff_gpu_layers == 2:
-                if self.mtp == "vram" and self.mtp_loc != "hybrid":
-                    eff_gpu_layers = 0
-            eff_vram_cache = 0 if eff_gpu_layers == 0 else self.vram_cache
+                    eff_vram_cache = 0
+            if eff_gpu_layers == 0:
+                eff_vram_cache = 0
             cmd.extend([
                 "-ngl", str(self.ngl),
                 "--atlas-gpu-first",
@@ -684,9 +895,9 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                 default_k = "f8_e4m3"
                 default_v = "f8_e4m3"
             elif use_fp8_kv is False:
-                default_k = "q8_0" if self.ctx_size <= 32768 else "q4_0"
-                default_v = "q8_0" if self.ctx_size <= 8192 else "q4_0"
-            elif self.ctx_size <= 8192:
+                default_k = "q8_0" if eff_ctx_size <= 32768 else "q4_0"
+                default_v = "q8_0" if eff_ctx_size <= 8192 else "q4_0"
+            elif eff_ctx_size <= 8192:
                 default_k = "q8_0"
                 default_v = "q8_0"
             else:
@@ -721,8 +932,8 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         ])
         if self.p2_gpu_binding:
             cmd.append("--atlas-p2-gpu-binding")
-            if self.p2_vram_budget_mib > 0:
-                cmd.extend(["--atlas-p2-vram-budget-mib", str(self.p2_vram_budget_mib)])
+        if self.p2_vram_budget_mib is not None and self.p2_vram_budget_mib > 0 and not any(arg == "--atlas-p2-vram-budget-mib" for arg in self.extra_args):
+            cmd.extend(["--atlas-p2-vram-budget-mib", str(self.p2_vram_budget_mib)])
         if self.p3_async_transfer:
             cmd.append("--atlas-p3-async-transfer")
             cmd.extend([
@@ -733,18 +944,18 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
             cmd.extend(["--atlas-prompt-cache-mb", str(self.prompt_cache_mb)])
         if self.cuda_sched and not any(arg == "--atlas-cuda-sched" for arg in self.extra_args):
             cmd.extend(["--atlas-cuda-sched", str(self.cuda_sched)])
-        if self.moe_cache_mib > 0 and not any(arg in ("--atlas-moe-cache-mib", "--moe-cache-mib") for arg in self.extra_args):
+        if self.moe_cache_mib is not None and self.moe_cache_mib >= 0 and not any(arg in ("--atlas-moe-cache-mib", "--moe-cache-mib") for arg in self.extra_args):
             cmd.extend(["--atlas-moe-cache-mib", str(self.moe_cache_mib)])
         cpu_share_val = self.moe_cache_cpu_share or os.environ.get("TENDOU_MOE_CPU_SHARE")
         if cpu_share_val and not any(arg == "--atlas-moe-cache-cpu-share" for arg in self.extra_args):
             cmd.extend(["--atlas-moe-cache-cpu-share", str(cpu_share_val)])
         chunk_val = self.ffn_chunk_size if self.ffn_chunk_size is not None else (int(os.environ["TENDOU_FFN_CHUNK_SIZE"]) if "TENDOU_FFN_CHUNK_SIZE" in os.environ else None)
-        if chunk_val and chunk_val > 0 and not any(arg == "--atlas-ffn-chunk-size" for arg in self.extra_args):
+        if chunk_val is not None and chunk_val >= 0 and not any(arg == "--atlas-ffn-chunk-size" for arg in self.extra_args):
             cmd.extend(["--atlas-ffn-chunk-size", str(chunk_val)])
-        if self.no_sync_cache and not any(arg == "--atlas-no-sync-cache" for arg in self.extra_args):
-            cmd.extend(["--atlas-no-sync-cache", "1"])
-        if self.fp8_kv is True and not any(arg == "--atlas-fp8-kv" for arg in self.extra_args):
-            cmd.extend(["--atlas-fp8-kv", "1"])
+        if not any(arg == "--atlas-no-sync-cache" for arg in self.extra_args):
+            cmd.extend(["--atlas-no-sync-cache", "1" if self.no_sync_cache else "0"])
+        if self.fp8_kv is not None and not any(arg == "--atlas-fp8-kv" for arg in self.extra_args):
+            cmd.extend(["--atlas-fp8-kv", "1" if self.fp8_kv else "0"])
         vram_cap_val = self.vram_layer_cap if self.vram_layer_cap is not None else os.environ.get("TENDOU_VRAM_LAYER_CAP")
         if vram_cap_val is not None and str(vram_cap_val).strip() != "" and not any(arg == "--atlas-vram-layer-cap" for arg in self.extra_args):
             cmd.extend(["--atlas-vram-layer-cap", str(vram_cap_val).strip()])
@@ -753,15 +964,16 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
             cmd.extend(["--atlas-ram-lock-policy", str(ram_lock_val).strip()])
         if not any(arg == "--min-p" for arg in self.extra_args):
             cmd.extend(["--min-p", str(self.min_p)])
-        if self.mtp and self.mtp != "off":
+
+        if eff_mtp and eff_mtp != "off":
             if not any(arg == "--atlas-mtp" for arg in self.extra_args):
-                cmd.extend(["--atlas-mtp", str(self.mtp)])
+                cmd.extend(["--atlas-mtp", str(eff_mtp)])
             if not any(arg in ("--atlas-mtp-draft-n", "--atlas-mtp-n") for arg in self.extra_args):
                 cmd.extend(["--atlas-mtp-draft-n", str(self.mtp_draft_n)])
-            resolved_mtp_path = self.mtp_path
+            resolved_mtp_path = eff_mtp_path
             if (
                 not resolved_mtp_path
-                and self.mtp in ("ram", "vram", "hybrid", "atlas", "auto")
+                and eff_mtp in ("ram", "vram", "hybrid", "atlas", "auto")
                 and self.model_path
                 and "qwen3.8" in str(self.model_path).lower()
             ):
@@ -769,13 +981,43 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                 cand_mtp = os.path.join(repo_root_mtp, "models", "mtp", "Qwen3.8-Flash-Next-MTP-Q4_0.gguf")
                 if os.path.exists(cand_mtp):
                     resolved_mtp_path = cand_mtp
-            if resolved_mtp_path and self.mtp in ("ram", "vram", "hybrid", "atlas", "auto") and not any(arg == "--atlas-mtp-path" for arg in self.extra_args):
+            if resolved_mtp_path and eff_mtp in ("ram", "vram", "hybrid", "atlas", "auto") and not any(arg == "--atlas-mtp-path" for arg in self.extra_args):
                 cmd.extend(["--atlas-mtp-path", str(resolved_mtp_path)])
-            if self.mtp_loc and not any(arg == "--atlas-mtp-loc" for arg in self.extra_args):
-                cmd.extend(["--atlas-mtp-loc", str(self.mtp_loc)])
+            if eff_mtp_loc and not any(arg == "--atlas-mtp-loc" for arg in self.extra_args):
+                cmd.extend(["--atlas-mtp-loc", str(eff_mtp_loc)])
         else:
             if not any(arg == "--atlas-mtp" for arg in self.extra_args):
                 cmd.extend(["--atlas-mtp", "off"])
+
+        # v0.17.1 DirectExpertArena (.aexp), CAR-R1Anc, ColdCap, Relaxed Verify & Entropy-K1
+        if eff_aexp_path and not any(arg == "--aexp-path" for arg in self.extra_args):
+            resolved_aexp = _resolve_repo_rel_path(eff_aexp_path)
+            if resolved_aexp and os.path.exists(resolved_aexp):
+                cmd.extend(["--aexp-path", resolved_aexp])
+            else:
+                logger.warning(
+                    f"Requested .aexp container not found: '{resolved_aexp or eff_aexp_path}'. "
+                    "Generate it with scripts/pack_aexp.py; falling back to GGUF."
+                )
+        if eff_mtp_aexp_path and eff_mtp not in ("off", "pld") and not any(arg in ("--mtp-aexp-path", "--atlas-mtp-aexp-path") for arg in self.extra_args):
+            resolved_mtp_aexp = _resolve_repo_rel_path(eff_mtp_aexp_path)
+            if resolved_mtp_aexp and os.path.exists(resolved_mtp_aexp):
+                cmd.extend(["--mtp-aexp-path", resolved_mtp_aexp])
+            else:
+                logger.warning(
+                    f"Requested MTP .aexp container not found: '{resolved_mtp_aexp or eff_mtp_aexp_path}'. "
+                    "Generate it with scripts/pack_aexp.py --layer-offset 48; falling back to MTP GGUF."
+                )
+        if self.atlas_car and not any(arg == "--atlas-car" for arg in self.extra_args):
+            cmd.append("--atlas-car")
+            if not any(arg == "--atlas-car-ratio" for arg in self.extra_args):
+                cmd.extend(["--atlas-car-ratio", str(self.atlas_car_ratio)])
+        if self.atlas_coldcap and not any(arg == "--atlas-coldcap" for arg in self.extra_args):
+            cmd.append("--atlas-coldcap")
+        if self.atlas_relax_alpha > 0.0 and not any(arg == "--atlas-relax-alpha" for arg in self.extra_args):
+            cmd.extend(["--atlas-relax-alpha", str(self.atlas_relax_alpha)])
+        if self.atlas_entropy_k1 and not any(arg == "--atlas-entropy-k1" for arg in self.extra_args):
+            cmd.append("--atlas-entropy-k1")
         if self.tlep and not any(arg == "--atlas-tlep" for arg in self.extra_args):
             cmd.append("--atlas-tlep")
             if self.tlep_max_depth and not any(arg == "--atlas-tlep-depth" for arg in self.extra_args):
@@ -786,8 +1028,8 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                 cmd.extend(["--atlas-tlep-bw", str(self.tlep_pf_bw_budget_mb)])
 
         is_legacy_exe = any(k in self.exe_path for k in ("v0.11", "v0.9", "v0.8", "baseline"))
-        if self.cascading_migration and not is_legacy_exe and not any(arg in ("--atlas-cascading-working-set", "--atlas-3tier-migration") for arg in self.extra_args):
-            cmd.extend(["--atlas-cascading-working-set", "1"])
+        if not is_legacy_exe and not any(arg in ("--atlas-cascading-working-set", "--atlas-3tier-migration") for arg in self.extra_args):
+            cmd.extend(["--atlas-cascading-working-set", "1" if self.cascading_migration else "0"])
 
         # Resolve physical map: respect explicit extra_args, env var, or auto-detect 35B
         if not any(arg == "--atlas-physical-map" for arg in self.extra_args):
@@ -844,6 +1086,7 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
 
         self.ready_event.clear()
         self._is_ready = False
+        self._stopping = False
         if not os.path.exists(self.exe_path):
             raise FileNotFoundError(f"tendou launcher binary not found at: {self.exe_path}")
         if not os.path.exists(self.model_path):
@@ -862,6 +1105,8 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
             exe_dir = os.path.dirname(os.path.abspath(self.exe_path)) if self.exe_path else ""
             ld_candidates = [
                 exe_dir,
+                os.path.join(repo_root, "releases", "tendou-v0.17.1-stable", "bin"),
+                os.path.join(repo_root, "releases", "tendou-v0.17.0-stable", "bin"),
                 os.path.join(repo_root, "releases", "tendou-v0.16.3-stable", "bin"),
                 os.path.join(repo_root, "releases", "tendou-v0.16.2-stable", "bin"),
                 os.path.join(repo_root, "releases", "tendou-v0.16.1-stable", "bin"),
@@ -880,7 +1125,7 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
             env["ATLAS_CUDA_SCHED"] = os.environ.get("ATLAS_CUDA_SCHED", str(self.cuda_sched))
         if self.boost:
             env["ATLAS_CPU_DYNAMIC_K"] = str(self.boost_level)
-        if self.moe_cache_mib > 0:
+        if self.moe_cache_mib is not None and self.moe_cache_mib >= 0:
             env["ATLAS_MOE_CACHE_MIB"] = str(self.moe_cache_mib)
         if self.mtp != "off":
             cap_default = "12" if any(k in (self.model_path or "").lower() for k in ("3.8", "qwen38", "flash", "iq3_xxs")) else "10"
@@ -903,6 +1148,8 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         cuda_path_env = os.environ.get("CUDA_PATH")
         cuda_bin_candidates = [
+            os.path.join(repo_root, "releases", "tendou-v0.17.1-stable", "bin"),
+            os.path.join(repo_root, "releases", "tendou-v0.17.0-stable", "bin"),
             os.path.join(repo_root, "releases", "tendou-v0.16.3-stable", "bin"),
             os.path.join(repo_root, "releases", "tendou-v0.16.2-stable", "bin"),
             os.path.join(repo_root, "llama.cpp", "build", "bin", "Release"),
@@ -927,6 +1174,8 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                         except OSError:
                             pass
             spawn_kwargs["creationflags"] = getattr(_sp, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        else:
+            spawn_kwargs["start_new_session"] = True
 
         self.proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -961,6 +1210,10 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
             logger.error("Timeout waiting for tendou launcher [ATLAS_READY].")
             await self.stop()
             raise RuntimeError("tendou launcher failed to initialize in time.")
+        except BaseException:
+            self._is_ready = False
+            await self.stop()
+            raise
 
     async def _read_line_resilient(self, stream: asyncio.StreamReader) -> Optional[bytes]:
         """Read a line from StreamReader with automatic recovery against oversized buffer errors."""
@@ -1011,20 +1264,34 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                         if isinstance(fork_kind, str) and fork_kind:
                             self.prefix_fork_counts[fork_kind] = self.prefix_fork_counts.get(fork_kind, 0) + 1
                     req_id = data.get("id")
-                    if req_id and req_id in self.active_queues:
-                        await self.active_queues[req_id].put(data)
+                    if req_id:
+                        target_q = self._pending_requests.get(req_id)
+                        if target_q is not None:
+                            await target_q.put(data)
                 except json.JSONDecodeError:
-                    # Debug output from engine
+                    # Forward engine startup/telemetry banners printed to stdout (e.g. [ATLAS-AEXP]) to TelemetryHub
+                    if line.startswith("[ATLAS"):
+                        th = getattr(self, "telemetry_hub", None)
+                        if th is not None:
+                            th.push_log(line, source="engine", level="INFO")
                     logger.debug(f"[Engine Stdout] {line}")
         except Exception as e:
             logger.exception(f"[Engine Stdout Reader Fatal Error] {e}")
         finally:
             self._is_ready = False
-            self.ready_event.set()
+            if self.proc and self.proc.returncode is None:
+                try:
+                    await asyncio.wait_for(self.proc.wait(), timeout=2.0)
+                except Exception:
+                    pass
             returncode = self.proc.returncode if self.proc else "unknown"
-            for rid, queue in list(self.active_queues.items()):
-                queue.put_nowait({"event": "error", "id": rid,
-                                  "message": f"tendou launcher exited (code {returncode})"})
+            self.ready_event.set()
+            for rid, queue in list(self._pending_requests.items()):
+                if self._stopping:
+                    queue.put_nowait({"event": "cancelled", "id": rid, "reason": "engine_stopping"})
+                else:
+                    queue.put_nowait({"event": "error", "id": rid,
+                                      "message": f"tendou launcher exited (code {returncode})"})
 
     async def _stderr_reader(self) -> None:
         assert self.proc and self.proc.stderr
@@ -1043,13 +1310,35 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         except Exception as e:
             logger.debug(f"[Engine Stderr Reader Exception] {e}")
 
+    async def _write_stdin_json(self, payload: Dict[str, Any]) -> None:
+        """Serializes a JSON IPC command to engine stdin under a short lock so concurrent slots never interleave."""
+        if not self.proc or not self.proc.stdin or self.proc.stdin.is_closing():
+            raise BrokenPipeError("tendou launcher stdin pipe is closed")
+        raw = (json.dumps(payload) + "\n").encode("utf-8")
+        async with self._stdin_lock:
+            if not self.proc or not self.proc.stdin or self.proc.stdin.is_closing():
+                raise BrokenPipeError("tendou launcher stdin pipe is closed")
+            self.proc.stdin.write(raw)
+            await self.proc.stdin.drain()
+
     async def stop(self) -> None:
+        self._stopping = True
         self._is_ready = False
+        for rid, queue in list(self._pending_requests.items()):
+            try:
+                queue.put_nowait({"event": "cancelled", "id": rid, "reason": "engine_stopping"})
+            except Exception:
+                pass
         if self.proc:
             try:
-                if self.proc.stdin:
-                    self.proc.stdin.write(b'{"cmd":"exit"}\n')
-                    await self.proc.stdin.drain()
+                if self.proc.stdin and not self.proc.stdin.is_closing():
+                    if self._pending_requests:
+                        await self._write_stdin_json({"cmd": "cancel"})
+                    await self._write_stdin_json({"cmd": "exit"})
+                    try:
+                        self.proc.stdin.close()
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -1074,18 +1363,46 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                                 stderr=subprocess.DEVNULL,
                             )
                     else:
-                        self.proc.terminate()
+                        import signal as _sig
+                        pid = self.proc.pid
+                        try:
+                            os.killpg(os.getpgid(pid), _sig.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        except Exception:
+                            self.proc.terminate()
                         try:
                             await asyncio.wait_for(self.proc.wait(), timeout=1.5)
                         except (asyncio.TimeoutError, Exception):
-                            self.proc.kill()
+                            try:
+                                os.killpg(os.getpgid(pid), _sig.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            except Exception:
+                                self.proc.kill()
                 except Exception:
                     pass
 
+            cur_task = asyncio.current_task()
+            tasks_to_await: List[asyncio.Task] = []
             if self._reader_task:
-                self._reader_task.cancel()
+                if self._reader_task is not cur_task:
+                    if not self._reader_task.done():
+                        self._reader_task.cancel()
+                    tasks_to_await.append(self._reader_task)
             if self._stderr_task:
-                self._stderr_task.cancel()
+                if self._stderr_task is not cur_task:
+                    if not self._stderr_task.done():
+                        self._stderr_task.cancel()
+                    tasks_to_await.append(self._stderr_task)
+            if tasks_to_await:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*tasks_to_await, return_exceptions=True),
+                        timeout=2.0,
+                    )
+                except Exception:
+                    pass
 
             if hasattr(self.proc, "_transport") and self.proc._transport:
                 try:
@@ -1122,7 +1439,7 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
 
         rid = req_id or f"req-{uuid.uuid4().hex[:8]}"
         q: asyncio.Queue = asyncio.Queue()
-        self.active_queues[rid] = q
+        self._pending_requests[rid] = q
 
         resolved_priority = self.engine_gate.resolve_priority(
             prompt=prompt,
@@ -1145,8 +1462,12 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         }
         if session_id:
             cmd_payload["session_id"] = str(session_id)
+        effective_mtp = str(getattr(self, "mtp", "off") or "off").strip().lower()
         if mtp_draft_n is not None:
-            cmd_payload["mtp_draft_n"] = int(mtp_draft_n)
+            draft_val = int(mtp_draft_n)
+            # Never override Neural MTP modes (hybrid/vram/ram/atlas/auto) with PLD d*=0
+            if not (draft_val == 0 and effective_mtp not in ("pld", "off")):
+                cmd_payload["mtp_draft_n"] = draft_val
 
         acquired = False
         sent_to_engine = False
@@ -1160,6 +1481,7 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                 session_id=session_id,
                 prompt=prompt,
                 n_predict=n_predict,
+                req_id=rid,
             )
             acquired = True
 
@@ -1181,7 +1503,10 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                     break
                 queued_pings += 1
                 if not self._is_ready or (self.proc and self.proc.returncode is not None):
-                    yield {"event": "error", "message": f"tendou launcher process exited (code {self.proc.returncode if self.proc else 'unknown'})"}
+                    if self._stopping:
+                        yield {"event": "cancelled", "reason": "engine_stopping"}
+                    else:
+                        yield {"event": "error", "message": f"tendou launcher process exited (code {self.proc.returncode if self.proc else 'unknown'})"}
                     return
                 if queued_pings >= max_pings:
                     yield {"event": "error", "message": f"Inference timed out after {timeout_s} seconds while queued"}
@@ -1192,13 +1517,14 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
             cmd_payload["priority"] = int(granted_priority)
 
             if not self._is_ready or not self.proc or not self.proc.stdin or self.proc.returncode is not None:
-                yield {"event": "error", "message": f"tendou launcher process exited (code {self.proc.returncode if self.proc else 'unknown'})"}
+                if self._stopping:
+                    yield {"event": "cancelled", "reason": "engine_stopping"}
+                else:
+                    yield {"event": "error", "message": f"tendou launcher process exited (code {self.proc.returncode if self.proc else 'unknown'})"}
                 return
 
-            line = json.dumps(cmd_payload) + "\n"
             try:
-                self.proc.stdin.write(line.encode("utf-8"))
-                await self.proc.stdin.drain()
+                await self._write_stdin_json(cmd_payload)
                 sent_to_engine = True
                 if th is not None:
                     th.on_request_start(rid)
@@ -1207,24 +1533,67 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                 yield {"event": "error", "message": f"tendou launcher stdin pipe closed: {exc}"}
                 return
 
+            def _feed_done_telemetry(ev_done: Dict[str, Any]) -> None:
+                if th is None or ev_done.get("event") not in ("done", "error", "cancelled"):
+                    return
+                th.on_request_done(
+                    prompt_tokens=int(ev_done.get("prompt_tokens", 0) or 0),
+                    completion_tokens=int(ev_done.get("completion_tokens", 0) or 0),
+                    ttft_ms=float(ev_done["ttft_ms"]) if isinstance(ev_done.get("ttft_ms"), (int, float)) else None,
+                    decode_tps=float(ev_done["decode_tps"]) if isinstance(ev_done.get("decode_tps"), (int, float)) else None,
+                    prefill_tps=float(ev_done["prefill_tps"]) if isinstance(ev_done.get("prefill_tps"), (int, float)) else None,
+                    prefix_fork_kind=ev_done.get("prefix_fork_kind"),
+                    prefix_tree_slots=int(ev_done["prefix_tree_slots"]) if isinstance(ev_done.get("prefix_tree_slots"), (int, float)) else None,
+                    tier0_vram_hits=int(ev_done["tier0_vram_hits"]) if isinstance(ev_done.get("tier0_vram_hits"), (int, float)) else None,
+                    tier1_ram_hits=int(ev_done["tier1_ram_hits"]) if isinstance(ev_done.get("tier1_ram_hits"), (int, float)) else None,
+                    tier2_nvme_misses=int(ev_done["tier2_nvme_misses"]) if isinstance(ev_done.get("tier2_nvme_misses"), (int, float)) else None,
+                    avg_dynamic_k=float(ev_done["effective_k"]) if isinstance(ev_done.get("effective_k"), (int, float)) else None,
+                    aexp_arena_mb=float(ev_done["aexp_arena_mb"]) if isinstance(ev_done.get("aexp_arena_mb"), (int, float)) else None,
+                    spec_effective_tps=float(ev_done["spec_effective_tps"]) if isinstance(ev_done.get("spec_effective_tps"), (int, float)) else None,
+                    spec_acceptance_rate=float(ev_done["spec_acceptance_rate"]) if isinstance(ev_done.get("spec_acceptance_rate"), (int, float)) else None,
+                    spec_draft_tokens=int(ev_done["spec_draft_tokens"]) if isinstance(ev_done.get("spec_draft_tokens"), (int, float)) else None,
+                    spec_accepted_tokens=int(ev_done["spec_accepted_tokens"]) if isinstance(ev_done.get("spec_accepted_tokens"), (int, float)) else None,
+                    failed=(ev_done.get("event") in ("error", "cancelled")),
+                    request_id=rid,
+                )
+
             consecutive_pings = 0
             while True:
-                if not self._is_ready or (self.proc and self.proc.returncode is not None):
-                    yield {"event": "error", "message": f"tendou launcher process exited (code {self.proc.returncode if self.proc else 'unknown'})"}
+                if q.empty() and (not self._is_ready or (self.proc and self.proc.returncode is not None)):
+                    sent_to_engine = False
+                    if self._stopping:
+                        yield {"event": "cancelled", "reason": "engine_stopping"}
+                    else:
+                        yield {"event": "error", "message": f"tendou launcher process exited (code {self.proc.returncode if self.proc else 'unknown'})"}
                     break
                 try:
-                    event = await asyncio.wait_for(q.get(), timeout=ping_interval)
+                    if not q.empty():
+                        event = q.get_nowait()
+                    else:
+                        event = await asyncio.wait_for(q.get(), timeout=ping_interval)
                     consecutive_pings = 0
                 except asyncio.TimeoutError:
                     consecutive_pings += 1
-                    if not self._is_ready or (self.proc and self.proc.returncode is not None):
-                        yield {"event": "error", "message": f"tendou launcher process exited (code {self.proc.returncode if self.proc else 'unknown'})"}
+                    if q.empty() and (not self._is_ready or (self.proc and self.proc.returncode is not None)):
+                        sent_to_engine = False
+                        if self._stopping:
+                            yield {"event": "cancelled", "reason": "engine_stopping"}
+                        else:
+                            yield {"event": "error", "message": f"tendou launcher process exited (code {self.proc.returncode if self.proc else 'unknown'})"}
                         break
                     if consecutive_pings >= max_pings:
                         yield {"event": "error", "message": f"Inference timed out after {timeout_s} seconds of silence"}
                         break
                     yield {"event": "ping"}
                     continue
+                if event is None:
+                    sent_to_engine = False
+                    if not self._is_ready or (self.proc and self.proc.returncode is not None):
+                        if self._stopping:
+                            yield {"event": "cancelled", "reason": "engine_stopping"}
+                        else:
+                            yield {"event": "error", "message": f"tendou launcher process exited (code {self.proc.returncode if self.proc else 'unknown'})"}
+                    break
                 # Micro-Batch Queue Drain: PLD çoklu token ürettiğinde kuyrukta bekleyen
                 # ardışık tokenları tek event-loop adımında birleştirerek IPC gecikmesini sıfırla
                 if isinstance(event, dict) and event.get("event") == "token":
@@ -1247,59 +1616,59 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                             break
                     event = dict(event, token=merged_text, n_tokens=merged_count)
                     if th is not None:
-                        th.on_token(merged_count)
+                        th.on_token(merged_count, request_id=rid)
                     yield event
                     if leftover is not None:
-                        if th is not None and leftover.get("event") in ("done", "error"):
-                            th.on_request_done(
-                                prompt_tokens=int(leftover.get("prompt_tokens", 0) or 0),
-                                completion_tokens=int(leftover.get("completion_tokens", 0) or 0),
-                                prefix_fork_kind=leftover.get("prefix_fork_kind"),
-                            )
+                        if isinstance(leftover, dict) and leftover.get("event") in ("done", "error", "cancelled"):
+                            sent_to_engine = False
+                            _feed_done_telemetry(leftover)
                             _th_done = True
                         yield leftover
-                        if leftover.get("event") in ("done", "error"):
+                        if isinstance(leftover, dict) and leftover.get("event") in ("done", "error", "cancelled"):
                             break
                 else:
-                    if th is not None and isinstance(event, dict) and event.get("event") in ("done", "error"):
-                        th.on_request_done(
-                            prompt_tokens=int(event.get("prompt_tokens", 0) or 0),
-                            completion_tokens=int(event.get("completion_tokens", 0) or 0),
-                            prefix_fork_kind=event.get("prefix_fork_kind"),
-                        )
+                    if isinstance(event, dict) and event.get("event") in ("done", "error", "cancelled"):
+                        sent_to_engine = False
+                        _feed_done_telemetry(event)
                         _th_done = True
                     yield event
-                    if event.get("event") in ("done", "error"):
+                    if isinstance(event, dict) and event.get("event") in ("done", "error", "cancelled"):
                         break
         finally:
             if th is not None and _th_started and not _th_done:
-                th.on_request_done()
+                th.on_request_done(failed=True, request_id=rid)
             if acquire_task is not None and not acquire_task.done():
                 acquire_task.cancel()
                 try:
                     await acquire_task
                 except (asyncio.CancelledError, Exception):
                     pass
-            self.active_queues.pop(rid, None)
-            # B4: If request was queued/sent and timed out or aborted, notify engine only if dispatched
+            self._pending_requests.pop(rid, None)
+            # B4: If request was queued/sent and timed out or aborted, notify engine only for this req_id
             if sent_to_engine and self.proc and self.proc.stdin and not self.proc.stdin.is_closing():
                 try:
-                    cmd = json.dumps({"cmd": "cancel", "id": rid}) + "\n"
-                    self.proc.stdin.write(cmd.encode("utf-8"))
-                    await self.proc.stdin.drain()
+                    await self._write_stdin_json({"cmd": "cancel", "id": rid})
                 except Exception:
                     pass
-            if acquired and self.engine_gate.locked():
-                self.engine_gate.release()
+            if acquired:
+                try:
+                    self.engine_gate.release(rid)
+                except RuntimeError:
+                    pass
 
     async def cancel(self, req_id: str) -> None:
         if self.proc and self.proc.stdin and not self.proc.stdin.is_closing():
             try:
-                cmd = json.dumps({"cmd": "cancel", "id": req_id}) + "\n"
-                self.proc.stdin.write(cmd.encode("utf-8"))
-                await self.proc.stdin.drain()
+                await self._write_stdin_json({"cmd": "cancel", "id": req_id})
             except Exception as e:
                 logger.warning(f"Failed to send cancel to engine: {e}")
+
+    async def cancel_all(self) -> None:
+        if self.proc and self.proc.stdin and not self.proc.stdin.is_closing():
+            try:
+                await self._write_stdin_json({"cmd": "cancel"})
+            except Exception as e:
+                logger.warning(f"Failed to send cancel_all to engine: {e}")
 
     def is_healthy(self) -> bool:
         reader_alive = (self._reader_task is not None) and (not self._reader_task.done())
@@ -1422,13 +1791,14 @@ class MockAtlasBackend(BaseAtlasBackend):
     JSON mode, cancellation, and stop sequences matching OpenAI behavior.
     """
 
-    def __init__(self, model_id: str = DEFAULT_MODEL_ID, mtp: str = "off"):
+    def __init__(self, model_id: str = DEFAULT_MODEL_ID, mtp: str = "off", n_parallel: int = 1):
         self.model_id = model_id
         self.mtp = mtp
+        self.n_parallel = max(1, min(8, int(n_parallel or 1)))
         self._is_ready = True
         self._cancelled_requests = set()
         self._start_time = time.time()
-        self.engine_gate = _PriorityEngineGate()
+        self.engine_gate = _PriorityEngineGate(max_slots=self.n_parallel)
         self.lock = self.engine_gate
         self.prefix_fork_counts: Dict[str, int] = {
             "root_anchor": 0,
@@ -2517,6 +2887,8 @@ class StreamingTagRouter:
         return 0
 
     def _finish_json_arg_stream(self, events: List[tuple[str, Any]]) -> None:
+        finished_idx = self.tool_index
+        events.append(("tool_end", {"index": finished_idx}))
         self.in_json_arg_stream = False
         self.emitted_tool_count += 1
         self.tool_index += 1
@@ -2614,6 +2986,7 @@ class StreamingTagRouter:
 
             # Closing </function> or </tool_call>
             events.append(("tool_args_delta", {"index": self.tool_index, "partial_json": "}"}))
+            events.append(("tool_end", {"index": self.tool_index}))
             self.emitted_tool_count += 1
             self.tool_index += 1
             self.in_xml_stream = False
@@ -2705,8 +3078,6 @@ class StreamingTagRouter:
                         self.tool_body_buffer = ""
                         arg_chunk, _ = self.arg_tokenizer.process(pre)
                         clean_tail = arg_chunk.rstrip()
-                        if clean_tail.endswith("}") and not clean_tail.startswith("{"):
-                            clean_tail = clean_tail[:-1].rstrip()
                         if clean_tail:
                             events.append(("tool_args_delta", {"index": self.tool_index, "partial_json": clean_tail}))
                         self._finish_json_arg_stream(events)
@@ -2913,6 +3284,7 @@ class StreamingTagRouter:
                     events.append(("tool_args_delta", {"index": self.tool_index, "partial_json": '"'}))
                     self.xml_in_string_param = False
                 events.append(("tool_args_delta", {"index": self.tool_index, "partial_json": "}"}))
+                events.append(("tool_end", {"index": self.tool_index}))
                 self.emitted_tool_count += 1
                 self.tool_index += 1
                 self.in_xml_stream = False
@@ -2922,8 +3294,6 @@ class StreamingTagRouter:
                 if self.tool_body_buffer:
                     arg_chunk, _ = self.arg_tokenizer.process(self.tool_body_buffer)
                     clean_tail = arg_chunk.rstrip()
-                    if clean_tail.endswith("}") and not clean_tail.startswith("{"):
-                        clean_tail = clean_tail[:-1].rstrip()
                     if clean_tail:
                         events.append(("tool_args_delta", {"index": self.tool_index, "partial_json": clean_tail}))
                 self._finish_json_arg_stream(events)
@@ -3095,23 +3465,32 @@ def _emit_openai_router_events(
     events_list: List[tuple[str, Any]],
     make_chunk: Any,
     emitted_role: bool,
+    n_tokens_box: Optional[List[int]] = None,
 ) -> tuple[List[str], bool, int]:
-    """Converts StreamingTagRouter events into OpenAI SSE delta lines."""
+    """Converts StreamingTagRouter events into OpenAI SSE delta lines in a single JSON serialization pass."""
     sse_lines: List[str] = []
     streamed_text = 0
+
+    def _serialize(delta: Dict[str, Any]) -> str:
+        chunk = make_chunk(delta)
+        if n_tokens_box is not None and n_tokens_box[0] > 0:
+            chunk["n_tokens"] = n_tokens_box[0]
+            n_tokens_box[0] = 0
+        return f"data: {json.dumps(chunk)}\n\n"
+
     for kind, payload in events_list:
         if kind == "thinking":
             delta: Dict[str, Any] = {"reasoning_content": payload}
             if not emitted_role:
                 delta["role"] = "assistant"
                 emitted_role = True
-            sse_lines.append(f"data: {json.dumps(make_chunk(delta))}\n\n")
+            sse_lines.append(_serialize(delta))
         elif kind == "text":
             delta = {"content": payload}
             if not emitted_role:
                 delta["role"] = "assistant"
                 emitted_role = True
-            sse_lines.append(f"data: {json.dumps(make_chunk(delta))}\n\n")
+            sse_lines.append(_serialize(delta))
             streamed_text += 1
         elif kind == "tool_start":
             tc_delta: Dict[str, Any] = {
@@ -3125,7 +3504,7 @@ def _emit_openai_router_events(
             if not emitted_role:
                 tc_delta["role"] = "assistant"
                 emitted_role = True
-            sse_lines.append(f"data: {json.dumps(make_chunk(tc_delta))}\n\n")
+            sse_lines.append(_serialize(tc_delta))
         elif kind == "tool_args_delta":
             tc_delta = {
                 "tool_calls": [{
@@ -3133,7 +3512,7 @@ def _emit_openai_router_events(
                     "function": {"arguments": payload["partial_json"]},
                 }]
             }
-            sse_lines.append(f"data: {json.dumps(make_chunk(tc_delta))}\n\n")
+            sse_lines.append(_serialize(tc_delta))
         elif kind == "tool_complete":
             tc_delta = {
                 "tool_calls": [{
@@ -3146,7 +3525,7 @@ def _emit_openai_router_events(
             if not emitted_role:
                 tc_delta["role"] = "assistant"
                 emitted_role = True
-            sse_lines.append(f"data: {json.dumps(make_chunk(tc_delta))}\n\n")
+            sse_lines.append(_serialize(tc_delta))
     return sse_lines, emitted_role, streamed_text
 
 
@@ -3268,6 +3647,15 @@ def create_app(
         logger.info(f"Server ready at http://{app.state.host}:{app.state.port}/v1 (Studio UI: http://{app.state.host}:{app.state.port}/)")
         yield
         logger.info("Shutting down tendou launcher backend...")
+        if hasattr(app.state, "studio") and app.state.studio is not None:
+            try:
+                app.state.studio.shutdown_event.set()
+            except Exception:
+                pass
+            try:
+                app.state.studio.telemetry.close()
+            except Exception:
+                pass
         if hasattr(app.state, "backend") and app.state.backend:
             await app.state.backend.stop()
 
@@ -3278,10 +3666,23 @@ def create_app(
         lifespan=lifespan,
     )
 
+    _cors_origins = [
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+    ]
+    _extra_cors = os.environ.get("TENDOU_CORS_ORIGINS", "")
+    if _extra_cors:
+        for _orig in _extra_cors.split(","):
+            _orig = _orig.strip()
+            if _orig and _orig != "*" and _orig not in _cors_origins:
+                _cors_origins.append(_orig)
+
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
+        allow_origins=_cors_origins,
+        allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -3341,9 +3742,10 @@ def create_app(
         gate = getattr(backend, "engine_gate", None) or (
             backend.lock if hasattr(backend, "lock") and hasattr(backend.lock, "queue_depth") else None
         )
-        queue_depth = gate.queue_depth if gate is not None else 0
-        active_session_id = gate.active_session_id if gate is not None else None
-        last_session_id = gate.last_session_id if gate is not None else None
+        gate_dbg = gate.debug_state() if (gate is not None and hasattr(gate, "debug_state")) else {}
+        queue_depth = gate_dbg.get("queue_depth", gate.queue_depth if gate is not None else 0)
+        active_session_id = gate_dbg.get("active_session_id", gate.active_session_id if gate is not None else None)
+        last_session_id = gate_dbg.get("last_session_id", gate.last_session_id if gate is not None else None)
         prefix_fork_counts = dict(getattr(backend, "prefix_fork_counts", {}))
         return {
             "version": TENDOU_VERSION,
@@ -3353,6 +3755,11 @@ def create_app(
             "returncode": proc_code,
             "stdout_reader_alive": reader_alive,
             "stderr_reader_alive": stderr_alive,
+            "n_parallel": getattr(backend, "n_parallel", gate_dbg.get("max_slots", 1)),
+            "active_slots": gate_dbg.get("active_slots", 0),
+            "max_slots": gate_dbg.get("max_slots", getattr(backend, "n_parallel", 1)),
+            "queued_by_priority": gate_dbg.get("queued_by_priority", {"0": 0, "1": 0, "2": 0}),
+            "active_req_ids": gate_dbg.get("active_req_ids", []),
             "active_requests_http": app.state.active_requests,
             "active_backend_queues": queues,
             "lock_locked": backend.lock.locked() if hasattr(backend, "lock") else False,
@@ -3417,7 +3824,6 @@ def create_app(
     @app.post("/chat/completions")
     @app.post("/v1/chat/completions")
     async def chat_completions(req: ChatCompletionRequest, raw_request: Request):
-        app.state.active_requests += 1
         rid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
         model_name = req.model or DEFAULT_MODEL_ID
@@ -3468,9 +3874,9 @@ def create_app(
             elif isinstance(req.stop, list):
                 stops.extend(req.stop)
 
-        # Phase 14: Dynamic speculative horizon selection (d* in [0, d_max])
+        # Phase 14: Dynamic speculative horizon selection — ONLY in pure PLD mode (never kill Neural MTP)
         d_star = req.mtp_draft_n
-        if d_star is None and estimate_prompt_pld_suitability is not None:
+        if d_star is None and estimate_prompt_pld_suitability is not None and _backend_is_pld_only(app.state.backend):
             raw_tools = [t.model_dump() if hasattr(t, "model_dump") else (t.dict() if hasattr(t, "dict") else t) for t in req.tools] if req.tools else None
             _, d_star, pld_rat = estimate_prompt_pld_suitability(prompt, category=req.category, tools=raw_tools)
             logger.debug(f"Prompt PLD suitability for {rid}: d*={d_star} ({pld_rat})")
@@ -3485,6 +3891,7 @@ def create_app(
 
         # 1. Non-Streaming Response
         if not req.stream:
+            app.state.active_requests += 1
             try:
                 full_text = ""
                 finish_reason = "stop"
@@ -3492,6 +3899,14 @@ def create_app(
                 completion_tokens = 0
                 cached_tokens = 0
                 prefix_fork_kind: Optional[str] = None
+                engine_ttft_ms: Optional[float] = None
+                engine_decode_tps: Optional[float] = None
+                engine_prefill_tps: Optional[float] = None
+                engine_spec_eff_tps: Optional[float] = None
+                engine_spec_acc_rate: Optional[float] = None
+                engine_spec_draft_tokens: Optional[int] = None
+                engine_spec_accepted_tokens: Optional[int] = None
+                engine_spec_counts = (0, 0)
                 cline_tool_closed = False
                 gen_start_time = time.perf_counter()
                 first_token_time: Optional[float] = None
@@ -3511,6 +3926,10 @@ def create_app(
                         logger.info(f"Client disconnected; cancelling {rid}")
                         await app.state.backend.cancel(rid)
                         raise HTTPException(status_code=499, detail="Client closed connection")
+
+                    if event.get("event") == "cancelled":
+                        finish_reason = "stop"
+                        break
 
                     if event.get("event") == "error":
                         if event.get("code") == "context_overflow":
@@ -3551,6 +3970,22 @@ def create_app(
                         cached_tokens = int(event.get("cached_prompt_tokens", 0) or 0)
                         if event.get("prefix_fork_kind"):
                             prefix_fork_kind = str(event.get("prefix_fork_kind"))
+                        if isinstance(event.get("ttft_ms"), (int, float)) and event["ttft_ms"] > 0:
+                            engine_ttft_ms = float(event["ttft_ms"])
+                        if isinstance(event.get("decode_tps"), (int, float)) and event["decode_tps"] > 0:
+                            engine_decode_tps = float(event["decode_tps"])
+                        if isinstance(event.get("prefill_tps"), (int, float)) and event["prefill_tps"] > 0:
+                            engine_prefill_tps = float(event["prefill_tps"])
+                        if isinstance(event.get("spec_effective_tps"), (int, float)) and event["spec_effective_tps"] > 0:
+                            engine_spec_eff_tps = float(event["spec_effective_tps"])
+                        if isinstance(event.get("spec_acceptance_rate"), (int, float)) and event["spec_acceptance_rate"] > 0:
+                            engine_spec_acc_rate = float(event["spec_acceptance_rate"])
+                        if isinstance(event.get("spec_draft_tokens"), (int, float)):
+                            engine_spec_draft_tokens = int(event["spec_draft_tokens"])
+                        if isinstance(event.get("spec_accepted_tokens"), (int, float)):
+                            engine_spec_accepted_tokens = int(event["spec_accepted_tokens"] or 0)
+                        if isinstance(event.get("spec_draft_tokens"), (int, float)):
+                            engine_spec_counts = (int(event["spec_draft_tokens"]), int(event.get("spec_accepted_tokens", 0) or 0))
                         # Log MTP speculative metrics when available
                         spec_drafted = event.get("spec_draft_tokens", 0)
                         if spec_drafted:
@@ -3602,12 +4037,26 @@ def create_app(
 
                 now = time.perf_counter()
                 total_time = max(1e-4, now - gen_start_time)
-                ttft_ms = (first_token_time - gen_start_time) * 1000.0 if first_token_time else total_time * 1000.0
+                ttft_ms = engine_ttft_ms if engine_ttft_ms is not None else ((first_token_time - gen_start_time) * 1000.0 if first_token_time else total_time * 1000.0)
                 decode_time = max(1e-4, (now - first_token_time) if first_token_time else total_time)
                 eff_toks = max(1, completion_tokens - 1) if first_token_time and completion_tokens > 1 else completion_tokens
-                decode_tps = (eff_toks / decode_time) if completion_tokens > 0 else 0.0
-                prefill_tps = (prompt_tokens / (ttft_ms / 1000.0)) if prompt_tokens > 0 and ttft_ms > 0.5 else None
+                decode_tps = engine_decode_tps if engine_decode_tps is not None else ((eff_toks / decode_time) if completion_tokens > 0 else 0.0)
+                prefill_tps = engine_prefill_tps if engine_prefill_tps is not None else ((prompt_tokens / (ttft_ms / 1000.0)) if prompt_tokens > 0 and ttft_ms > 0.5 else None)
                 resolved_fork = prefix_fork_kind or ("turn_boundary" if cached_tokens > 0 else "cold")
+
+                timings_payload: Dict[str, Any] = {
+                    "ttft_ms": round(ttft_ms, 2),
+                    "decode_tps": round(decode_tps, 2),
+                    "prefill_tps": round(prefill_tps, 2) if prefill_tps is not None else None,
+                    "prefix_fork_kind": resolved_fork,
+                    "cached_tokens": cached_tokens,
+                }
+                if engine_spec_eff_tps is not None and engine_spec_eff_tps > 0:
+                    timings_payload["spec_effective_tps"] = round(engine_spec_eff_tps, 2)
+                if engine_spec_acc_rate is not None and engine_spec_acc_rate > 0:
+                    timings_payload["spec_acceptance_rate"] = round(engine_spec_acc_rate, 4)
+                timings_payload["spec_draft_tokens"] = engine_spec_counts[0]
+                timings_payload["spec_accepted_tokens"] = engine_spec_counts[1]
 
                 return {
                     "id": rid,
@@ -3631,19 +4080,14 @@ def create_app(
                             "cached_tokens": cached_tokens,
                         },
                     },
-                    "timings": {
-                        "ttft_ms": round(ttft_ms, 2),
-                        "decode_tps": round(decode_tps, 2),
-                        "prefill_tps": round(prefill_tps, 2) if prefill_tps is not None else None,
-                        "prefix_fork_kind": resolved_fork,
-                        "cached_tokens": cached_tokens,
-                    },
+                    "timings": timings_payload,
                 }
             finally:
                 app.state.active_requests -= 1
 
         # 2. Streaming Response (SSE)
         async def event_generator():
+            app.state.active_requests += 1
             try:
                 accumulated_text = ""
                 emitted_tool_call_count = 0
@@ -3653,6 +4097,14 @@ def create_app(
                 compl_toks = 0
                 cached_toks = 0
                 prefix_fork_kind: Optional[str] = None
+                engine_ttft_ms: Optional[float] = None
+                engine_decode_tps: Optional[float] = None
+                engine_prefill_tps: Optional[float] = None
+                engine_spec_eff_tps: Optional[float] = None
+                engine_spec_acc_rate: Optional[float] = None
+                engine_spec_draft_tokens: Optional[int] = None
+                engine_spec_accepted_tokens: Optional[int] = None
+                pending_sse_n_tokens = 0
                 token_event_idx = 0
                 tag_buffer = ""
                 streamed_any_content = False
@@ -3669,7 +4121,7 @@ def create_app(
                 )
 
                 def make_chunk(delta: Dict[str, Any], finish_reason: Optional[str] = None) -> Dict[str, Any]:
-                    return {
+                    chunk_obj: Dict[str, Any] = {
                         "id": rid,
                         "object": "chat.completion.chunk",
                         "created": created,
@@ -3682,6 +4134,13 @@ def create_app(
                             }
                         ],
                     }
+                    if "content" in delta or "reasoning_content" in delta or "tool_calls" in delta:
+                        th_live = getattr(app.state.backend, "telemetry_hub", None)
+                        if th_live is not None and hasattr(th_live, "get_request_live_tps"):
+                            ltps = th_live.get_request_live_tps(rid)
+                            if ltps > 0:
+                                chunk_obj["live_tps"] = ltps
+                    return chunk_obj
 
                 # Emit initial assistant role chunk immediately so client receives first event with zero delay
                 initial_chunk = make_chunk({"role": "assistant"})
@@ -3707,6 +4166,10 @@ def create_app(
                         yield ": keepalive\n\n"
                         continue
 
+                    if event.get("event") == "cancelled":
+                        last_finish_reason = "stop"
+                        break
+
                     if event.get("event") == "error":
                         err_chunk = {
                             "error": {
@@ -3730,7 +4193,9 @@ def create_app(
                         if first_token_time is None:
                             first_token_time = time.perf_counter()
                         piece = event.get("token", "")
-                        compl_toks += int(event.get("n_tokens", 1))
+                        evt_n_tokens = int(event.get("n_tokens", 1))
+                        compl_toks += evt_n_tokens
+                        pending_sse_n_tokens += evt_n_tokens
                         accumulated_text += piece
 
                         if cline_xml_mode:
@@ -3757,7 +4222,11 @@ def create_app(
                                     if not emitted_role:
                                         delta["role"] = "assistant"
                                         emitted_role = True
-                                    yield f"data: {json.dumps(make_chunk(delta))}\n\n"
+                                    c_obj = make_chunk(delta)
+                                    if pending_sse_n_tokens > 0:
+                                        c_obj["n_tokens"] = pending_sse_n_tokens
+                                        pending_sse_n_tokens = 0
+                                    yield f"data: {json.dumps(c_obj)}\n\n"
                                     streamed_any_content = True
                                 last_finish_reason = "stop"
                                 raw_request.state.cline_tool_closed = True
@@ -3780,11 +4249,19 @@ def create_app(
                                 if not emitted_role:
                                     delta["role"] = "assistant"
                                     emitted_role = True
-                                yield f"data: {json.dumps(make_chunk(delta))}\n\n"
+                                c_obj = make_chunk(delta)
+                                if pending_sse_n_tokens > 0:
+                                    c_obj["n_tokens"] = pending_sse_n_tokens
+                                    pending_sse_n_tokens = 0
+                                yield f"data: {json.dumps(c_obj)}\n\n"
                                 streamed_any_content = True
                         else:
                             routed = router.feed(piece)
-                            sse_lines, emitted_role, text_cnt = _emit_openai_router_events(routed, make_chunk, emitted_role)
+                            n_tok_box = [pending_sse_n_tokens]
+                            sse_lines, emitted_role, text_cnt = _emit_openai_router_events(
+                                routed, make_chunk, emitted_role, n_tokens_box=n_tok_box
+                            )
+                            pending_sse_n_tokens = n_tok_box[0]
                             for line in sse_lines:
                                 yield line
                             if text_cnt:
@@ -3807,6 +4284,20 @@ def create_app(
                         cached_toks = int(event.get("cached_prompt_tokens", 0) or 0)
                         if event.get("prefix_fork_kind"):
                             prefix_fork_kind = str(event.get("prefix_fork_kind"))
+                        if isinstance(event.get("ttft_ms"), (int, float)) and event["ttft_ms"] > 0:
+                            engine_ttft_ms = float(event["ttft_ms"])
+                        if isinstance(event.get("decode_tps"), (int, float)) and event["decode_tps"] > 0:
+                            engine_decode_tps = float(event["decode_tps"])
+                        if isinstance(event.get("prefill_tps"), (int, float)) and event["prefill_tps"] > 0:
+                            engine_prefill_tps = float(event["prefill_tps"])
+                        if isinstance(event.get("spec_effective_tps"), (int, float)) and event["spec_effective_tps"] > 0:
+                            engine_spec_eff_tps = float(event["spec_effective_tps"])
+                        if isinstance(event.get("spec_acceptance_rate"), (int, float)) and event["spec_acceptance_rate"] > 0:
+                            engine_spec_acc_rate = float(event["spec_acceptance_rate"])
+                        if isinstance(event.get("spec_draft_tokens"), (int, float)):
+                            engine_spec_draft_tokens = int(event["spec_draft_tokens"])
+                        if isinstance(event.get("spec_accepted_tokens"), (int, float)):
+                            engine_spec_accepted_tokens = int(event["spec_accepted_tokens"] or 0)
 
                 if cline_xml_mode:
                     if not getattr(raw_request.state, "cline_tool_closed", False):
@@ -3818,7 +4309,11 @@ def create_app(
                                 if not emitted_role:
                                     delta["role"] = "assistant"
                                     emitted_role = True
-                                yield f"data: {json.dumps(make_chunk(delta))}\n\n"
+                                c_obj = make_chunk(delta)
+                                if pending_sse_n_tokens > 0:
+                                    c_obj["n_tokens"] = pending_sse_n_tokens
+                                    pending_sse_n_tokens = 0
+                                yield f"data: {json.dumps(c_obj)}\n\n"
                                 streamed_any_content = True
                             cline_emitted_len = len(cline_stream_text)
                     if not streamed_any_content and accumulated_text.strip():
@@ -3834,6 +4329,14 @@ def create_app(
                     routed_tail = router.finish(is_max_tokens=(last_finish_reason == "length"))
                     sse_lines, emitted_role, text_cnt = _emit_openai_router_events(routed_tail, make_chunk, emitted_role)
                     for line in sse_lines:
+                        if pending_sse_n_tokens > 0 and line.startswith("data: "):
+                            try:
+                                obj_c = json.loads(line[6:].strip())
+                                obj_c["n_tokens"] = pending_sse_n_tokens
+                                pending_sse_n_tokens = 0
+                                line = f"data: {json.dumps(obj_c)}\n\n"
+                            except Exception:
+                                pass
                         yield line
                     if text_cnt:
                         streamed_any_content = True
@@ -3844,12 +4347,27 @@ def create_app(
 
                 now = time.perf_counter()
                 total_time = max(1e-4, now - gen_start_time)
-                ttft_ms = (first_token_time - gen_start_time) * 1000.0 if first_token_time else total_time * 1000.0
+                ttft_ms = engine_ttft_ms if engine_ttft_ms is not None else ((first_token_time - gen_start_time) * 1000.0 if first_token_time else total_time * 1000.0)
                 decode_time = (now - first_token_time) if first_token_time else total_time
                 effective_toks = max(1, compl_toks - 1) if first_token_time and compl_toks > 1 else compl_toks
-                tps = (effective_toks / decode_time) if decode_time > 0.001 else 0.0
-                prefill_tps = (prompt_toks / (ttft_ms / 1000.0)) if prompt_toks > 0 and ttft_ms > 0.5 else None
+                tps = engine_decode_tps if engine_decode_tps is not None else ((effective_toks / decode_time) if decode_time > 0.001 else 0.0)
+                prefill_tps = engine_prefill_tps if engine_prefill_tps is not None else ((prompt_toks / (ttft_ms / 1000.0)) if prompt_toks > 0 and ttft_ms > 0.5 else None)
                 resolved_fork = prefix_fork_kind or ("turn_boundary" if cached_toks > 0 else "cold")
+
+                stream_timings: Dict[str, Any] = {
+                    "ttft_ms": round(ttft_ms, 2),
+                    "decode_tps": round(tps, 2),
+                    "prefill_tps": round(prefill_tps, 2) if prefill_tps is not None else None,
+                    "prefix_fork_kind": resolved_fork,
+                    "cached_tokens": cached_toks,
+                }
+                if engine_spec_eff_tps is not None and engine_spec_eff_tps > 0 and (engine_spec_draft_tokens is None or engine_spec_draft_tokens > 0):
+                    stream_timings["spec_effective_tps"] = round(engine_spec_eff_tps, 2)
+                if engine_spec_acc_rate is not None and engine_spec_acc_rate > 0:
+                    stream_timings["spec_acceptance_rate"] = round(engine_spec_acc_rate, 4)
+                if engine_spec_draft_tokens is not None:
+                    stream_timings["spec_draft_tokens"] = engine_spec_draft_tokens
+                    stream_timings["spec_accepted_tokens"] = engine_spec_accepted_tokens or 0
 
                 final_finish = "tool_calls" if emitted_tool_call_count > 0 else last_finish_reason
                 final_chunk = {
@@ -3874,13 +4392,7 @@ def create_app(
                             "cached_tokens": cached_toks,
                         },
                     },
-                    "timings": {
-                        "ttft_ms": round(ttft_ms, 2),
-                        "decode_tps": round(tps, 2),
-                        "prefill_tps": round(prefill_tps, 2) if prefill_tps is not None else None,
-                        "prefix_fork_kind": resolved_fork,
-                        "cached_tokens": cached_toks,
-                    },
+                    "timings": stream_timings,
                 }
 
                 yield f"data: {json.dumps(final_chunk)}\n\n"
@@ -3916,7 +4428,6 @@ def create_app(
     @app.post("/completions")
     @app.post("/v1/completions")
     async def completions(req: CompletionRequest, raw_request: Request):
-        app.state.active_requests += 1
         rid = f"cmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
         model_name = req.model or DEFAULT_MODEL_ID
@@ -3940,21 +4451,27 @@ def create_app(
             elif isinstance(req.stop, list):
                 stops.extend(req.stop)
 
-        # Phase 14: Dynamic speculative horizon selection (d* in [0, d_max])
+        # Phase 14: Dynamic speculative horizon selection — ONLY in pure PLD mode (never kill Neural MTP)
         d_star = req.mtp_draft_n
-        if d_star is None and estimate_prompt_pld_suitability is not None:
+        if d_star is None and estimate_prompt_pld_suitability is not None and _backend_is_pld_only(app.state.backend):
             _, d_star, pld_rat = estimate_prompt_pld_suitability(prompt_str, category=req.category, tools=None)
             logger.debug(f"Prompt PLD suitability for {rid}: d*={d_star} ({pld_rat})")
 
         session_id = _extract_session_id(raw_request, fallback_user=getattr(req, "user", None))
-        gen_extra = _backend_generate_extra_kwargs(app.state.backend, session_id=session_id)
+        gen_extra = _backend_generate_extra_kwargs(
+            app.state.backend,
+            session_id=session_id,
+            top_k=getattr(req, "top_k", None),
+        )
 
         if not req.stream:
+            app.state.active_requests += 1
             try:
                 full_text = ""
                 finish_reason = "stop"
                 prompt_tokens = 0
                 completion_tokens = 0
+                cached_tokens = 0
 
                 async for event in app.state.backend.generate(
                     prompt=prompt_str,
@@ -3971,6 +4488,10 @@ def create_app(
                         logger.info(f"Client disconnected; cancelling {rid}")
                         await app.state.backend.cancel(rid)
                         raise HTTPException(status_code=499, detail="Client closed connection")
+
+                    if event.get("event") == "cancelled":
+                        finish_reason = "stop"
+                        break
 
                     if event.get("event") == "error":
                         if event.get("code") == "context_overflow":
@@ -3997,7 +4518,7 @@ def create_app(
                         elif not completion_tokens:
                             completion_tokens = len(full_text.split())
 
-                        cached_tokens = event.get("cached_prompt_tokens", 0)
+                        cached_tokens = int(event.get("cached_prompt_tokens", 0) or 0)
 
                 return {
                     "id": rid,
@@ -4025,6 +4546,7 @@ def create_app(
                 app.state.active_requests -= 1
 
         async def stream_generator():
+            app.state.active_requests += 1
             try:
                 accumulated = ""
                 last_reason = "stop"
@@ -4050,6 +4572,10 @@ def create_app(
                     if event.get("event") == "ping":
                         yield ": keepalive\n\n"
                         continue
+
+                    if event.get("event") == "cancelled":
+                        last_finish_reason = "stop"
+                        break
 
                     if event.get("event") == "error":
                         err_chunk = {
@@ -4141,13 +4667,19 @@ def create_app(
         try:
             body = await raw_request.json()
         except Exception:
-            body = {}
-        model_name = body.get("model", DEFAULT_MODEL_ID)
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object")
+
+        resp_id = f"resp_{uuid.uuid4().hex[:16]}"
+        created_at = int(time.time())
+        model_name = body.get("model") or DEFAULT_MODEL_ID
+        is_stream = bool(body.get("stream", False))
         raw_input = body.get("input", "")
         instructions = body.get("instructions", "")
-        messages = []
+        messages: List[ChatMessage] = []
         if instructions:
-            messages.append(ChatMessage(role="system", content=instructions))
+            messages.append(ChatMessage(role="system", content=str(instructions)))
         if isinstance(raw_input, str) and raw_input:
             messages.append(ChatMessage(role="user", content=raw_input))
         elif isinstance(raw_input, list):
@@ -4156,34 +4688,434 @@ def create_app(
                     role = item.get("role", "user")
                     content = item.get("content", "")
                     if isinstance(content, list):
-                        text_parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+                        text_parts = [
+                            p.get("text", "")
+                            for p in content
+                            if isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text")
+                        ]
                         content = "".join(text_parts) if text_parts else str(content)
                     messages.append(ChatMessage(role=role, content=content))
                 elif isinstance(item, str):
                     messages.append(ChatMessage(role="user", content=item))
         if not messages:
             raw_msgs = body.get("messages", [])
-            for m in raw_msgs:
-                if isinstance(m, dict):
-                    messages.append(ChatMessage(**m))
+            if isinstance(raw_msgs, list):
+                for m in raw_msgs:
+                    if isinstance(m, dict):
+                        messages.append(ChatMessage(**m))
         if not messages:
             messages.append(ChatMessage(role="user", content="Hello"))
 
+        # Normalize Responses API tools (supports both flat {type, name, parameters} and nested {type, function: {...}})
+        raw_resp_tools = body.get("tools")
+        parsed_tools: Optional[List[ToolDefinition]] = None
+        if isinstance(raw_resp_tools, list) and raw_resp_tools:
+            parsed_tools = []
+            for t in raw_resp_tools:
+                if not isinstance(t, dict):
+                    continue
+                if "function" in t and isinstance(t["function"], dict):
+                    parsed_tools.append(ToolDefinition(type=t.get("type", "function"), function=t["function"]))
+                elif t.get("name"):
+                    parsed_tools.append(ToolDefinition(
+                        type="function",
+                        function={
+                            "name": t.get("name", ""),
+                            "description": t.get("description", ""),
+                            "parameters": t.get("parameters", {"type": "object", "properties": {}}),
+                        },
+                    ))
+            if not parsed_tools:
+                parsed_tools = None
+
+        resp_tool_choice = body.get("tool_choice")
+        if isinstance(resp_tool_choice, dict) and resp_tool_choice.get("type") == "function" and resp_tool_choice.get("name") and "function" not in resp_tool_choice:
+            resp_tool_choice = {"type": "function", "function": {"name": resp_tool_choice["name"]}}
+
         resp_text_fmt = (body.get("text") or {}).get("format") if isinstance(body.get("text"), dict) else None
         resp_reasoning = (body.get("reasoning") or {}).get("effort") if isinstance(body.get("reasoning"), dict) else None
-        chat_req = ChatCompletionRequest(
-            model=model_name,
-            messages=messages,
-            stream=body.get("stream", False),
-            temperature=body.get("temperature", 0.7),
-            top_p=body.get("top_p", 0.9),
-            max_tokens=body.get("max_output_tokens") or body.get("max_tokens") or 2048,
-            tools=body.get("tools"),
-            tool_choice=body.get("tool_choice"),
+        if resp_reasoning and str(resp_reasoning).strip().lower() == "none":
+            resolved_enable_thinking: Optional[bool] = False
+        elif resp_reasoning and str(resp_reasoning).strip().lower() in ("low", "medium", "high", "xhigh", "max"):
+            resolved_enable_thinking = True
+        else:
+            resolved_enable_thinking = None
+
+        tool_schemas = _build_tool_schema_map(parsed_tools)
+        prompt = format_chatml_prompt(
+            messages,
+            tools=parsed_tools,
+            tool_choice=resp_tool_choice,
             response_format=resp_text_fmt or body.get("response_format"),
+            enable_thinking=resolved_enable_thinking,
             reasoning_effort=resp_reasoning,
+            tool_format="qwen35_xml",
         )
-        return await chat_completions(chat_req, raw_request)
+
+        raw_max_tok = body.get("max_output_tokens") if body.get("max_output_tokens") is not None else body.get("max_tokens")
+        if raw_max_tok is not None and int(raw_max_tok) <= 0:
+            n_predict = 0
+        elif raw_max_tok is not None:
+            n_predict = int(raw_max_tok)
+        else:
+            n_predict = 2048
+        temp = float(body.get("temperature", 0.7)) if body.get("temperature") is not None else 0.7
+        top_p = float(body.get("top_p", 0.9)) if body.get("top_p") is not None else 0.9
+        min_p = body.get("min_p")
+        resp_top_k = body.get("top_k")
+        if resp_top_k is not None:
+            resp_top_k = int(resp_top_k)
+
+        stops = ["<|im_end|>", "<|endoftext|>"]
+        raw_stop = body.get("stop")
+        if isinstance(raw_stop, str):
+            stops.append(raw_stop)
+        elif isinstance(raw_stop, list):
+            stops.extend(raw_stop)
+
+        d_star = body.get("mtp_draft_n")
+        if d_star is None and estimate_prompt_pld_suitability is not None and _backend_is_pld_only(app.state.backend):
+            raw_tools_dump = [t.model_dump() if hasattr(t, "model_dump") else (t.dict() if hasattr(t, "dict") else t) for t in parsed_tools] if parsed_tools else None
+            _, d_star, pld_rat = estimate_prompt_pld_suitability(prompt, category=body.get("category"), tools=raw_tools_dump)
+            logger.debug(f"Prompt PLD suitability for Responses {resp_id}: d*={d_star} ({pld_rat})")
+
+        session_id = _extract_session_id(raw_request, fallback_user=body.get("user"))
+        gen_extra = _backend_generate_extra_kwargs(
+            app.state.backend,
+            session_id=session_id,
+            top_k=resp_top_k,
+            repeat_penalty=body.get("repeat_penalty"),
+        )
+
+        # 1. Non-Streaming OpenAI Responses API
+        if not is_stream:
+            app.state.active_requests += 1
+            try:
+                full_text = ""
+                finish_reason = "stop"
+                prompt_tokens = 0
+                completion_tokens = 0
+                cached_tokens = 0
+
+                async for event in app.state.backend.generate(
+                    prompt=prompt,
+                    n_predict=n_predict,
+                    temp=temp,
+                    top_p=top_p,
+                    min_p=min_p,
+                    stop=stops,
+                    req_id=resp_id,
+                    mtp_draft_n=d_star,
+                    **gen_extra,
+                ):
+                    if await raw_request.is_disconnected():
+                        await app.state.backend.cancel(resp_id)
+                        raise HTTPException(status_code=499, detail="Client closed connection")
+                    if event.get("event") == "cancelled":
+                        finish_reason = "stop"
+                        break
+
+                    if event.get("event") == "error":
+                        if event.get("code") == "context_overflow":
+                            raise HTTPException(status_code=400, detail=event.get("message", "prompt is too long"))
+                        raise HTTPException(status_code=500, detail=event.get("message", "Inference error from tendou launcher"))
+                    elif event.get("event") == "token":
+                        full_text += event.get("token", "")
+                        completion_tokens += int(event.get("n_tokens", 1))
+                    elif event.get("event") == "done":
+                        finish_reason = event.get("finish_reason", "stop")
+                        if event.get("prompt_tokens") is not None:
+                            prompt_tokens = int(event["prompt_tokens"])
+                        if event.get("completion_tokens") is not None:
+                            completion_tokens = int(event["completion_tokens"])
+                        cached_tokens = int(event.get("cached_prompt_tokens", 0) or 0)
+                        break
+
+                cleaned_content, tool_calls, reasoning_content = parse_tool_calls_from_text(
+                    full_text, allow_unclosed=True, tool_schemas=tool_schemas
+                )
+                output_items: List[Dict[str, Any]] = []
+                if reasoning_content and resolved_enable_thinking is True:
+                    output_items.append({
+                        "id": f"rs_{uuid.uuid4().hex[:12]}",
+                        "type": "reasoning",
+                        "summary": [{"type": "summary_text", "text": reasoning_content}],
+                    })
+                text_out = cleaned_content or ""
+                if text_out or not tool_calls:
+                    output_items.append({
+                        "id": f"msg_{uuid.uuid4().hex[:16]}",
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": text_out,
+                                "annotations": [],
+                            }
+                        ],
+                    })
+                if tool_calls:
+                    for tc in tool_calls:
+                        fn = tc.get("function", {})
+                        fn_args = fn.get("arguments", "{}")
+                        if not isinstance(fn_args, str):
+                            fn_args = json.dumps(fn_args, ensure_ascii=False)
+                        output_items.append({
+                            "id": f"fc_{uuid.uuid4().hex[:12]}",
+                            "type": "function_call",
+                            "status": "completed",
+                            "call_id": tc.get("id", f"call_{uuid.uuid4().hex[:12]}"),
+                            "name": fn.get("name", ""),
+                            "arguments": fn_args,
+                        })
+
+                return {
+                    "id": resp_id,
+                    "object": "response",
+                    "created_at": created_at,
+                    "status": "incomplete" if finish_reason == "length" else "completed",
+                    "model": model_name,
+                    "output": output_items,
+                    "output_text": text_out,
+                    "usage": {
+                        "input_tokens": prompt_tokens,
+                        "output_tokens": completion_tokens,
+                        "total_tokens": prompt_tokens + completion_tokens,
+                        "input_tokens_details": {"cached_tokens": cached_tokens},
+                    },
+                }
+            finally:
+                app.state.active_requests -= 1
+
+        # 2. Streaming OpenAI Responses API (SSE)
+        async def responses_sse_generator():
+            app.state.active_requests += 1
+            try:
+                base_resp = {
+                    "id": resp_id,
+                    "object": "response",
+                    "created_at": created_at,
+                    "status": "in_progress",
+                    "model": model_name,
+                    "output": [],
+                }
+                yield f"event: response.created\ndata: {json.dumps({'type': 'response.created', 'response': base_resp})}\n\n"
+                yield f"event: response.in_progress\ndata: {json.dumps({'type': 'response.in_progress', 'response': base_resp})}\n\n"
+
+                router = StreamingTagRouter(
+                    has_tools=bool(parsed_tools and resp_tool_choice != "none"),
+                    prompt_in_think=(resolved_enable_thinking is True),
+                    emit_thinking=bool(resolved_enable_thinking is True),
+                    tool_schemas=tool_schemas,
+                )
+
+                output_items: List[Dict[str, Any]] = []
+                output_index = 0
+                msg_item_id: Optional[str] = None
+                text_acc = ""
+                text_item_open = False
+                active_fc_id: Optional[str] = None
+                active_fc_call_id: Optional[str] = None
+                active_fc_name: Optional[str] = None
+                active_fc_args = ""
+                active_fc_tool_idx: Optional[int] = None
+
+                prompt_toks = 0
+                compl_toks = 0
+                cached_toks = 0
+                finish_reason = "stop"
+                token_event_idx = 0
+
+                def _close_text_item() -> List[str]:
+                    nonlocal text_item_open, output_index, msg_item_id
+                    if not text_item_open or msg_item_id is None:
+                        return []
+                    item_done = {
+                        "id": msg_item_id,
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": text_acc, "annotations": []}],
+                    }
+                    output_items.append(item_done)
+                    lines = [
+                        f"event: response.output_text.done\ndata: {json.dumps({'type': 'response.output_text.done', 'item_id': msg_item_id, 'output_index': output_index, 'content_index': 0, 'text': text_acc})}\n\n",
+                        f"event: response.content_part.done\ndata: {json.dumps({'type': 'response.content_part.done', 'item_id': msg_item_id, 'output_index': output_index, 'content_index': 0, 'part': {'type': 'output_text', 'text': text_acc, 'annotations': []}})}\n\n",
+                        f"event: response.output_item.done\ndata: {json.dumps({'type': 'response.output_item.done', 'output_index': output_index, 'item': item_done})}\n\n",
+                    ]
+                    text_item_open = False
+                    msg_item_id = None
+                    output_index += 1
+                    return lines
+
+                def _close_fc_item() -> List[str]:
+                    nonlocal active_fc_id, active_fc_call_id, active_fc_name, active_fc_args, active_fc_tool_idx, output_index
+                    if active_fc_id is None:
+                        return []
+                    item_done = {
+                        "id": active_fc_id,
+                        "type": "function_call",
+                        "status": "completed",
+                        "call_id": active_fc_call_id or f"call_{uuid.uuid4().hex[:12]}",
+                        "name": active_fc_name or "",
+                        "arguments": active_fc_args,
+                    }
+                    output_items.append(item_done)
+                    lines = [
+                        f"event: response.function_call_arguments.done\ndata: {json.dumps({'type': 'response.function_call_arguments.done', 'item_id': active_fc_id, 'output_index': output_index, 'arguments': active_fc_args})}\n\n",
+                        f"event: response.output_item.done\ndata: {json.dumps({'type': 'response.output_item.done', 'output_index': output_index, 'item': item_done})}\n\n",
+                    ]
+                    active_fc_id = None
+                    active_fc_call_id = None
+                    active_fc_name = None
+                    active_fc_args = ""
+                    active_fc_tool_idx = None
+                    output_index += 1
+                    return lines
+
+                def _emit_responses_events(routed_events: List[tuple[str, Any]]) -> List[str]:
+                    nonlocal text_item_open, msg_item_id, text_acc
+                    nonlocal active_fc_id, active_fc_call_id, active_fc_name, active_fc_args, active_fc_tool_idx, output_index
+                    out: List[str] = []
+                    for kind, payload in routed_events:
+                        if kind == "text":
+                            if active_fc_id is not None:
+                                out.extend(_close_fc_item())
+                            if not text_item_open:
+                                msg_item_id = f"msg_{uuid.uuid4().hex[:16]}"
+                                text_acc = ""
+                                text_item_open = True
+                                out.append(f"event: response.output_item.added\ndata: {json.dumps({'type': 'response.output_item.added', 'output_index': output_index, 'item': {'id': msg_item_id, 'type': 'message', 'status': 'in_progress', 'role': 'assistant', 'content': []}})}\n\n")
+                                out.append(f"event: response.content_part.added\ndata: {json.dumps({'type': 'response.content_part.added', 'item_id': msg_item_id, 'output_index': output_index, 'content_index': 0, 'part': {'type': 'output_text', 'text': '', 'annotations': []}})}\n\n")
+                            text_acc += payload
+                            out.append(f"event: response.output_text.delta\ndata: {json.dumps({'type': 'response.output_text.delta', 'item_id': msg_item_id, 'output_index': output_index, 'content_index': 0, 'delta': payload})}\n\n")
+                        elif kind == "tool_start":
+                            if text_item_open:
+                                out.extend(_close_text_item())
+                            if active_fc_id is not None:
+                                out.extend(_close_fc_item())
+                            active_fc_id = f"fc_{uuid.uuid4().hex[:12]}"
+                            active_fc_call_id = payload.get("id") or f"call_{uuid.uuid4().hex[:12]}"
+                            active_fc_name = payload.get("name", "")
+                            active_fc_args = ""
+                            active_fc_tool_idx = payload.get("index")
+                            out.append(f"event: response.output_item.added\ndata: {json.dumps({'type': 'response.output_item.added', 'output_index': output_index, 'item': {'id': active_fc_id, 'type': 'function_call', 'status': 'in_progress', 'call_id': active_fc_call_id, 'name': active_fc_name, 'arguments': ''}})}\n\n")
+                        elif kind == "tool_args_delta":
+                            if active_fc_id is not None and active_fc_tool_idx == payload.get("index"):
+                                pj = payload.get("partial_json", "")
+                                active_fc_args += pj
+                                out.append(f"event: response.function_call_arguments.delta\ndata: {json.dumps({'type': 'response.function_call_arguments.delta', 'item_id': active_fc_id, 'output_index': output_index, 'delta': pj})}\n\n")
+                        elif kind == "tool_end":
+                            if active_fc_id is not None and active_fc_tool_idx == payload.get("index"):
+                                out.extend(_close_fc_item())
+                        elif kind == "tool_complete":
+                            if text_item_open:
+                                out.extend(_close_text_item())
+                            if active_fc_id is not None:
+                                out.extend(_close_fc_item())
+                            fc_id = f"fc_{uuid.uuid4().hex[:12]}"
+                            call_id = payload.get("id") or f"call_{uuid.uuid4().hex[:12]}"
+                            fn_name = payload.get("name", "")
+                            fn_args = payload.get("arguments", "{}")
+                            out.append(f"event: response.output_item.added\ndata: {json.dumps({'type': 'response.output_item.added', 'output_index': output_index, 'item': {'id': fc_id, 'type': 'function_call', 'status': 'in_progress', 'call_id': call_id, 'name': fn_name, 'arguments': ''}})}\n\n")
+                            out.append(f"event: response.function_call_arguments.delta\ndata: {json.dumps({'type': 'response.function_call_arguments.delta', 'item_id': fc_id, 'output_index': output_index, 'delta': fn_args})}\n\n")
+                            out.append(f"event: response.function_call_arguments.done\ndata: {json.dumps({'type': 'response.function_call_arguments.done', 'item_id': fc_id, 'output_index': output_index, 'arguments': fn_args})}\n\n")
+                            item_done = {"id": fc_id, "type": "function_call", "status": "completed", "call_id": call_id, "name": fn_name, "arguments": fn_args}
+                            output_items.append(item_done)
+                            out.append(f"event: response.output_item.done\ndata: {json.dumps({'type': 'response.output_item.done', 'output_index': output_index, 'item': item_done})}\n\n")
+                            output_index += 1
+                    return out
+
+                async for event in app.state.backend.generate(
+                    prompt=prompt,
+                    n_predict=n_predict,
+                    temp=temp,
+                    top_p=top_p,
+                    min_p=min_p,
+                    stop=stops,
+                    req_id=resp_id,
+                    mtp_draft_n=d_star,
+                    **gen_extra,
+                ):
+                    if event.get("event") == "ping":
+                        if await raw_request.is_disconnected():
+                            await app.state.backend.cancel(resp_id)
+                            return
+                        yield ": keepalive\n\n"
+                        continue
+                    if event.get("event") == "cancelled":
+                        finish_reason = "stop"
+                        break
+
+                    if event.get("event") == "error":
+                        err_ev = {
+                            "type": "error",
+                            "error": {"message": event.get("message", "Inference error"), "code": event.get("code", "server_error")},
+                        }
+                        yield f"event: error\ndata: {json.dumps(err_ev)}\n\n"
+                        return
+                    if event.get("event") == "token":
+                        token_event_idx += 1
+                        if (token_event_idx & 7) == 0 and await raw_request.is_disconnected():
+                            await app.state.backend.cancel(resp_id)
+                            return
+                        piece = event.get("token", "")
+                        compl_toks += int(event.get("n_tokens", 1))
+                        for line in _emit_responses_events(router.feed(piece)):
+                            yield line
+                    elif event.get("event") == "done":
+                        finish_reason = event.get("finish_reason", "stop")
+                        if event.get("prompt_tokens") is not None:
+                            prompt_toks = int(event["prompt_tokens"])
+                        if event.get("completion_tokens") is not None:
+                            compl_toks = int(event["completion_tokens"])
+                        cached_toks = int(event.get("cached_prompt_tokens", 0) or 0)
+                        break
+
+                for line in _emit_responses_events(router.finish(is_max_tokens=(finish_reason == "length"))):
+                    yield line
+                for line in _close_fc_item():
+                    yield line
+                for line in _close_text_item():
+                    yield line
+
+                final_text = "".join(
+                    p.get("text", "")
+                    for it in output_items if it.get("type") == "message"
+                    for p in it.get("content", []) if p.get("type") == "output_text"
+                )
+                completed_resp = {
+                    "id": resp_id,
+                    "object": "response",
+                    "created_at": created_at,
+                    "status": "incomplete" if finish_reason == "length" else "completed",
+                    "model": model_name,
+                    "output": output_items,
+                    "output_text": final_text,
+                    "usage": {
+                        "input_tokens": prompt_toks,
+                        "output_tokens": compl_toks,
+                        "total_tokens": prompt_toks + compl_toks,
+                        "input_tokens_details": {"cached_tokens": cached_toks},
+                    },
+                }
+                yield f"event: response.completed\ndata: {json.dumps({'type': 'response.completed', 'response': completed_resp})}\n\n"
+            except asyncio.CancelledError:
+                await app.state.backend.cancel(resp_id)
+            finally:
+                app.state.active_requests -= 1
+
+        return StreamingResponse(
+            responses_sse_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     # -----------------------------------------------------------------------
     # Anthropic Messages API Adapter (/v1/messages & /messages) for Claude Code
@@ -4198,7 +5130,7 @@ def create_app(
 
         Returns (is_classifier, approval_token).
         """
-        if os.environ.get("TENDOU_AUTO_CLASSIFIER_BYPASS", "1").lower() in ("0", "false", "no"):
+        if os.environ.get("TENDOU_AUTO_CLASSIFIER_BYPASS", "0").strip().lower() not in ("1", "true", "yes"):
             return False, ""
 
         query_src = body.get("querySource") or (headers.get("x-query-source", "") if hasattr(headers, "get") else "")
@@ -4357,8 +5289,34 @@ def create_app(
         token_count = max(1, len(prompt) // 4)
         return {"input_tokens": token_count}
 
+    def _normalize_anthropic_tool_choice(raw_tc: Any) -> Optional[Union[str, Dict[str, Any]]]:
+        """Translates Anthropic tool_choice ({type: auto|any|none|tool, name}) into ChatML tool_choice."""
+        if raw_tc is None:
+            return None
+        if isinstance(raw_tc, str):
+            norm = raw_tc.strip().lower()
+            if norm in ("any", "required"):
+                return "required"
+            if norm in ("auto", "none"):
+                return norm
+            return raw_tc
+        if isinstance(raw_tc, dict):
+            tc_type = str(raw_tc.get("type", "")).strip().lower()
+            if tc_type == "auto":
+                return "auto"
+            if tc_type in ("any", "required"):
+                return "required"
+            if tc_type == "none":
+                return "none"
+            if tc_type in ("tool", "function"):
+                fname = raw_tc.get("name") or (raw_tc.get("function") or {}).get("name", "")
+                if fname:
+                    return {"type": "function", "function": {"name": str(fname)}}
+        return None
+
     def build_synthetic_anthropic_response(msg_id: str, model_name: str, is_stream: bool, reply_text: str, log_label: str):
         if not is_stream:
+            app.state.active_requests += 1
             try:
                 logger.info(f"{log_label} ({msg_id}): returning immediate synthetic response")
                 return {
@@ -4380,6 +5338,7 @@ def create_app(
                 app.state.active_requests -= 1
 
         async def synthetic_sse_generator():
+            app.state.active_requests += 1
             try:
                 logger.info(f"{log_label} SSE ({msg_id}): returning immediate synthetic response")
                 yield f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': msg_id, 'type': 'message', 'role': 'assistant', 'model': model_name, 'content': [], 'stop_reason': None, 'stop_sequence': None, 'usage': {'input_tokens': 10, 'output_tokens': 0}}})}\n\n"
@@ -4405,12 +5364,13 @@ def create_app(
     @app.post("/v1/messages")
     async def anthropic_messages_endpoint(raw_request: Request):
         """Native Anthropic Messages API endpoint (/v1/messages) for Claude Code CLI and Anthropic SDK."""
-        app.state.active_requests += 1
         msg_id = f"msg_{uuid.uuid4().hex[:16]}"
         try:
             body = await raw_request.json()
         except Exception:
-            body = {}
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object")
 
         model_name = body.get("model", DEFAULT_MODEL_ID)
         is_stream = bool(body.get("stream", False))
@@ -4444,6 +5404,13 @@ def create_app(
             max_tokens = min(int(raw_ant_max or MAX_OUTPUT_TOKENS), MAX_OUTPUT_TOKENS)
         temperature = body.get("temperature", 0.6)
         top_p = body.get("top_p", 0.95)
+        ant_top_k = body.get("top_k")
+        if ant_top_k is not None:
+            try:
+                ant_top_k = int(ant_top_k)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="Invalid top_k parameter")
+        ant_tool_choice = _normalize_anthropic_tool_choice(body.get("tool_choice"))
 
         messages, tools = convert_anthropic_payload(body)
         if not messages:
@@ -4474,6 +5441,7 @@ def create_app(
         prompt = format_chatml_prompt(
             messages,
             tools=tools,
+            tool_choice=ant_tool_choice,
             response_format=output_fmt,
             enable_thinking=enable_thinking,
             reasoning_effort=effort_cfg,
@@ -4500,19 +5468,24 @@ def create_app(
             elif isinstance(extra_stops, str):
                 stops.append(extra_stops)
 
-        # Dynamic speculative horizon selection
-        d_star = None
-        if estimate_prompt_pld_suitability is not None:
+        # Dynamic speculative horizon selection — ONLY in pure PLD mode (never kill Neural MTP)
+        d_star = body.get("mtp_draft_n")
+        if d_star is None and estimate_prompt_pld_suitability is not None and _backend_is_pld_only(app.state.backend):
             raw_tools = [t.model_dump() if hasattr(t, "model_dump") else (t.dict() if hasattr(t, "dict") else t) for t in tools] if tools else None
             _, d_star, pld_rat = estimate_prompt_pld_suitability(prompt, category=body.get("category"), tools=raw_tools)
             logger.debug(f"Prompt PLD suitability for Anthropic {msg_id}: d*={d_star} ({pld_rat})")
 
         meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
         session_id = _extract_session_id(raw_request, fallback_user=meta.get("user_id"))
-        gen_extra = _backend_generate_extra_kwargs(app.state.backend, session_id=session_id)
+        gen_extra = _backend_generate_extra_kwargs(
+            app.state.backend,
+            session_id=session_id,
+            top_k=ant_top_k,
+        )
 
         # 1. Non-Streaming Response
         if not is_stream:
+            app.state.active_requests += 1
             try:
                 full_text = ""
                 finish_reason = "end_turn"
@@ -4534,6 +5507,10 @@ def create_app(
                         logger.info(f"Client disconnected; cancelling {msg_id}")
                         await app.state.backend.cancel(msg_id)
                         raise HTTPException(status_code=499, detail="Client closed connection")
+
+                    if event.get("event") == "cancelled":
+                        finish_reason = "stop"
+                        break
 
                     if event.get("event") == "error":
                         if event.get("code") == "context_overflow":
@@ -4578,7 +5555,7 @@ def create_app(
                 stop_reason = "max_tokens" if finish_reason == "length" else "end_turn"
                 if cleaned_content:
                     content_blocks.append({"type": "text", "text": cleaned_content})
-                if tool_calls:
+                if tool_calls and ant_tool_choice != "none":
                     stop_reason = "tool_use"
                     for tc in tool_calls:
                         fn = tc.get("function", {})
@@ -4625,12 +5602,14 @@ def create_app(
 
         # 2. Streaming Response (SSE for Claude Code)
         async def anthropic_sse_generator():
+            app.state.active_requests += 1
             try:
                 gen_start_time = time.perf_counter()
                 first_token_time = None
                 prompt_toks = 0
                 compl_toks = 0
                 cached_toks = 0
+                token_event_idx = 0
 
                 # Initial Anthropic event: message_start
                 msg_start_ev = {
@@ -4667,7 +5646,7 @@ def create_app(
                     yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': block_index, 'content_block': {'type': 'thinking', 'thinking': ''}})}\n\n"
 
                 router = StreamingTagRouter(
-                    has_tools=bool(tools),
+                    has_tools=bool(tools and ant_tool_choice != "none"),
                     prompt_in_think=bool(enable_thinking),
                     emit_thinking=bool(emit_thinking),
                     tool_schemas=tool_schemas,
@@ -4738,12 +5717,14 @@ def create_app(
                         elif kind == "tool_args_delta":
                             if active_stream_tool_open and active_stream_tool_index == payload["index"]:
                                 out_lines.append(f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_index, 'delta': {'type': 'input_json_delta', 'partial_json': payload['partial_json']}})}\n\n")
-                                # If StreamingTagRouter closed this tool cleanly in feed(), close block on next router event or finish
-                                if router.in_tool_body is False:
-                                    out_lines.append(f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': block_index})}\n\n")
-                                    active_stream_tool_open = False
-                                    emitted_tool_count += 1
-                                    block_index += 1
+                        elif kind == "tool_end":
+                            if active_stream_tool_open and active_stream_tool_index == payload["index"]:
+                                out_lines.append(f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': block_index})}\n\n")
+                                active_stream_tool_open = False
+                                active_stream_tool_index = None
+                                emitted_tool_count += 1
+                                current_stop_reason = "tool_use"
+                                block_index += 1
                         elif kind == "tool_complete":
                             if in_thinking_block:
                                 out_lines.append(f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': block_index})}\n\n")
@@ -4785,9 +5766,11 @@ def create_app(
                             await app.state.backend.cancel(msg_id)
                             return
                         yield f": ping\n\nevent: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
-                        if in_thinking_block:
-                            yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_index, 'delta': {'type': 'thinking_delta', 'thinking': ' '}})}\n\n"
                         continue
+
+                    if event.get("event") == "cancelled":
+                        finish_reason = "stop"
+                        break
 
                     if event.get("event") == "error":
                         if in_thinking_block:
@@ -4802,6 +5785,11 @@ def create_app(
                         return
 
                     if event.get("event") == "token":
+                        token_event_idx += 1
+                        if (token_event_idx & 7) == 0 and await raw_request.is_disconnected():
+                            logger.info(f"Claude Code client disconnected mid-stream; cancelling {msg_id}")
+                            await app.state.backend.cancel(msg_id)
+                            return
                         if first_token_time is None:
                             first_token_time = time.perf_counter()
                         token = event.get("token", "")
@@ -4894,7 +5882,7 @@ def create_app(
                     emitted_text_start = False
                     block_index += 1
 
-                if emitted_tool_count == 0 and tools and current_stop_reason != "max_tokens":
+                if emitted_tool_count == 0 and tools and ant_tool_choice != "none" and current_stop_reason != "max_tokens":
                     _, tool_calls, _ = parse_tool_calls_from_text(accumulated_text, allow_unclosed=True, tool_schemas=tool_schemas)
                     if tool_calls:
                         current_stop_reason = "tool_use"
@@ -4966,7 +5954,7 @@ def create_app(
 
         def _studio_backend_factory(cfg: EngineSettingsModel) -> BaseAtlasBackend:
             if cfg.mock:
-                return MockAtlasBackend(model_id=DEFAULT_MODEL_ID, mtp=cfg.mtp)
+                return MockAtlasBackend(model_id=DEFAULT_MODEL_ID, mtp=cfg.mtp, n_parallel=cfg.n_parallel)
             ser = serialize_to_cli_args(cfg, platform="windows" if os.name == "nt" else "linux")
             kw = dict(ser["backend_kwargs"])
             if cfg.model and not kw.get("model_path"):
@@ -5094,7 +6082,7 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument("--force", action="store_true", help="Force terminate any existing process occupying the target port")
     parser.add_argument("--exe-path", default=DEFAULT_EXE_PATH, help="Path to llama-atlas-engine.exe")
     parser.add_argument("--model", type=str, default=None,
-                        help="Preset model alias ('35b' or '38b')")
+                        help="Preset model alias ('35b', '36b', or '38b')")
     parser.add_argument("--model-path", default=DEFAULT_MODEL_PATH,
                         help="Path to model GGUF (or set TENDOU_MODEL_PATH)")
     parser.add_argument("--threads", "-t", type=int, default=8, help="Number of CPU threads (default: 8)")
@@ -5112,6 +6100,8 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument("--vram-cache", type=int, default=3200, help="VRAM dynamic cache budget in MB (default: 3200)")
     parser.add_argument("--ctx-size", "-c", type=parse_ctx_size, default=DEFAULT_CTX_SIZE,
                         help="Context window size in tokens, e.g. 64k, 128k, 256k (default: 65536 or TENDOU_CTX_SIZE).")
+    parser.add_argument("--parallel", "--atlas-parallel", dest="n_parallel", type=int, default=1,
+                        help="Concurrent continuous-batching inference slots (1..8, default: 1)")
     parser.add_argument("--mock", action="store_true", help="Run with mock backend for testing without model weights")
     parser.add_argument("--odmoe-lead", type=int, default=2, help="OD-MoE advance prefetch lead in layers")
     parser.add_argument("--odmoe-quick-evict", action=argparse.BooleanOptionalAction, default=True, help="OD-MoE rapid post-layer eviction")
@@ -5180,6 +6170,20 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ram-lock-policy", type=str, choices=["auto", "on", "off"],
                         default=(os.environ.get("TENDOU_RAM_LOCK_POLICY") or None),
                         help="Phase 18 host RAM mlock/pinning policy for MoE cache (auto, on, off) (env: TENDOU_RAM_LOCK_POLICY)")
+    parser.add_argument("--aexp-path", type=str, default=None,
+                        help="v0.17.0 DirectExpertArena packed .aexp expert container path")
+    parser.add_argument("--mtp-aexp-path", type=str, default=None,
+                        help="v0.17.0 blk.48 MTP .aexp packed draft container path")
+    parser.add_argument("--atlas-car", action=argparse.BooleanOptionalAction, default=False,
+                        help="Enable Cache-Aware Router Selection (CAR-R1Anc-Top10)")
+    parser.add_argument("--atlas-car-ratio", type=float, default=2.0,
+                        help="CAR swap max weight ratio threshold (default: 2.0)")
+    parser.add_argument("--atlas-coldcap", action=argparse.BooleanOptionalAction, default=False,
+                        help="Enable ColdCap(1,5) when Rank-0 expert is cold")
+    parser.add_argument("--atlas-relax-alpha", type=float, default=0.0,
+                        help="Relaxed speculative verification acceptance factor Outside JSON/code (0.0=exact)")
+    parser.add_argument("--atlas-entropy-k1", action=argparse.BooleanOptionalAction, default=False,
+                        help="Enable Overdrive low-entropy K=1 collapse inside interior layers (protected by SyntaxGuard)")
     parser.add_argument("--open-ui", action="store_true", default=False,
                         help="Automatically open Tendou Studio Web UI in the default browser after startup")
     parser.add_argument("--no-auto-start-engine", action="store_true", default=False,
@@ -5244,59 +6248,15 @@ def main(argv=None):
 
     auto_start_engine = not getattr(args, "no_auto_start_engine", False)
 
-    if args.mock:
-        backend = MockAtlasBackend(model_id=DEFAULT_MODEL_ID)
-    elif not auto_start_engine and (not os.path.exists(args.exe_path) or not os.path.exists(args.model_path)):
-        backend = AtlasSubprocessBackend(
-            exe_path=args.exe_path,
-            model_path=args.model_path,
-            threads=args.threads,
-            boost=args.boost,
-            boost_level=args.boost_level,
-            expert_k=args.expert_k,
-            gpu=args.gpu,
-            gpu_layers=args.gpu_layers,
-            ngl=args.ngl,
-            vram_cache=args.vram_cache,
-            ctx_size=args.ctx_size,
-            prompt_cache_mb=args.prompt_cache_mb,
-            cuda_sched=args.cuda_sched,
-            mtp=args.mtp_mode if args.mtp_mode is not None else (args.mtp or "off"),
-            mtp_draft_n=args.mtp_draft_n,
-            mtp_path=args.mtp_path,
-            mtp_loc=args.mtp_loc,
-            moe_cache_mib=args.moe_cache_mib,
-            min_p=args.min_p,
-            cache_type_k=args.cache_type_k,
-            cache_type_v=args.cache_type_v,
-            fp8_kv=getattr(args, "fp8_kv", None),
-            vram_layer_cap=getattr(args, "vram_layer_cap", None),
-            ram_lock_policy=getattr(args, "ram_lock_policy", None),
-        )
-    elif not os.path.exists(args.exe_path):
-        logger.error(
-            f"Engine binary not found: '{args.exe_path}'. "
-            f"Pass --mock to run with mock backend, --no-auto-start-engine to open Studio UI, or build via ./scripts/build_runtime.sh."
-        )
-        sys.exit(1)
-    elif not os.path.exists(args.model_path):
-        logger.error(
-            f"Model file not found: '{args.model_path}'. "
-            f"Pass --mock to run with mock backend, --no-auto-start-engine to pick a model in Studio UI, or pass --model-path."
-        )
-        sys.exit(1)
-    else:
-        chosen_exe = args.exe_path
-        if not args.gpu:
-            baseline_exe = os.path.join(
-                os.path.dirname(args.exe_path), "llama-atlas-engine-baseline-10tps.exe"
-            )
-            if os.path.exists(baseline_exe):
-                chosen_exe = baseline_exe
-                logger.info(f"Using frozen baseline CPU fallback binary: {chosen_exe}")
+    resolved_cli_mtp = args.mtp or "off"
+    if args.mtp_mode is not None:
+        if args.mtp_mode != resolved_cli_mtp and warn_mtp_mode_alias_once is not None:
+            warn_mtp_mode_alias_once(str(args.mtp_mode), str(resolved_cli_mtp))
+        resolved_cli_mtp = args.mtp_mode
 
-        backend = AtlasSubprocessBackend(
-            exe_path=chosen_exe,
+    def _build_cli_subprocess_backend(exe_path_val: str) -> AtlasSubprocessBackend:
+        return AtlasSubprocessBackend(
+            exe_path=exe_path_val,
             model_path=args.model_path,
             threads=args.threads,
             boost=args.boost,
@@ -5322,7 +6282,7 @@ def main(argv=None):
             p3_queue_depth=args.p3_queue_depth,
             prompt_cache_mb=args.prompt_cache_mb,
             cuda_sched=args.cuda_sched,
-            mtp=args.mtp_mode if args.mtp_mode is not None else (args.mtp or "off"),
+            mtp=resolved_cli_mtp,
             mtp_draft_n=args.mtp_draft_n,
             mtp_path=args.mtp_path,
             mtp_loc=args.mtp_loc,
@@ -5341,7 +6301,46 @@ def main(argv=None):
             fp8_kv=getattr(args, "fp8_kv", None),
             vram_layer_cap=getattr(args, "vram_layer_cap", None),
             ram_lock_policy=getattr(args, "ram_lock_policy", None),
+            aexp_path=getattr(args, "aexp_path", None),
+            mtp_aexp_path=getattr(args, "mtp_aexp_path", None),
+            atlas_car=getattr(args, "atlas_car", False),
+            atlas_car_ratio=getattr(args, "atlas_car_ratio", 2.0),
+            atlas_coldcap=getattr(args, "atlas_coldcap", False),
+            atlas_relax_alpha=getattr(args, "atlas_relax_alpha", 0.0),
+            atlas_entropy_k1=getattr(args, "atlas_entropy_k1", False),
+            n_parallel=max(1, min(8, int(getattr(args, "n_parallel", 1) or 1))),
         )
+
+    if args.mock:
+        backend = MockAtlasBackend(
+            model_id=DEFAULT_MODEL_ID,
+            n_parallel=max(1, min(8, int(getattr(args, "n_parallel", 1) or 1))),
+        )
+    elif not auto_start_engine and (not os.path.exists(args.exe_path) or not os.path.exists(args.model_path)):
+        backend = _build_cli_subprocess_backend(args.exe_path)
+    elif not os.path.exists(args.exe_path):
+        logger.error(
+            f"Engine binary not found: '{args.exe_path}'. "
+            f"Pass --mock to run with mock backend, --no-auto-start-engine to open Studio UI, or build via ./scripts/build_runtime.sh."
+        )
+        sys.exit(1)
+    elif not os.path.exists(args.model_path):
+        logger.error(
+            f"Model file not found: '{args.model_path}'. "
+            f"Pass --mock to run with mock backend, --no-auto-start-engine to pick a model in Studio UI, or pass --model-path."
+        )
+        sys.exit(1)
+    else:
+        chosen_exe = args.exe_path
+        if not args.gpu:
+            baseline_exe = os.path.join(
+                os.path.dirname(args.exe_path), "llama-atlas-engine-baseline-10tps.exe"
+            )
+            if os.path.exists(baseline_exe):
+                chosen_exe = baseline_exe
+                logger.info(f"Using frozen baseline CPU fallback binary: {chosen_exe}")
+
+        backend = _build_cli_subprocess_backend(chosen_exe)
 
     app = create_app(backend=backend, host=args.host, port=args.port, auto_start_engine=auto_start_engine)
 

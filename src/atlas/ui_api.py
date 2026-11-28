@@ -11,6 +11,7 @@ and live console log streaming.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -20,7 +21,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -47,17 +48,78 @@ from src.atlas.ui_config import (
     compute_settings_diff,
     get_presets,
     get_settings_schema,
+    sanitize_settings_for_model,
     serialize_to_cli_args,
     settings_from_backend,
+    validate_exe_path,
 )
 from src.atlas.ui_telemetry import TelemetryHub, TelemetryLogHandler
 
 logger = logging.getLogger("atlas.ui_api")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+_POSIX_BLOCKED_SCAN_ROOTS = (
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32",
+    "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/usr", "/var",
+)
+
+
+def _validate_scan_directory(raw_dir: str) -> Path:
+    """Validates a user-provided model scan directory, blocking filesystem roots and OS system directories."""
+    target_dir = Path(raw_dir).expanduser()
+    if not target_dir.is_dir():
+        raise HTTPException(status_code=400, detail=f"Directory not found: {raw_dir}")
+    try:
+        resolved = target_dir.resolve(strict=True)
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid directory '{raw_dir}': {exc}")
+
+    # Block filesystem root ('/', 'C:\', etc.)
+    if resolved == resolved.parent:
+        raise HTTPException(status_code=400, detail=f"Scanning filesystem root is not allowed: {resolved}")
+
+    if os.name == "nt":
+        win_sys = [
+            Path(os.environ.get("SystemRoot", r"C:\Windows")),
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")),
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")),
+            Path(os.environ.get("ProgramData", r"C:\ProgramData")),
+        ]
+        for blk in win_sys:
+            try:
+                blk_r = blk.resolve()
+                if resolved == blk_r or resolved.is_relative_to(blk_r):
+                    raise HTTPException(status_code=400, detail=f"Scanning system directory is not allowed: {resolved}")
+            except HTTPException:
+                raise
+            except (OSError, ValueError):
+                continue
+    else:
+        for blk_str in _POSIX_BLOCKED_SCAN_ROOTS:
+            blk = Path(blk_str)
+            try:
+                if resolved == blk or resolved.is_relative_to(blk):
+                    raise HTTPException(status_code=400, detail=f"Scanning system directory is not allowed: {resolved}")
+            except HTTPException:
+                raise
+            except ValueError:
+                continue
+    return resolved
+
+
+def _verify_optional_ui_token(request: Request) -> None:
+    """Enforces X-Tendou-Token header (or ?token= for SSE) when TENDOU_UI_TOKEN is configured."""
+    expected = os.environ.get("TENDOU_UI_TOKEN", "").strip()
+    if not expected:
+        return
+    provided = (request.headers.get("X-Tendou-Token") or request.query_params.get("token") or "").strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-Tendou-Token")
+
 
 class ModelScanRequest(BaseModel):
     directory: str = Field(..., min_length=1, description="Directory path to scan for .gguf models")
+    max_depth: int = Field(default=4, ge=0, le=4, description="Maximum directory walk depth (<= 4)")
 
 
 class EngineActionRequest(BaseModel):
@@ -99,20 +161,47 @@ class StudioRuntimeContext:
         self.chat_store = ChatStore(chats_dir)
         self.telemetry = telemetry or TelemetryHub()
         self.lifecycle_lock = asyncio.Lock()
+        self.shutdown_event = asyncio.Event()
 
         self.hw: HardwareProfile = probe_hardware()
         self.extra_model_dirs: List[str] = []
         self.last_error: Optional[str] = None
         self.engine_status: str = "ready" if auto_started else "stopped"
 
-        # Snapshot current backend settings as baseline
+        # Snapshot current backend settings as baseline and load persisted Studio profile
         current_backend = getattr(app.state, "backend", None)
-        self.running_settings: EngineSettingsModel = (
+        baseline_settings: EngineSettingsModel = (
             settings_from_backend(current_backend, host=host, port=port)
             if current_backend is not None
             else EngineSettingsModel(host=host, port=port)
         )
-        self.saved_settings: EngineSettingsModel = self.running_settings.model_copy(deep=True)
+        persisted_settings = self.profile_store.load(fallback=baseline_settings)
+        # Keep active bind host/port and ensure any persisted exe_path still passes whitelist
+        persisted_dump = persisted_settings.model_dump()
+        persisted_dump["host"] = host
+        persisted_dump["port"] = port
+        if persisted_dump.get("exe_path") is not None:
+            try:
+                persisted_dump["exe_path"] = validate_exe_path(persisted_dump["exe_path"], repo_root=REPO_ROOT)
+            except ValueError:
+                persisted_dump["exe_path"] = baseline_settings.exe_path
+        persisted_dump = sanitize_settings_for_model(
+            persisted_dump, persisted_dump.get("model_path"), persisted_dump.get("model")
+        )
+        try:
+            loaded_profile = EngineSettingsModel(**persisted_dump)
+        except Exception:
+            loaded_profile = baseline_settings.model_copy(deep=True)
+
+        if auto_started:
+            self.running_settings: EngineSettingsModel = baseline_settings
+            self.saved_settings: EngineSettingsModel = loaded_profile
+        else:
+            self.saved_settings = loaded_profile
+            self.running_settings = loaded_profile.model_copy(deep=True)
+
+        self._autotune_cache_key: Optional[tuple] = None
+        self._autotune_cache_val: Optional[Dict[str, Any]] = None
         self.last_benchmark_result: Optional[Dict[str, Any]] = None
         self.benchmark_running: bool = False
 
@@ -131,7 +220,7 @@ class StudioRuntimeContext:
             setattr(backend, "telemetry_hub", self.telemetry)
 
     def compute_current_status(self) -> str:
-        if self.engine_status in ("starting", "restarting"):
+        if self.engine_status in ("starting", "stopping", "restarting"):
             return self.engine_status
         backend = getattr(self.app.state, "backend", None)
         if backend is None:
@@ -163,9 +252,26 @@ class StudioRuntimeContext:
     def active_autotune_plan(self) -> Optional[Dict[str, Any]]:
         mpath = self.running_settings.model_path
         if mpath and os.path.isfile(mpath):
+            ck, cv = self.running_settings.normalized_kv()
+            try:
+                st = os.stat(mpath)
+                mtime_ns = st.st_mtime_ns
+            except OSError:
+                mtime_ns = 0
+            cache_key = (
+                mpath,
+                mtime_ns,
+                self.running_settings.ctx_size,
+                self.running_settings.gpu_layers,
+                self.running_settings.vram_layer_cap,
+                ck,
+                cv,
+                self.running_settings.fp8_kv,
+            )
+            if self._autotune_cache_key == cache_key:
+                return self._autotune_cache_val
             try:
                 topo = inspect_model_topology(mpath)
-                ck, cv = self.running_settings.normalized_kv()
                 plan = compute_auto_plan(
                     self.hw,
                     topo,
@@ -176,7 +282,10 @@ class StudioRuntimeContext:
                     explicit_cache_type_v=cv,
                     explicit_fp8_kv=self.running_settings.fp8_kv,
                 )
-                return asdict(plan)
+                result = asdict(plan)
+                self._autotune_cache_key = cache_key
+                self._autotune_cache_val = result
+                return result
             except Exception:
                 return None
         return None
@@ -184,28 +293,36 @@ class StudioRuntimeContext:
     async def start_engine(self, req: Optional[EngineActionRequest] = None) -> Dict[str, Any]:
         async with self.lifecycle_lock:
             target_cfg = self._resolve_target_settings(req)
-            if req is None or req.save_profile:
-                self.saved_settings = target_cfg.model_copy(deep=True)
-                try:
-                    self.profile_store.save(self.saved_settings)
-                except Exception as exc:
-                    logger.warning("Failed to save studio profile: %s", exc)
 
             cur = getattr(self.app.state, "backend", None)
             if cur is not None and self.compute_current_status() == "ready" and not compute_settings_diff(self.running_settings, target_cfg):
+                if req is None or req.save_profile:
+                    self.saved_settings = target_cfg.model_copy(deep=True)
+                    try:
+                        self.profile_store.save(self.saved_settings)
+                    except Exception as exc:
+                        logger.warning("Failed to save studio profile: %s", exc)
                 return {"status": "ready", "message": "Engine is already running with the requested configuration."}
 
             self.engine_status = "starting"
             self.last_error = None
+            await self._drain_active_requests(timeout_s=5.0)
             try:
                 if cur is not None:
                     await cur.stop()
-                self.telemetry.reset_gpu_peak()
+                    self.app.state.backend = None
+                self.telemetry.reset_engine_session()
                 new_backend = self.backend_factory(target_cfg)
                 self._attach_backend_telemetry(new_backend)
                 await new_backend.start()
                 self.app.state.backend = new_backend
                 self.running_settings = target_cfg.model_copy(deep=True)
+                if req is None or req.save_profile:
+                    self.saved_settings = target_cfg.model_copy(deep=True)
+                    try:
+                        self.profile_store.save(self.saved_settings)
+                    except Exception as exc:
+                        logger.warning("Failed to save studio profile: %s", exc)
                 self.engine_status = "ready"
                 proc_obj = getattr(new_backend, "proc", None)
                 self.telemetry.set_engine_pid(getattr(proc_obj, "pid", None) if proc_obj is not None else None)
@@ -217,6 +334,7 @@ class StudioRuntimeContext:
                 )
                 return {"status": "ready", "model": self.active_model_id()}
             except Exception as exc:
+                self.app.state.backend = None
                 self.engine_status = "error"
                 self.last_error = str(exc)
                 self.telemetry.set_engine_pid(None)
@@ -230,16 +348,28 @@ class StudioRuntimeContext:
 
     async def stop_engine(self) -> Dict[str, Any]:
         async with self.lifecycle_lock:
-            await self._drain_active_requests(timeout_s=5.0)
+            self.engine_status = "stopping"
             cur = getattr(self.app.state, "backend", None)
+            if cur is not None:
+                cancel_all_fn = getattr(cur, "cancel_all", None)
+                if callable(cancel_all_fn):
+                    try:
+                        await cancel_all_fn()
+                    except Exception:
+                        pass
+            await self._drain_active_requests(timeout_s=1.0)
             if cur is not None:
                 try:
                     await cur.stop()
                 except Exception as exc:
                     logger.warning("Error stopping engine: %s", exc)
+                if isinstance(getattr(cur, "prefix_fork_counts", None), dict):
+                    cur.prefix_fork_counts = {"root_anchor": 0, "turn_boundary": 0, "exact": 0, "cold": 0}
+                self.app.state.backend = None
             self.engine_status = "stopped"
             self.last_error = None
             self.telemetry.set_engine_pid(None)
+            self.telemetry.reset_engine_session()
             await asyncio.to_thread(self.telemetry.maybe_refresh_system_metrics, True)
             self.telemetry.push_log("[STUDIO] Engine stopped cleanly; VRAM released.", source="server", level="INFO")
             return {"status": "stopped"}
@@ -248,27 +378,31 @@ class StudioRuntimeContext:
         async with self.lifecycle_lock:
             target_cfg = self._resolve_target_settings(req)
             diffs = compute_settings_diff(self.running_settings, target_cfg)
-            if req is None or req.save_profile:
-                self.saved_settings = target_cfg.model_copy(deep=True)
-                try:
-                    self.profile_store.save(self.saved_settings)
-                except Exception as exc:
-                    logger.warning("Failed to save studio profile: %s", exc)
 
-            self.engine_status = "restarting"
+            self.engine_status = "stopping"
             self.last_error = None
             await self._drain_active_requests(timeout_s=5.0)
+            self.engine_status = "restarting"
             old_backend = getattr(self.app.state, "backend", None)
             try:
                 if old_backend is not None:
                     await old_backend.stop()
+                    self.app.state.backend = None
+                    if isinstance(getattr(old_backend, "prefix_fork_counts", None), dict):
+                        old_backend.prefix_fork_counts = {"root_anchor": 0, "turn_boundary": 0, "exact": 0, "cold": 0}
                 self.telemetry.set_engine_pid(None)
-                self.telemetry.reset_gpu_peak()
+                self.telemetry.reset_engine_session()
                 new_backend = self.backend_factory(target_cfg)
                 self._attach_backend_telemetry(new_backend)
                 await new_backend.start()
                 self.app.state.backend = new_backend
                 self.running_settings = target_cfg.model_copy(deep=True)
+                if req is None or req.save_profile:
+                    self.saved_settings = target_cfg.model_copy(deep=True)
+                    try:
+                        self.profile_store.save(self.saved_settings)
+                    except Exception as exc:
+                        logger.warning("Failed to save studio profile: %s", exc)
                 self.engine_status = "ready"
                 proc_obj = getattr(new_backend, "proc", None)
                 self.telemetry.set_engine_pid(getattr(proc_obj, "pid", None) if proc_obj is not None else None)
@@ -284,8 +418,10 @@ class StudioRuntimeContext:
                     "applied_diff": diffs,
                 }
             except Exception as exc:
+                self.app.state.backend = None
                 self.engine_status = "error"
                 self.last_error = str(exc)
+                self.telemetry.set_engine_pid(None)
                 self.telemetry.push_log(f"[STUDIO] Hot-swap restart failed: {exc}", source="server", level="ERROR")
                 raise HTTPException(status_code=500, detail=f"Engine restart failed: {exc}")
 
@@ -294,9 +430,17 @@ class StudioRuntimeContext:
         if req is not None:
             if req.settings:
                 base.update(req.settings)
+                if "mtp" in req.settings and "mtp_mode" not in req.settings:
+                    base["mtp_mode"] = None
             if req.model_path:
                 base["model_path"] = req.model_path
                 base["model"] = None
+        if base.get("exe_path") is not None:
+            try:
+                base["exe_path"] = validate_exe_path(base.get("exe_path"), repo_root=REPO_ROOT)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        base = sanitize_settings_for_model(base, base.get("model_path"), base.get("model"))
         return EngineSettingsModel(**base)
 
 
@@ -357,7 +501,11 @@ def _load_benchmark_history() -> Dict[str, Any]:
 
 def create_ui_router(ctx: StudioRuntimeContext) -> APIRouter:
     """Creates the /api/ui/* FastAPI APIRouter bound to StudioRuntimeContext."""
-    router = APIRouter(prefix="/api/ui", tags=["Tendou Studio Control Plane"])
+    router = APIRouter(
+        prefix="/api/ui",
+        tags=["Tendou Studio Control Plane"],
+        dependencies=[Depends(_verify_optional_ui_token)],
+    )
 
     @router.get("/state")
     async def get_studio_state():
@@ -370,6 +518,7 @@ def create_ui_router(ctx: StudioRuntimeContext) -> APIRouter:
             active_http_requests=getattr(ctx.app.state, "active_requests", 0),
             record_history=False,
         )
+        autotune_plan = await asyncio.to_thread(ctx.active_autotune_plan)
         return {
             "status": status,
             "last_error": ctx.last_error,
@@ -386,7 +535,7 @@ def create_ui_router(ctx: StudioRuntimeContext) -> APIRouter:
                 "uptime_sec": info.get("uptime_sec", 0),
             },
             "hardware": asdict(ctx.hw),
-            "autotune_plan": ctx.active_autotune_plan(),
+            "autotune_plan": autotune_plan,
             "settings": ctx.saved_settings.model_dump(),
             "running_settings": ctx.running_settings.model_dump(),
             "pending_restart": len(compute_settings_diff(ctx.running_settings, ctx.saved_settings)) > 0,
@@ -397,7 +546,7 @@ def create_ui_router(ctx: StudioRuntimeContext) -> APIRouter:
     async def stream_telemetry(request: Request):
         async def _gen():
             try:
-                while True:
+                while not ctx.shutdown_event.is_set():
                     if await request.is_disconnected():
                         break
                     backend = getattr(ctx.app.state, "backend", None)
@@ -408,7 +557,11 @@ def create_ui_router(ctx: StudioRuntimeContext) -> APIRouter:
                         record_history=True,
                     )
                     yield f"data: {json.dumps(payload)}\n\n"
-                    await asyncio.sleep(0.25)  # 4 Hz live TPS updates
+                    try:
+                        await asyncio.wait_for(ctx.shutdown_event.wait(), timeout=0.25)
+                        break
+                    except asyncio.TimeoutError:
+                        pass
             except asyncio.CancelledError:
                 return
 
@@ -446,10 +599,8 @@ def create_ui_router(ctx: StudioRuntimeContext) -> APIRouter:
 
     @router.post("/models/scan")
     async def scan_models_directory(req: ModelScanRequest):
-        target_dir = Path(req.directory).expanduser()
-        if not target_dir.is_dir():
-            raise HTTPException(status_code=400, detail=f"Directory not found: {req.directory}")
-        resolved = str(target_dir.resolve())
+        resolved_path = _validate_scan_directory(req.directory)
+        resolved = str(resolved_path)
         if resolved not in ctx.extra_model_dirs:
             ctx.extra_model_dirs.append(resolved)
         models = await asyncio.to_thread(
@@ -458,6 +609,7 @@ def create_ui_router(ctx: StudioRuntimeContext) -> APIRouter:
             extra_dirs=ctx.extra_model_dirs,
             hw=ctx.hw,
             ctx_size=ctx.saved_settings.ctx_size,
+            max_depth=min(req.max_depth, 4),
         )
         return {
             "scanned": resolved,
@@ -483,6 +635,14 @@ def create_ui_router(ctx: StudioRuntimeContext) -> APIRouter:
     async def update_config(payload: Dict[str, Any]):
         merged = ctx.saved_settings.model_dump()
         merged.update(payload)
+        if "mtp" in payload and "mtp_mode" not in payload:
+            merged["mtp_mode"] = None
+        if merged.get("exe_path") is not None:
+            try:
+                merged["exe_path"] = validate_exe_path(merged.get("exe_path"), repo_root=REPO_ROOT)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        merged = sanitize_settings_for_model(merged, merged.get("model_path"), merged.get("model"))
         try:
             new_cfg = EngineSettingsModel(**merged)
         except Exception as exc:
@@ -512,8 +672,10 @@ def create_ui_router(ctx: StudioRuntimeContext) -> APIRouter:
         )
 
     @router.get("/config/presets")
-    async def get_config_presets():
-        return {"presets": get_presets()}
+    async def get_config_presets(model_path: Optional[str] = None):
+        target_model = model_path or ctx.saved_settings.model_path or ctx.running_settings.model_path
+        target_alias = None if model_path else (ctx.saved_settings.model or ctx.running_settings.model)
+        return {"presets": get_presets(model_path=target_model, model_alias=target_alias)}
 
     @router.post("/engine/start")
     async def engine_start(req: Optional[EngineActionRequest] = None):
@@ -623,6 +785,7 @@ def create_ui_router(ctx: StudioRuntimeContext) -> APIRouter:
                 t0 = time.perf_counter()
                 first_tok_t: Optional[float] = None
                 tokens = 0
+                done_ev: Dict[str, Any] = {}
                 out_chunks: List[str] = []
                 if not backend_has_telemetry:
                     ctx.telemetry.on_request_start(rid, prompt_tokens=est_prompt_tokens)
@@ -639,32 +802,58 @@ def create_ui_router(ctx: StudioRuntimeContext) -> APIRouter:
                         n_tok = int(ev.get("n_tokens", 1))
                         if first_tok_t is None:
                             first_tok_t = now
-                            ctx.telemetry.on_prefill_done(
-                                ttft_ms=(now - t0) * 1000.0,
-                                prompt_tokens=est_prompt_tokens,
-                            )
+                            if not backend_has_telemetry:
+                                ctx.telemetry.on_prefill_done(
+                                    ttft_ms=(now - t0) * 1000.0,
+                                    prompt_tokens=est_prompt_tokens,
+                                )
                         tokens += n_tok
                         if not backend_has_telemetry:
                             ctx.telemetry.on_token(n_tok)
                         out_chunks.append(ev.get("token", ""))
+                    elif etype == "done":
+                        done_ev = ev
                     elif etype == "error":
                         raise RuntimeError(ev.get("message", "Engine error"))
                 t_end = time.perf_counter()
-                ttft_ms = round(((first_tok_t or t_end) - t0) * 1000.0, 2)
-                dec_s = max(0.001, t_end - (first_tok_t or t0))
-                dec_tps = round(max(1, tokens - 1) / dec_s, 2) if tokens > 1 else round(tokens / dec_s, 2)
+                eng_ttft = done_ev.get("ttft_ms")
+                ttft_ms = round(float(eng_ttft), 2) if isinstance(eng_ttft, (int, float)) and eng_ttft > 0 else round(((first_tok_t or t_end) - t0) * 1000.0, 2)
+                eng_toks = done_ev.get("completion_tokens")
+                final_tokens = int(eng_toks) if isinstance(eng_toks, (int, float)) and eng_toks > 0 else tokens
+                eng_prompt_toks = done_ev.get("prompt_tokens")
+                final_prompt_tokens = int(eng_prompt_toks) if isinstance(eng_prompt_toks, (int, float)) and eng_prompt_toks > 0 else est_prompt_tokens
+                eng_dec = done_ev.get("decode_tps")
+                if isinstance(eng_dec, (int, float)) and eng_dec > 0:
+                    dec_tps = round(float(eng_dec), 2)
+                else:
+                    dec_s = max(0.001, t_end - (first_tok_t or t0))
+                    dec_tps = round(max(1, final_tokens - 1) / dec_s, 2) if final_tokens > 1 else round(final_tokens / dec_s, 2)
+                eng_spec_eff = done_ev.get("spec_effective_tps")
+                spec_eff_tps = round(float(eng_spec_eff), 2) if isinstance(eng_spec_eff, (int, float)) and eng_spec_eff > 0 else None
+                eng_spec_acc = done_ev.get("spec_acceptance_rate")
+                spec_acc_rate = round(float(eng_spec_acc), 4) if isinstance(eng_spec_acc, (int, float)) and eng_spec_acc >= 0 else None
+                spec_drafts = int(done_ev["spec_draft_tokens"]) if isinstance(done_ev.get("spec_draft_tokens"), (int, float)) else None
+                spec_accepts = int(done_ev["spec_accepted_tokens"]) if isinstance(done_ev.get("spec_accepted_tokens"), (int, float)) else None
                 if not backend_has_telemetry:
                     ctx.telemetry.on_request_done(
-                        prompt_tokens=est_prompt_tokens,
-                        completion_tokens=tokens,
+                        prompt_tokens=final_prompt_tokens,
+                        completion_tokens=final_tokens,
                         ttft_ms=ttft_ms,
                         decode_tps=dec_tps,
+                        spec_effective_tps=spec_eff_tps,
+                        spec_acceptance_rate=spec_acc_rate,
+                        spec_draft_tokens=spec_drafts,
+                        spec_accepted_tokens=spec_accepts,
                     )
                 return {
                     "pass": pass_label,
                     "ttft_ms": ttft_ms,
                     "decode_tps": dec_tps,
-                    "tokens": tokens,
+                    "spec_effective_tps": spec_eff_tps,
+                    "spec_acceptance_rate": spec_acc_rate,
+                    "spec_draft_tokens": spec_drafts,
+                    "spec_accepted_tokens": spec_accepts,
+                    "tokens": final_tokens,
                     "elapsed_s": round(t_end - t0, 3),
                     "preview": "".join(out_chunks)[:240],
                 }
@@ -701,10 +890,9 @@ def create_ui_router(ctx: StudioRuntimeContext) -> APIRouter:
 
     @router.get("/logs/stream")
     async def stream_logs(request: Request, replay: int = Query(default=100, ge=0, le=500)):
-        sub = ctx.telemetry.subscribe_logs()
-        _, q = sub
-
         async def _gen():
+            sub = ctx.telemetry.subscribe_logs()
+            _, q = sub
             try:
                 if replay > 0:
                     for entry in ctx.telemetry.get_recent_logs(limit=replay):

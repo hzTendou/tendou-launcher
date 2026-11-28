@@ -9,15 +9,116 @@ Linux/Windows CLI preview serialization, and atomic JSON profile persistence.
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import shlex
+import struct
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+logger = logging.getLogger("atlas.ui_config")
+_MTP_MODE_ALIAS_WARNED = False
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PROFILE_PATH = REPO_ROOT / "config" / "studio_profile.json"
+
+
+def warn_mtp_mode_alias_once(mtp_mode: str, mtp: str) -> None:
+    """Logs a single deduplicated warning when legacy mtp_mode alias overrides mtp."""
+    global _MTP_MODE_ALIAS_WARNED
+    if not _MTP_MODE_ALIAS_WARNED:
+        _MTP_MODE_ALIAS_WARNED = True
+        logger.warning(
+            "Deprecated 'mtp_mode=%s' alias is overriding 'mtp=%s'; prefer setting 'mtp' directly.",
+            mtp_mode,
+            mtp,
+        )
+
+
+def _allowed_exe_directories(repo_root: Path = REPO_ROOT) -> List[Path]:
+    """Returns resolved allowlisted directories for tendou-engine binaries."""
+    candidates: List[Path] = []
+    releases_dir = repo_root / "releases"
+    if releases_dir.is_dir():
+        for p in releases_dir.glob("*/bin"):
+            if p.is_dir():
+                candidates.append(p)
+        for p in releases_dir.glob("*/bin/*"):
+            if p.is_dir():
+                candidates.append(p)
+    llama_dir = repo_root / "llama.cpp"
+    if llama_dir.is_dir():
+        for p in llama_dir.glob("build*/bin*"):
+            if p.is_dir():
+                candidates.append(p)
+        for p in llama_dir.glob("build*/bin*/*"):
+            if p.is_dir():
+                candidates.append(p)
+    extra_env = os.environ.get("TENDOU_ALLOWED_EXE_DIRS", "")
+    if extra_env:
+        for raw_dir in extra_env.split(os.pathsep):
+            raw_dir = raw_dir.strip()
+            if raw_dir:
+                p = Path(raw_dir).expanduser()
+                if p.is_dir():
+                    candidates.append(p)
+    resolved_dirs: List[Path] = []
+    seen: set[str] = set()
+    for d in candidates:
+        try:
+            rd = d.resolve(strict=True)
+        except OSError:
+            continue
+        key = str(rd)
+        if key not in seen:
+            seen.add(key)
+            resolved_dirs.append(rd)
+    return resolved_dirs
+
+
+def validate_exe_path(exe_path: Optional[str], repo_root: Path = REPO_ROOT) -> Optional[str]:
+    """
+    Validates that exe_path points to an existing executable binary inside an allowlisted directory
+    (releases/*/bin/, llama.cpp/build*/bin*/, or TENDOU_ALLOWED_EXE_DIRS).
+    Returns normalized resolved path string or None if empty; raises ValueError otherwise.
+    """
+    if exe_path is None:
+        return None
+    raw = str(exe_path).strip()
+    if not raw:
+        return None
+    try:
+        candidate = Path(raw).expanduser()
+        if not candidate.exists() or not candidate.is_file():
+            raise ValueError(f"exe_path does not exist or is not a regular file: {raw}")
+        resolved = candidate.resolve(strict=True)
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"Invalid exe_path '{raw}': {exc}") from exc
+
+    if os.name == "nt":
+        if resolved.suffix.lower() not in (".exe", ".com"):
+            raise ValueError(f"exe_path must be an executable binary (.exe): {raw}")
+    else:
+        if not os.access(resolved, os.X_OK):
+            raise ValueError(f"exe_path is not executable: {raw}")
+
+    allowed_dirs = _allowed_exe_directories(repo_root=repo_root)
+    for allowed in allowed_dirs:
+        try:
+            if resolved.is_relative_to(allowed):
+                return str(resolved)
+        except ValueError:
+            continue
+    raise ValueError(
+        f"exe_path '{raw}' is outside allowlisted engine binary directories "
+        "(releases/*/bin/, llama.cpp/build*/bin*/, or TENDOU_ALLOWED_EXE_DIRS)"
+    )
 
 
 class EngineSettingsModel(BaseModel):
@@ -28,10 +129,11 @@ class EngineSettingsModel(BaseModel):
     port: int = Field(default=8000, ge=1, le=65535, description="HTTP server port")
     force: bool = Field(default=False, description="Force terminate process occupying target port")
     exe_path: Optional[str] = Field(default=None, description="Path to tendou-engine binary (auto-resolved if empty)")
-    model: Optional[str] = Field(default=None, description="Preset alias ('35b' or '38b')")
+    model: Optional[str] = Field(default=None, description="Preset alias ('35b', '36b', or '38b')")
     model_path: Optional[str] = Field(default=None, description="Absolute path to GGUF model file")
     threads: int = Field(default=8, ge=1, le=64, description="CPU worker threads (8 optimal on Zen 4/5)")
     ctx_size: int = Field(default=65536, ge=2048, le=262144, description="Context window size in tokens")
+    n_parallel: int = Field(default=1, ge=1, le=8, description="Concurrent continuous-batching inference slots (--atlas-parallel, 1..8)")
     mock: bool = Field(default=False, description="Run with mock backend (no model weights)")
     min_p: float = Field(default=0.0, ge=0.0, le=1.0, description="Minimum probability sampling threshold")
 
@@ -50,7 +152,7 @@ class EngineSettingsModel(BaseModel):
 
     # 3. MoE Cache & Dynamic-K
     boost: bool = Field(default=True, description="Enable Dynamic-K boost pruning for higher decode TPS")
-    boost_level: int = Field(default=2, ge=1, le=3, description="Boost level: 1 (Quality-safe), 2 (Turbo), 3 (Ultra K=1)")
+    boost_level: Optional[int] = Field(default=None, ge=1, le=3, description="Boost level: None (AutoTune), 1 (Quality-safe), 2 (Turbo), 3 (Ultra K=1)")
     expert_k: int = Field(default=5, ge=1, le=12, description="Active MoE experts per token (--atlas-k)")
     moe_cache_mib: int = Field(default=2048, ge=0, le=65536, description="Tier-1 Split-MoE RAM/GPU cache budget (MiB)")
     moe_cache_cpu_share: Optional[str] = Field(default="auto", description="Adaptive MoE miss CPU share ('auto' or 0.0..1.0)")
@@ -91,6 +193,51 @@ class EngineSettingsModel(BaseModel):
     tlep_guard: float = Field(default=1.5, ge=0.0, le=20.0, description="TLEP minimum slack guard margin (ms)")
     tlep_bw: int = Field(default=128, ge=16, le=2048, description="TLEP predictive prefetch bandwidth budget (MB)")
 
+    # 6. v0.17.0 Turbo & DirectExpertArena (.aexp)
+    aexp_path: Optional[str] = Field(default=None, description="Path to packed .aexp expert container")
+    mtp_aexp_path: Optional[str] = Field(default=None, description="Path to packed blk.48 MTP .aexp draft container")
+    atlas_car: bool = Field(default=False, description="Enable Cache-Aware Router Selection (CAR-R1Anc-Top10)")
+    atlas_car_ratio: float = Field(default=2.0, ge=1.0, le=6.0, description="CAR swap candidate weight ratio threshold")
+    atlas_coldcap: bool = Field(default=False, description="Enable ColdCap(1,5) swap when Rank-0 is cold outside JSON/code")
+    atlas_relax_alpha: float = Field(default=0.0, ge=0.0, le=0.5, description="Relaxed speculative verification tolerance outside JSON/code")
+    atlas_entropy_k1: bool = Field(default=False, description="Overdrive low-entropy K=1 collapse on interior MoE layers (SyntaxGuard protected)")
+
+    @field_validator("vram_layer_cap", mode="before")
+    @classmethod
+    def _validate_vram_layer_cap(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        s = str(v).strip().lower()
+        if s == "":
+            return None
+        if s in ("auto", "all"):
+            return s
+        try:
+            iv = int(s)
+        except ValueError as exc:
+            raise ValueError(f"vram_layer_cap must be 'auto', 'all', or a non-negative integer (got {v!r})") from exc
+        if iv < 0 or iv > 128:
+            raise ValueError(f"vram_layer_cap integer must be in [0, 128] (got {iv})")
+        return str(iv)
+
+    @field_validator("moe_cache_cpu_share", mode="before")
+    @classmethod
+    def _validate_moe_cache_cpu_share(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        s = str(v).strip().lower()
+        if s == "":
+            return None
+        if s == "auto":
+            return "auto"
+        try:
+            fv = float(s)
+        except ValueError as exc:
+            raise ValueError(f"moe_cache_cpu_share must be 'auto' or a float in [0.0, 1.0] (got {v!r})") from exc
+        if not math.isfinite(fv) or fv < 0.0 or fv > 1.0:
+            raise ValueError(f"moe_cache_cpu_share must be finite and in [0.0, 1.0] (got {fv})")
+        return f"{fv:g}"
+
     def normalized_kv(self) -> tuple[Optional[str], Optional[str]]:
         k = None if (self.cache_type_k in (None, "", "auto")) else self.cache_type_k
         v = None if (self.cache_type_v in (None, "", "auto")) else self.cache_type_v
@@ -103,6 +250,7 @@ SETTINGS_GROUPS: List[Dict[str, str]] = [
     {"id": "moe_cache", "label": "MoE Cache & Dynamic-K", "description": "3-tier MoE residency, Boost Dynamic-K pruning, and FFN chunking"},
     {"id": "prefetch_io", "label": "Prefetch & Async I/O", "description": "OD-MoE lead, SPICE confidence thresholds, P2/P3 async pipelines"},
     {"id": "speculative_tlep", "label": "Speculative (MTP) & TLEP", "description": "Opt-in MTP drafting (default OFF) and TLEP lookahead controls"},
+    {"id": "v17_turbo", "label": "v0.17 Turbo & .aexp", "description": "DirectExpertArena (.aexp), CAR-R1Anc, ColdCap, and Overdrive hardware limits"},
     {"id": "cli_profiles", "label": "CLI Preview & Profiles", "description": "Live Linux/Windows command serializer and profile management"},
 ]
 
@@ -119,9 +267,10 @@ def get_settings_schema(ram_total_gb: float = 16.0, vram_total_mb: float = 8151.
     fields: List[Dict[str, Any]] = [
         # Core & Server
         {"key": "model_path", "label": "Model GGUF Path", "cli_flag": "--model-path", "group": "core", "type": "string", "nullable": True, "description": "Absolute path to primary .gguf model file"},
-        {"key": "model", "label": "Model Alias Preset", "cli_flag": "--model", "group": "core", "type": "select", "choices": ["", "35b", "38b"], "nullable": True, "description": "Short alias ('35b' or '38b')"},
+        {"key": "model", "label": "Model Alias Preset", "cli_flag": "--model", "group": "core", "type": "select", "choices": ["", "35b", "36b", "38b"], "nullable": True, "description": "Short alias ('35b', '36b', or '38b')"},
         {"key": "threads", "label": "CPU Threads", "cli_flag": "--threads", "group": "core", "type": "slider", "min": 1, "max": 32, "step": 1, "description": "Worker threads (8 recommended on 8C/16T Zen 4/5)"},
         {"key": "ctx_size", "label": "Context Window", "cli_flag": "--ctx-size", "group": "core", "type": "number", "min": 2048, "max": 262144, "step": 2048, "quick_values": [4096, 8192, 16384, 32768, 65536, 131072, 262144], "description": "Total KV context tokens (<=8K uses q8_0, >=16K uses f8_e4m3 automatically)"},
+        {"key": "n_parallel", "label": "Parallel Slots", "cli_flag": "--atlas-parallel", "group": "core", "type": "slider", "min": 1, "max": 8, "step": 1, "description": "Concurrent continuous-batching inference slots (1..8)"},
         {"key": "host", "label": "Bind Host", "cli_flag": "--host", "group": "core", "type": "string", "description": "Server bind address (127.0.0.1 or 0.0.0.0)"},
         {"key": "port", "label": "Server Port", "cli_flag": "--port", "group": "core", "type": "number", "min": 1, "max": 65535, "step": 1, "description": "HTTP port for Studio Web UI and OpenAI/Anthropic API"},
         {"key": "min_p", "label": "Min-P Threshold", "cli_flag": "--min-p", "group": "core", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.01, "description": "Minimum probability sampling cutoff"},
@@ -144,7 +293,7 @@ def get_settings_schema(ram_total_gb: float = 16.0, vram_total_mb: float = 8151.
 
         # MoE Cache & Dynamic-K
         {"key": "boost", "label": "Dynamic-K Boost Mode", "cli_flag": "--boost / --no-boost", "group": "moe_cache", "type": "boolean", "description": "Enable synchronized Dynamic-K expert pruning for peak decode TPS"},
-        {"key": "boost_level", "label": "Boost Level", "cli_flag": "--boost-level", "group": "moe_cache", "type": "select", "choices": [1, 2, 3], "description": "1 = Quality-Safe (4/3/2), 2 = Turbo (4/3/2 + outer K=1), 3 = Ultra Max TPS"},
+        {"key": "boost_level", "label": "Boost Level", "cli_flag": "--boost-level", "group": "moe_cache", "type": "select", "choices": [1, 2, 3], "nullable": True, "description": "None = AutoTune, 1 = Quality-Safe (4/3/2), 2 = Turbo (4/3/2 + outer K=1), 3 = Ultra Max TPS"},
         {"key": "expert_k", "label": "Active Experts (--atlas-k)", "cli_flag": "--atlas-k", "group": "moe_cache", "type": "slider", "min": 1, "max": 10, "step": 1, "description": "Active MoE experts evaluated per token"},
         {"key": "moe_cache_mib", "label": "MoE Host Cache (MiB)", "cli_flag": "--moe-cache-mib", "group": "moe_cache", "type": "slider", "min": 0, "max": 16384, "step": 256, "description": "Tier-1 Split-MoE RAM cache budget"},
         {"key": "moe_cache_cpu_share", "label": "MoE Miss CPU Share", "cli_flag": "--moe-cache-cpu-share", "group": "moe_cache", "type": "string", "nullable": True, "quick_values": ["auto", "0.0", "0.25", "0.50", "0.75", "1.0"], "description": "'auto' (closed-loop cost model) or fixed 0.0..1.0"},
@@ -170,7 +319,7 @@ def get_settings_schema(ram_total_gb: float = 16.0, vram_total_mb: float = 8151.
 
         # Speculative (MTP) & TLEP
         {"key": "mtp", "label": "MTP Speculative Mode", "cli_flag": "--mtp", "group": "speculative_tlep", "type": "select", "choices": ["off", "pld", "ram", "vram", "hybrid", "atlas", "auto"], "safety_warning": low_ram_warn, "description": "Default OFF. Opt-in PLD (zero VRAM) or Neural MTP drafting"},
-        {"key": "mtp_mode", "label": "MTP Mode Alias", "cli_flag": "--mtp-mode", "group": "speculative_tlep", "type": "select", "choices": ["", "off", "pld", "ram", "vram", "hybrid", "atlas", "auto"], "nullable": True, "description": "Optional alias overriding --mtp"},
+        {"key": "mtp_mode", "label": "MTP Mode Alias", "cli_flag": "--mtp-mode", "group": "speculative_tlep", "type": "select", "choices": ["", "off", "pld", "ram", "vram", "hybrid", "atlas", "auto"], "nullable": True, "safety_warning": low_ram_warn, "description": "Deprecated alias overriding --mtp (prefer --mtp)"},
         {"key": "mtp_loc", "label": "MTP Placement Location", "cli_flag": "--mtp-loc", "group": "speculative_tlep", "type": "select", "choices": ["", "ram", "vram", "hybrid", "auto"], "nullable": True, "description": "Tensor placement for Neural MTP head"},
         {"key": "mtp_draft_n", "label": "MTP Draft Horizon", "cli_flag": "--mtp-draft-n", "group": "speculative_tlep", "type": "slider", "min": 0, "max": 6, "step": 1, "description": "Draft tokens per verification step"},
         {"key": "mtp_path", "label": "MTP Draft GGUF Path", "cli_flag": "--mtp-path", "group": "speculative_tlep", "type": "string", "nullable": True, "description": "Optional separate draft model GGUF path"},
@@ -178,6 +327,15 @@ def get_settings_schema(ram_total_gb: float = 16.0, vram_total_mb: float = 8151.
         {"key": "tlep_depth", "label": "TLEP Max Depth", "cli_flag": "--tlep-depth", "group": "speculative_tlep", "type": "slider", "min": 1, "max": 12, "step": 1, "description": "Maximum lookahead horizon"},
         {"key": "tlep_guard", "label": "TLEP Slack Guard (ms)", "cli_flag": "--tlep-guard", "group": "speculative_tlep", "type": "slider", "min": 0.0, "max": 10.0, "step": 0.25, "description": "Minimum slack guard margin"},
         {"key": "tlep_bw", "label": "TLEP Bandwidth Budget (MB)", "cli_flag": "--tlep-bw", "group": "speculative_tlep", "type": "slider", "min": 32, "max": 1024, "step": 32, "description": "Predictive prefetch bandwidth budget"},
+
+        # v0.17 Turbo & .aexp
+        {"key": "aexp_path", "label": ".aexp Expert Container Path", "cli_flag": "--aexp-path", "group": "v17_turbo", "type": "string", "nullable": True, "description": "4 KiB-aligned DirectExpertArena (.aexp) container path for zero-overhead NVMe/SLRU expert loading"},
+        {"key": "mtp_aexp_path", "label": "MTP blk.48 .aexp Container", "cli_flag": "--mtp-aexp-path", "group": "v17_turbo", "type": "string", "nullable": True, "description": "Packed Q2_0 .aexp container for blk.48 MTP draft head (~0.66 GiB)"},
+        {"key": "atlas_car", "label": "Cache-Aware Router (CAR-R1Anc)", "cli_flag": "--atlas-car", "group": "v17_turbo", "type": "boolean", "description": "Prefer RAM-resident candidates within weight ratio when Ranks>=1 are cold (Rank-0 & edge layers locked)"},
+        {"key": "atlas_car_ratio", "label": "CAR Weight Ratio Limit", "cli_flag": "--atlas-car-ratio", "group": "v17_turbo", "type": "slider", "min": 1.0, "max": 6.0, "step": 0.1, "description": "Maximum router weight ratio allowed when swapping a cold non-Rank-0 expert for a RAM-resident one"},
+        {"key": "atlas_coldcap", "label": "ColdCap(1,5) Boost", "cli_flag": "--atlas-coldcap", "group": "v17_turbo", "type": "boolean", "description": "Temporarily widen CAR swap window to R=5.0/floor=0.03 when Rank-0 is cold outside JSON/code syntax"},
+        {"key": "atlas_relax_alpha", "label": "Relaxed Verify Alpha", "cli_flag": "--atlas-relax-alpha", "group": "v17_turbo", "type": "slider", "min": 0.0, "max": 0.5, "step": 0.05, "description": "Allow near-argmax speculative draft acceptance in prose (strictly disabled inside JSON/code brackets)"},
+        {"key": "atlas_entropy_k1", "label": "Overdrive Entropy-K1 Collapse", "cli_flag": "--atlas-entropy-k1", "group": "v17_turbo", "type": "boolean", "description": "Collapse peaked interior MoE routing to K=1 outside JSON/code (extreme speed boost with slight prose trade-off)"},
     ]
 
     return {
@@ -189,14 +347,303 @@ def get_settings_schema(ram_total_gb: float = 16.0, vram_total_mb: float = 8151.
     }
 
 
-def get_presets() -> List[Dict[str, Any]]:
-    """Returns built-in Enterprise Studio presets (MTP always OFF by default)."""
+def detect_model_family(model_path: Optional[str], model_alias: Optional[str] = None) -> str:
+    """Identifies the model family ('qwen3.8', 'qwen3.6-35b', 'qwen3.5-122b', or 'generic')."""
+    alias = (model_alias or "").strip().lower()
+    if alias in ("38b", "38", "197b", "qwen3.8", "qwen3.8-flash-next"):
+        return "qwen3.8"
+    if alias in ("35b", "36b", "35", "36", "qwen3.6", "qwen3.6-35b"):
+        return "qwen3.6-35b"
+    raw = (model_path or "").lower()
+    if any(k in raw for k in ("qwen3.8", "qwen38", "flash-next", "38b", "197b", "iq3_xxs")):
+        return "qwen3.8"
+    if any(k in raw for k in ("qwen3.6", "qwen36", "35b", "36b")):
+        return "qwen3.6-35b"
+    if any(k in raw for k in ("122b", "qwen3.5")):
+        return "qwen3.5-122b"
+    return "generic"
+
+
+def _existing_repo_rel(rel: str) -> Optional[str]:
+    return rel if (REPO_ROOT / rel).is_file() else None
+
+
+_GGUF_MTP_CACHE: Dict[Tuple[str, int, int], bool] = {}
+
+
+def gguf_has_embedded_mtp(model_path: Optional[str]) -> bool:
+    """Fast header-only GGUF check returning True if the file embeds NextN/MTP layers."""
+    if not model_path:
+        return False
+    p = Path(model_path)
+    if not p.is_file():
+        return False
+    try:
+        st = p.stat()
+    except OSError:
+        return False
+    cache_key = (str(p.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    cached = _GGUF_MTP_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    found = False
+    try:
+        with open(p, "rb") as f:
+            if f.read(4) != b"GGUF":
+                _GGUF_MTP_CACHE[cache_key] = False
+                return False
+            _ver, _n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
+
+            def rstr() -> str:
+                n = struct.unpack("<Q", f.read(8))[0]
+                return f.read(n).decode("utf-8", "replace")
+
+            fmts = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+
+            def skip_val(t: int) -> None:
+                if t in fmts:
+                    f.seek(struct.calcsize(fmts[t]), 1)
+                elif t == 8:
+                    rstr()
+                elif t == 9:
+                    et, cnt = struct.unpack("<IQ", f.read(12))
+                    if et in fmts:
+                        f.seek(cnt * struct.calcsize(fmts[et]), 1)
+                    elif et == 8:
+                        for _ in range(cnt):
+                            rstr()
+                    else:
+                        for _ in range(cnt):
+                            skip_val(et)
+                else:
+                    raise ValueError(f"Unsupported GGUF type {t}")
+
+            for _ in range(n_kv):
+                key = rstr()
+                vtype = struct.unpack("<I", f.read(4))[0]
+                if key.endswith(".nextn_predict_layers") and vtype in (4, 5, 10, 11):
+                    val = int(struct.unpack(fmts[vtype], f.read(struct.calcsize(fmts[vtype])))[0])
+                    if val > 0:
+                        found = True
+                        break
+                else:
+                    skip_val(vtype)
+    except Exception:
+        found = False
+
+    _GGUF_MTP_CACHE[cache_key] = found
+    return found
+
+
+def resolve_v17_assets_for_model(
+    model_path: Optional[str],
+    profile_kind: str = "balanced_hyper",
+    model_alias: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolves model-compatible .aexp and speculative drafting settings."""
+    family = detect_model_family(model_path, model_alias)
+    if family == "generic" and not model_path and not model_alias:
+        family = "qwen3.8"
+
+    use_spec = profile_kind in ("max_velocity", "overdrive_max")
+    if family == "qwen3.8":
+        aexp_rel = (
+            "models/qwen3.8-gsq-rco-iq3_xxs/Qwen3.8-Flash-Next-lossless.aexp"
+            if profile_kind == "lossless_turbo"
+            else "models/qwen3.8-gsq-rco-iq3_xxs/Qwen3.8-Flash-Next-opt2a.aexp"
+        )
+        return {
+            "family": family,
+            "aexp_path": aexp_rel,
+            "mtp": "hybrid" if use_spec else "off",
+            "mtp_loc": "hybrid" if use_spec else None,
+            "mtp_path": "models/mtp/Qwen3.8-Flash-Next-MTP-Q4_0.gguf" if use_spec else None,
+            "mtp_aexp_path": "models/mtp/Qwen3.8-Flash-Next-MTP-q2.aexp" if use_spec else None,
+            "mtp_draft_n": 3 if use_spec else 2,
+        }
+
+    if family == "qwen3.6-35b":
+        opt2a_rel = _existing_repo_rel("models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-opt2a.aexp")
+        lossless_rel = _existing_repo_rel("models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-lossless.aexp")
+        aexp_sel = lossless_rel if profile_kind == "lossless_turbo" else opt2a_rel
+        has_emb_mtp = gguf_has_embedded_mtp(model_path)
+        return {
+            "family": family,
+            "aexp_path": aexp_sel,
+            "mtp": ("vram" if has_emb_mtp else "pld") if use_spec else "off",
+            "mtp_loc": "vram" if (use_spec and has_emb_mtp) else None,
+            "mtp_path": None,
+            "mtp_aexp_path": None,
+            "mtp_draft_n": (2 if has_emb_mtp else 3) if use_spec else 2,
+        }
+
+    has_emb_mtp = gguf_has_embedded_mtp(model_path)
+    return {
+        "family": family,
+        "aexp_path": None,
+        "mtp": ("hybrid" if has_emb_mtp else "pld") if use_spec else "off",
+        "mtp_loc": "hybrid" if (use_spec and has_emb_mtp) else None,
+        "mtp_path": None,
+        "mtp_aexp_path": None,
+        "mtp_draft_n": 3 if use_spec else 2,
+    }
+
+
+def _is_38b_asset(path_val: Optional[str]) -> bool:
+    p = (path_val or "").lower()
+    return any(k in p for k in ("qwen3.8", "qwen38", "flash-next", "38b"))
+
+
+def _is_36b_asset(path_val: Optional[str]) -> bool:
+    p = (path_val or "").lower()
+    return any(k in p for k in ("qwen3.6", "qwen36", "35b", "36b"))
+
+
+def sanitize_settings_for_model(
+    settings: Dict[str, Any],
+    model_path: Optional[str] = None,
+    model_alias: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Removes or remaps cross-model .aexp and MTP draft paths so hot-swapping 38B <-> 36B never crashes."""
+    out = dict(settings)
+    if out.get("n_parallel") is not None:
+        try:
+            out["n_parallel"] = max(1, min(8, int(out["n_parallel"])))
+        except (TypeError, ValueError):
+            out["n_parallel"] = 1
+    eff_path = model_path if model_path is not None else out.get("model_path")
+    eff_alias = model_alias if model_alias is not None else out.get("model")
+    family = detect_model_family(eff_path, eff_alias)
+    if family == "generic" and not eff_path and not eff_alias:
+        return out
+
+    aexp_val = out.get("aexp_path")
+    mtp_val = out.get("mtp_path")
+    mtp_aexp_val = out.get("mtp_aexp_path")
+    phys_map_val = out.get("physical_map")
+
+    if family != "qwen3.8":
+        has_emb_mtp = gguf_has_embedded_mtp(eff_path)
+        if _is_38b_asset(aexp_val):
+            kind = "lossless_turbo" if "lossless" in str(aexp_val).lower() else "balanced_hyper"
+            out["aexp_path"] = resolve_v17_assets_for_model(eff_path, kind, eff_alias)["aexp_path"]
+        if _is_38b_asset(phys_map_val):
+            out["physical_map"] = None
+        leaked_38b_mtp = _is_38b_asset(mtp_val) or _is_38b_asset(mtp_aexp_val)
+        if _is_38b_asset(mtp_val):
+            out["mtp_path"] = None
+        if _is_38b_asset(mtp_aexp_val):
+            out["mtp_aexp_path"] = None
+        neural_modes = ("ram", "vram", "hybrid", "atlas", "auto")
+        if has_emb_mtp:
+            if leaked_38b_mtp and out.get("mtp") in neural_modes:
+                out["mtp"] = "vram"
+                out["mtp_loc"] = "vram"
+                out["mtp_aexp_path"] = None
+                out["mtp_mode"] = None
+            elif out.get("mtp") == "vram":
+                out["mtp_loc"] = "vram"
+                out["mtp_path"] = None
+                out["mtp_aexp_path"] = None
+                out["mtp_mode"] = None
+        elif not out.get("mtp_path"):
+            if out.get("mtp") in neural_modes:
+                out["mtp"] = "pld"
+                out["mtp_loc"] = None
+            if out.get("mtp_mode") in neural_modes:
+                out["mtp_mode"] = "pld"
+                out["mtp_loc"] = None
+    else:
+        if _is_36b_asset(aexp_val):
+            kind = "lossless_turbo" if "lossless" in str(aexp_val).lower() else "balanced_hyper"
+            cand = resolve_v17_assets_for_model(eff_path, kind, eff_alias)["aexp_path"]
+            out["aexp_path"] = cand if (cand and (REPO_ROOT / cand).is_file()) else None
+        if _is_36b_asset(phys_map_val):
+            out["physical_map"] = None
+        if _is_36b_asset(mtp_val):
+            out["mtp_path"] = None
+        if _is_36b_asset(mtp_aexp_val):
+            out["mtp_aexp_path"] = None
+        # Studio 38B 64K VRAM protection: Qwen3.8 in GPU mode must clamp ctx_size <= 65536 to prevent cudaMalloc OOM
+        raw_ctx = out.get("ctx_size")
+        if out.get("gpu", True) and raw_ctx is not None:
+            try:
+                if int(raw_ctx) > 65536:
+                    logger.warning(
+                        "Qwen3.8 GPU VRAM protection: clamping ctx_size %s -> 65536 (64K).",
+                        raw_ctx,
+                    )
+                    out["ctx_size"] = 65536
+            except (TypeError, ValueError):
+                pass
+
+    return out
+
+
+def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Returns built-in Enterprise & v0.17.1 Turbo Studio profiles tailored to the active model."""
+    family = detect_model_family(model_path, model_alias)
+    if family == "generic" and not model_path and not model_alias:
+        family = "qwen3.8"
+
+    a_lossless = resolve_v17_assets_for_model(model_path, "lossless_turbo", model_alias)
+    a_balanced = resolve_v17_assets_for_model(model_path, "balanced_hyper", model_alias)
+    a_velocity = resolve_v17_assets_for_model(model_path, "max_velocity", model_alias)
+    a_overdrive = resolve_v17_assets_for_model(model_path, "overdrive_max", model_alias)
+
+    is_36b = (family == "qwen3.6-35b")
+    is_36b_emb_mtp = is_36b and gguf_has_embedded_mtp(model_path)
+    edge_note = "Rank-0 ve L0/L1/L38/L39 katmanları kilitli" if is_36b else "Rank-0 ve L0/L1/L46/L47 katmanları kilitli"
+    lossless_hw = (
+        "Zero-Copy Hot-RAM mmap + AVX-512/AVX2 x4 + PLE LRU"
+        if (is_36b and not a_lossless["aexp_path"])
+        else ".aexp DirectArena SLRU (%80/%20) + AVX-512/AVX2 x4 + PLE LRU"
+    )
+    balanced_hw = (
+        "36B Dual-Pool opt2a Q2_0 .aexp (~9.3 GiB) + CAR-R1Anc R=2.0"
+        if (is_36b and a_balanced["aexp_path"])
+        else ("36B Zero-Copy Hot-RAM + CAR-R1Anc R=2.0" if is_36b else "opt2a Q2_0 .aexp (32 GiB) + CAR-R1Anc R=2.0")
+    )
+    vel_badge = ("Full-VRAM blk.40 MTP" if is_36b_emb_mtp else "0-VRAM PLD++") if is_36b else "Hybrid MTP+PLD++"
+    vel_hw = (
+        "36B Dual-Pool opt2a .aexp + Tam VRAM blk.40 MTP (K=2, n=2) + ColdCap"
+        if is_36b_emb_mtp
+        else (
+            "36B Dual-Pool opt2a .aexp + 0-VRAM PLD++ (n=3) + ColdCap"
+            if is_36b
+            else "opt2a .aexp + blk.48 Q2_0 MTP .aexp (n=3) + ColdCap(1,5) + PLD++"
+        )
+    )
+    od_hw = (
+        "36B Dual-Pool opt2a .aexp + Tam VRAM blk.40 MTP (K=2, n=2) + CAR R=2.4 + ColdCap + Entropy-K1"
+        if is_36b_emb_mtp
+        else (
+            "36B Dual-Pool opt2a .aexp + PLD++ (n=3) + CAR R=2.4 + ColdCap + Entropy-K1"
+            if is_36b
+            else "Maks. 8 GiB VRAM + 16 GiB RAM SLRU + 8 NVMe O_DIRECT worker + AVX-512 + Coherent 512E"
+        )
+    )
+    od_desc = (
+        "36B (Qwen3.6-35B-A3B-MTP, 40L + blk.40 NextN MTP, 256E) için donanımı sonuna kadar zorlar: 2-havuzlu opt2a .aexp + Tam VRAM blk.40 sinirsel MTP (K=2, n=2, ~364 MiB VRAM), "
+        "CAR R=2.4, ColdCap, Entropy-K1 (L2–37 düşük entropili adımlarda K=1 daraltma) ve SyntaxGuard korumalı α=0.30 doğrulama kullanır."
+        if is_36b_emb_mtp
+        else (
+            "36B (Qwen3.6-35B-A3B, 40L x 256E) için donanımı sonuna kadar zorlar: 2-havuzlu opt2a .aexp + 0-VRAM PLD++ (n=3), "
+            "CAR R=2.4, ColdCap, Entropy-K1 (L2–37 düşük entropili adımlarda K=1 daraltma) ve SyntaxGuard korumalı α=0.30 doğrulama kullanır."
+            if is_36b
+            else "512E tutarlılığını koruyarak donanımı zorlar: opt2a .aexp + blk.48 Q2_0 MTP (n=3) + PLD++, CAR R=2.0, ColdCap(2.5x üst sınır), α=0.15 SyntaxGuard doğrulama ve lead=4 / 16-aday agresif asenkron NVMe ön-yükleme (CUDA Yield, quick_evict kapalı) kullanır."
+        )
+    )
+
     return [
         {
-            "id": "autotune_optimal",
-            "name": "AutoTune Optimal",
-            "badge": "Recommended",
-            "description": "v0.16.3 Model-Aware AutoTune: 6-8 GPU layers on 35B, safe 2 layers on 38B, 3-regime Zero-Copy Hot-RAM, 512-bit AVX-512 VNNI, Boost L2, MTP OFF.",
+            "id": "lossless_turbo",
+            "name": "Kayıpsız Turbo (Lossless)",
+            "badge": "0% Kalite Kaybı",
+            "quality_note": "Orijinal tensörlerle birebir (0% kalite kaybı)",
+            "hardware_note": lossless_hw,
+            "description": "Kayıpsız .aexp DirectExpertArena (4 KiB O_DIRECT/OVERLAPPED SLRU) veya Zero-Copy Hot-RAM, 32 MiB PLE LRU ve AVX-512/AVX2 x4 çekirdekleriyle kaliteyi sıfır ödün vererek hızlandırır.",
             "overrides": {
                 "threads": 8,
                 "gpu": True,
@@ -207,40 +654,175 @@ def get_presets() -> List[Dict[str, Any]]:
                 "fp8_kv": None,
                 "cache_type_k": None,
                 "cache_type_v": None,
+                "cuda_sched": "yield",
                 "boost": True,
                 "boost_level": 2,
                 "expert_k": 5,
                 "ffn_chunk_size": 512,
                 "no_sync_cache": True,
-                "mtp": "off",
+                "mtp": a_lossless["mtp"],
+                "mtp_loc": a_lossless["mtp_loc"],
+                "mtp_path": a_lossless["mtp_path"],
+                "mtp_draft_n": a_lossless["mtp_draft_n"],
+                "aexp_path": a_lossless["aexp_path"],
+                "mtp_aexp_path": a_lossless["mtp_aexp_path"],
+                "atlas_car": False,
+                "atlas_car_ratio": 2.0,
+                "atlas_coldcap": False,
+                "atlas_relax_alpha": 0.0,
+                "atlas_entropy_k1": False,
+                "aggressive_prefetch": False,
+                "odmoe_lead": 2,
+                "prefetch_candidates": 10,
+                "tutti_async_io": False,
+                "tutti_queue_depth": 64,
             },
         },
         {
-            "id": "max_decode_speed",
-            "name": "Max Decode Speed",
-            "badge": "Peak TPS",
-            "description": "8K context with Q8_0 FlashAttention, Boost L2, AutoTune GPU layers, zero-sync cache for maximum decode tok/s.",
+            "id": "balanced_hyper",
+            "name": "Dengeli Hiper (Önerilen)",
+            "badge": "Önerilen",
+            "quality_note": f"Çok düşük ödün ({edge_note})",
+            "hardware_note": balanced_hw,
+            "description": "Seçici opt2a Q2_0 konteyneri ile önbellek duyarlı yönlendirmeyi (CAR-R1Anc R=2.0) birleştirir. İlk/son katmanlar ve birincil uzman her zaman korunur; kaliteyi neredeyse tam koruyarak yüksek TPS artışı sunar.",
             "overrides": {
                 "threads": 8,
                 "gpu": True,
                 "gpu_layers": None,
-                "ctx_size": 8192,
+                "vram_layer_cap": "auto",
+                "ram_lock_policy": "auto",
+                "ctx_size": 65536,
                 "fp8_kv": None,
-                "cache_type_k": "q8_0",
-                "cache_type_v": "q8_0",
+                "cache_type_k": None,
+                "cache_type_v": None,
+                "cuda_sched": "yield",
                 "boost": True,
                 "boost_level": 2,
                 "expert_k": 5,
-                "cuda_sched": "yield",
+                "ffn_chunk_size": 512,
                 "no_sync_cache": True,
-                "mtp": "off",
+                "mtp": a_balanced["mtp"],
+                "mtp_loc": a_balanced["mtp_loc"],
+                "mtp_path": a_balanced["mtp_path"],
+                "mtp_draft_n": a_balanced["mtp_draft_n"],
+                "aexp_path": a_balanced["aexp_path"],
+                "mtp_aexp_path": a_balanced["mtp_aexp_path"],
+                "atlas_car": True,
+                "atlas_car_ratio": 2.0,
+                "atlas_coldcap": False,
+                "atlas_relax_alpha": 0.0,
+                "atlas_entropy_k1": False,
+                "aggressive_prefetch": False,
+                "odmoe_lead": 2,
+                "prefetch_candidates": 10,
+                "tutti_async_io": False,
+                "tutti_queue_depth": 64,
+            },
+        },
+        {
+            "id": "max_velocity",
+            "name": (
+                "Maksimum Hız (Tam VRAM MTP)"
+                if is_36b_emb_mtp
+                else ("Maksimum Hız (PLD++ Turbo)" if is_36b else "Maksimum Hız (Hybrid MTP)")
+            ),
+            "badge": vel_badge,
+            "quality_note": "Hafif ödün (JSON/kod dışı esnek doğrulama)",
+            "hardware_note": vel_hw,
+            "description": (
+                "36B için 2-havuzlu opt2a .aexp, Tam VRAM blk.40 NextN MTP (K=2, n=2, ~364 MiB VRAM), ColdCap ve SyntaxGuard korumalı esnek doğrulama (α=0.25) ile en yüksek hızı sağlar."
+                if is_36b_emb_mtp
+                else (
+                    "36B için 2-havuzlu opt2a .aexp, 0-VRAM PLD++ (n=3), ColdCap ve SyntaxGuard korumalı esnek doğrulama (α=0.25) ile ek VRAM harcamadan yüksek hız sağlar."
+                    if is_36b
+                    else "blk.48 Hybrid-Lite MTP (K=2, Q2_0 .aexp), PLD++ N-gram yedekleyici, 512E korumalı CAR/ColdCap ve SyntaxGuard korumalı doğrulama (α=0.10) ile yüksek hız ve uzun bağlam tutarlılığı sağlar."
+                )
+            ),
+            "overrides": {
+                "threads": 8,
+                "gpu": True,
+                "gpu_layers": None,
+                "vram_layer_cap": "auto",
+                "ram_lock_policy": "auto",
+                "ctx_size": 65536,
+                "fp8_kv": None,
+                "cache_type_k": None,
+                "cache_type_v": None,
+                "cuda_sched": "yield",
+                "boost": True,
+                "boost_level": 2,
+                "expert_k": 5,
+                "ffn_chunk_size": 512,
+                "no_sync_cache": True,
+                "odmoe_quick_evict": False,
+                "mtp": a_velocity["mtp"],
+                "mtp_loc": a_velocity["mtp_loc"],
+                "mtp_path": a_velocity["mtp_path"],
+                "mtp_draft_n": a_velocity["mtp_draft_n"],
+                "aexp_path": a_velocity["aexp_path"],
+                "mtp_aexp_path": a_velocity["mtp_aexp_path"],
+                "atlas_car": True,
+                "atlas_car_ratio": 2.0 if is_36b else 1.8,
+                "atlas_coldcap": True,
+                "atlas_relax_alpha": 0.25 if is_36b else 0.10,
+                "atlas_entropy_k1": False,
+                "aggressive_prefetch": False,
+                "odmoe_lead": 2,
+                "prefetch_candidates": 10,
+                "tutti_async_io": False,
+                "tutti_queue_depth": 64,
+            },
+        },
+        {
+            "id": "overdrive_max",
+            "name": "Overdrive Max (Donanım Sınırı)",
+            "badge": "MAX GÜÇ",
+            "is_extreme": True,
+            "quality_note": "Ölçülü kalite ödünü — JSON/kod ({ } [ ] ```) SyntaxGuard ile tam kilitli",
+            "hardware_note": od_hw,
+            "description": od_desc,
+            "overrides": {
+                "threads": 8,
+                "gpu": True,
+                "gpu_layers": None,
+                "vram_layer_cap": "auto",
+                "ram_lock_policy": "auto",
+                "ctx_size": 65536,
+                "fp8_kv": None,
+                "cache_type_k": None,
+                "cache_type_v": None,
+                "cuda_sched": "yield",
+                "boost": True,
+                "boost_level": 2,
+                "expert_k": 5,
+                "ffn_chunk_size": 512,
+                "no_sync_cache": True,
+                "odmoe_quick_evict": False,
+                "mtp": a_overdrive["mtp"],
+                "mtp_loc": a_overdrive["mtp_loc"],
+                "mtp_path": a_overdrive["mtp_path"],
+                "mtp_draft_n": a_overdrive["mtp_draft_n"],
+                "aexp_path": a_overdrive["aexp_path"],
+                "mtp_aexp_path": a_overdrive["mtp_aexp_path"],
+                "atlas_car": True,
+                "atlas_car_ratio": 2.4 if is_36b else 2.0,
+                "atlas_coldcap": True,
+                "atlas_relax_alpha": 0.30 if is_36b else 0.15,
+                "atlas_entropy_k1": True if is_36b else False,
+                "aggressive_prefetch": True,
+                "odmoe_lead": 4,
+                "prefetch_candidates": 16,
+                "tutti_async_io": True,
+                "tutti_queue_depth": 128,
             },
         },
         {
             "id": "long_context",
-            "name": "Long Context (64K–256K)",
+            "name": "Uzun Bağlam (FP8 KV)",
             "badge": "FP8 E4M3 KV",
-            "description": "131K context window with FP8 E4M3 KV cache, FFN 512 chunking, and 1024 MB PrefixCache for large multi-turn repos.",
+            "quality_note": "Tam orijinal yönlendirme (MTP & CAR kapalı)",
+            "hardware_note": "FP8 E4M3 KV cache + FFN 512 chunk + 1024 MB PrefixCache",
+            "description": "131K bağlam penceresi (8 GB VRAM'li Qwen3.8'de otomatik güvenli 64K sınırı), FP8 E4M3 KV sıkıştırma, 512-token FFN chunk ve büyük çoklu oturum kod tabanları için 1024 MB hiyerarşik PrefixCache.",
             "overrides": {
                 "threads": 8,
                 "gpu": True,
@@ -249,18 +831,35 @@ def get_presets() -> List[Dict[str, Any]]:
                 "fp8_kv": True,
                 "cache_type_k": "f8_e4m3",
                 "cache_type_v": "f8_e4m3",
+                "cuda_sched": "yield",
                 "prompt_cache_mb": 1024,
                 "ffn_chunk_size": 512,
                 "boost": True,
                 "boost_level": 2,
                 "mtp": "off",
+                "mtp_loc": None,
+                "mtp_path": None,
+                "mtp_draft_n": 2,
+                "aexp_path": None,
+                "mtp_aexp_path": None,
+                "atlas_car": False,
+                "atlas_coldcap": False,
+                "atlas_relax_alpha": 0.0,
+                "atlas_entropy_k1": False,
+                "aggressive_prefetch": False,
+                "odmoe_lead": 2,
+                "prefetch_candidates": 10,
+                "tutti_async_io": False,
+                "tutti_queue_depth": 64,
             },
         },
         {
             "id": "low_vram_safe",
-            "name": "Ultra-Low VRAM Safe",
-            "badge": "8GB Guard",
-            "description": "Conservative 1-2 GPU layers, FP8 KV, ram-lock auto, zero risk of desktop compositor OOM on 8 GB GPUs.",
+            "name": "Güvenli Düşük VRAM (8GB Koruma)",
+            "badge": "8GB Koruma",
+            "quality_note": "Tam kalite — masaüstü/VRAM taşma riski sıfır",
+            "hardware_note": "1 GPU MoE katmanı + 1536 MiB VRAM cache + FP8 KV",
+            "description": "Muhafazakâr 1 GPU katmanı, 1536 MiB VRAM önbelleği ve FP8 KV ile 8 GB GPU'larda masaüstü kompozitör veya başka GPU uygulamaları çalışırken bile sıfır OOM riskiyle kararlı çalışır.",
             "overrides": {
                 "threads": 8,
                 "gpu": True,
@@ -272,10 +871,25 @@ def get_presets() -> List[Dict[str, Any]]:
                 "fp8_kv": True,
                 "cache_type_k": "f8_e4m3",
                 "cache_type_v": "f8_e4m3",
+                "cuda_sched": "yield",
                 "boost": True,
                 "boost_level": 1,
                 "expert_k": 5,
                 "mtp": "off",
+                "mtp_loc": None,
+                "mtp_path": None,
+                "mtp_draft_n": 2,
+                "aexp_path": None,
+                "mtp_aexp_path": None,
+                "atlas_car": False,
+                "atlas_coldcap": False,
+                "atlas_relax_alpha": 0.0,
+                "atlas_entropy_k1": False,
+                "aggressive_prefetch": False,
+                "odmoe_lead": 2,
+                "prefetch_candidates": 10,
+                "tutti_async_io": False,
+                "tutti_queue_depth": 64,
             },
         },
     ]
@@ -304,11 +918,13 @@ def serialize_to_cli_args(
     args.extend([
         "--threads", str(cfg.threads),
         "--ctx-size", str(cfg.ctx_size),
+        "--atlas-parallel", str(cfg.n_parallel),
         "--prompt-cache-mb", str(cfg.prompt_cache_mb),
         "--atlas-k", str(cfg.expert_k),
         "--boost" if cfg.boost else "--no-boost",
-        "--boost-level", str(cfg.boost_level),
     ])
+    if cfg.boost_level is not None:
+        args.extend(["--boost-level", str(cfg.boost_level)])
 
     if cfg.gpu:
         args.append("--gpu")
@@ -362,8 +978,8 @@ def serialize_to_cli_args(
         args.append("--aggressive-prefetch")
     if cfg.p2_gpu_binding:
         args.append("--p2-gpu-binding")
-        if cfg.p2_vram_budget_mib > 0:
-            args.extend(["--p2-vram-budget-mib", str(cfg.p2_vram_budget_mib)])
+    if cfg.p2_vram_budget_mib > 0:
+        args.extend(["--p2-vram-budget-mib", str(cfg.p2_vram_budget_mib)])
     if cfg.p3_async_transfer:
         args.extend([
             "--p3-async-transfer",
@@ -371,7 +987,12 @@ def serialize_to_cli_args(
             "--p3-queue-depth", str(cfg.p3_queue_depth),
         ])
 
-    eff_mtp = cfg.mtp_mode if cfg.mtp_mode not in (None, "") else cfg.mtp
+    if cfg.mtp_mode not in (None, ""):
+        if cfg.mtp_mode != cfg.mtp:
+            warn_mtp_mode_alias_once(str(cfg.mtp_mode), str(cfg.mtp))
+        eff_mtp = cfg.mtp_mode
+    else:
+        eff_mtp = cfg.mtp
     args.extend(["--mtp", str(eff_mtp)])
     if eff_mtp != "off":
         args.extend(["--mtp-draft-n", str(cfg.mtp_draft_n)])
@@ -387,6 +1008,19 @@ def serialize_to_cli_args(
             "--tlep-guard", str(cfg.tlep_guard),
             "--tlep-bw", str(cfg.tlep_bw),
         ])
+
+    if cfg.aexp_path:
+        args.extend(["--aexp-path", str(cfg.aexp_path)])
+    if cfg.mtp_aexp_path:
+        args.extend(["--mtp-aexp-path", str(cfg.mtp_aexp_path)])
+    if cfg.atlas_car:
+        args.extend(["--atlas-car", "--atlas-car-ratio", str(cfg.atlas_car_ratio)])
+    if cfg.atlas_coldcap:
+        args.append("--atlas-coldcap")
+    if cfg.atlas_relax_alpha > 0.0:
+        args.extend(["--atlas-relax-alpha", str(cfg.atlas_relax_alpha)])
+    if cfg.atlas_entropy_k1:
+        args.append("--atlas-entropy-k1")
 
     if platform == "windows":
         def _win_q(s: str) -> str:
@@ -405,6 +1039,7 @@ def serialize_to_cli_args(
         "ngl": cfg.ngl,
         "vram_cache": cfg.vram_cache,
         "ctx_size": cfg.ctx_size,
+        "n_parallel": cfg.n_parallel,
         "odmoe_lead": 4 if cfg.aggressive_prefetch else cfg.odmoe_lead,
         "odmoe_quick_evict": cfg.odmoe_quick_evict,
         "spice_conf_high": cfg.spice_conf_high,
@@ -439,6 +1074,13 @@ def serialize_to_cli_args(
         "fp8_kv": cfg.fp8_kv,
         "vram_layer_cap": cfg.vram_layer_cap or None,
         "ram_lock_policy": cfg.ram_lock_policy or None,
+        "aexp_path": cfg.aexp_path or None,
+        "mtp_aexp_path": cfg.mtp_aexp_path or None,
+        "atlas_car": cfg.atlas_car,
+        "atlas_car_ratio": cfg.atlas_car_ratio,
+        "atlas_coldcap": cfg.atlas_coldcap,
+        "atlas_relax_alpha": cfg.atlas_relax_alpha,
+        "atlas_entropy_k1": cfg.atlas_entropy_k1,
     }
     if cfg.exe_path:
         backend_kwargs["exe_path"] = cfg.exe_path
@@ -458,7 +1100,7 @@ def settings_from_backend(backend: Any, host: str = "127.0.0.1", port: int = 800
     is_mock = backend.__class__.__name__ == "MockAtlasBackend"
     data: Dict[str, Any] = {"host": host, "port": port, "mock": is_mock}
     mapping = [
-        "exe_path", "model_path", "threads", "boost", "boost_level", "expert_k",
+        "exe_path", "model_path", "threads", "n_parallel", "boost", "boost_level", "expert_k",
         "gpu", "gpu_layers", "ngl", "vram_cache", "ctx_size", "odmoe_lead",
         "odmoe_quick_evict", "spice_conf_high", "spice_conf_mid", "tutti_async_io",
         "readback_interval", "prefetch_candidates", "tutti_queue_depth",
@@ -468,11 +1110,16 @@ def settings_from_backend(backend: Any, host: str = "127.0.0.1", port: int = 800
         "mtp_loc", "moe_cache_mib", "min_p", "tlep", "cascading_migration",
         "moe_cache_cpu_share", "ffn_chunk_size", "no_sync_cache", "fp8_kv",
         "vram_layer_cap", "ram_lock_policy",
+        "aexp_path", "mtp_aexp_path", "atlas_car", "atlas_car_ratio",
+        "atlas_coldcap", "atlas_relax_alpha", "atlas_entropy_k1",
     ]
     for attr in mapping:
+        if attr == "boost_level" and hasattr(backend, "_explicit_boost_level"):
+            data["boost_level"] = getattr(backend, "_explicit_boost_level")
+            continue
         if hasattr(backend, attr):
             val = getattr(backend, attr)
-            if val is not None or attr in ("gpu_layers", "fp8_kv", "cache_type_k", "cache_type_v", "mtp_path", "mtp_loc", "vram_layer_cap", "ram_lock_policy", "moe_cache_cpu_share", "ffn_chunk_size"):
+            if val is not None or attr in ("boost_level", "gpu_layers", "fp8_kv", "cache_type_k", "cache_type_v", "mtp_path", "mtp_loc", "vram_layer_cap", "ram_lock_policy", "moe_cache_cpu_share", "ffn_chunk_size", "aexp_path", "mtp_aexp_path"):
                 data[attr] = val
     if hasattr(backend, "tlep_max_depth"):
         data["tlep_depth"] = getattr(backend, "tlep_max_depth")
@@ -512,6 +1159,13 @@ class ProfileStore:
 
     def save(self, cfg: EngineSettingsModel) -> None:
         self.profile_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.profile_path.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(cfg.model_dump(), indent=2), encoding="utf-8")
-        os.replace(tmp_path, self.profile_path)
+        tmp_path = self.profile_path.with_name(f"{self.profile_path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp_path.write_text(json.dumps(cfg.model_dump(), indent=2), encoding="utf-8")
+            os.replace(tmp_path, self.profile_path)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise

@@ -9,9 +9,9 @@ Validates:
 6. End-to-end multi-tier pipeline orchestration
 """
 import pytest
-from src.atlas.spice_scheduler import ConfidenceTier, SpiceScheduler
-from src.atlas.od_moe import ODMoEPrefetcher
-from src.atlas.tutti_pipeline import TuttiPipeline, TuttiRequest
+from tests.simulators.spice_scheduler import ConfidenceTier, SpiceScheduler
+from tests.simulators.od_moe import ODMoEPrefetcher
+from tests.simulators.tutti_pipeline import TuttiPipeline, TuttiRequest
 
 
 class TestSpiceScheduler:

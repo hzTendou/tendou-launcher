@@ -1,0 +1,126 @@
+[
+  {
+    "profile": "36b_balanced_hyper",
+    "mtp": "off",
+    "mtp_loc": null,
+    "mtp_aexp_path": null,
+    "aexp_path": "models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-opt2a.aexp",
+    "vram_mib": 7460,
+    "rss_mb": 5149.2,
+    "code": {
+      "tokens": 512,
+      "elapsed_s": 14.736,
+      "timings": {
+        "ttft_ms": 4266.25,
+        "decode_tps": 48.82,
+        "prefill_tps": 17.11,
+        "prefix_fork_kind": "cold",
+        "cached_tokens": 0
+      },
+      "loop": false,
+      "preview": "Here's a clean implementation of an LRU cache using a doubly linked list and a hash map:\\n\\n```python\\nfrom typing import Any, Dict, Optional\\nfrom collections import namedtuple\\n\\nclass Node:\\n    \"\"\"A node in a doubly linked "
+    },
+    "tool_json": {
+      "tokens": 140,
+      "elapsed_s": 7.375,
+      "timings": {
+        "ttft_ms": 4864.99,
+        "decode_tps": 55.42,
+        "prefill_tps": 19.73,
+        "prefix_fork_kind": "cold",
+        "cached_tokens": 0
+      },
+      "valid_json": true,
+      "loop": false
+    },
+    "telemetry_spec": {
+      "spec_accept_rate": null,
+      "spec_effective_tps": null,
+      "last_decode_tps": null
+    }
+  },
+  {
+    "profile": "36b_overdrive_embedded_mtp_k4",
+    "mtp": "hybrid",
+    "mtp_loc": "hybrid",
+    "mtp_aexp_path": "models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-MTP-q2.aexp",
+    "aexp_path": "models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-opt2a.aexp",
+    "vram_mib": 7659,
+    "rss_mb": 5344.6,
+    "code": {
+      "tokens": 512,
+      "elapsed_s": 15.28,
+      "timings": {
+        "ttft_ms": 4232.43,
+        "decode_tps": 46.26,
+        "prefill_tps": 17.25,
+        "prefix_fork_kind": "cold",
+        "cached_tokens": 0,
+        "spec_effective_tps": 52.19
+      },
+      "loop": false,
+      "preview": "Here's a clean, well-structured Python implementation of an LRU cache using a doubly linked list and a hash map, without using OrderedDict:\\n\\n```python\\nfrom typing import Any, Dict, Optional\\nfrom collections import namedt"
+    },
+    "tool_json": {
+      "tokens": 140,
+      "elapsed_s": 7.733,
+      "timings": {
+        "ttft_ms": 5230.57,
+        "decode_tps": 55.59,
+        "prefill_tps": 18.35,
+        "prefix_fork_kind": "cold",
+        "cached_tokens": 0,
+        "spec_effective_tps": 62.1
+      },
+      "valid_json": true,
+      "loop": false
+    },
+    "telemetry_spec": {
+      "spec_accept_rate": null,
+      "spec_effective_tps": null,
+      "last_decode_tps": null
+    }
+  },
+  {
+    "profile": "36b_overdrive_embedded_mtp_k2",
+    "mtp": "hybrid",
+    "mtp_loc": "hybrid",
+    "mtp_aexp_path": "models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-MTP-q2.aexp",
+    "aexp_path": "models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-opt2a.aexp",
+    "vram_mib": 7659,
+    "rss_mb": 5635.1,
+    "code": {
+      "tokens": 512,
+      "elapsed_s": 12.353,
+      "timings": {
+        "ttft_ms": 2401.23,
+        "decode_tps": 51.36,
+        "prefill_tps": 30.4,
+        "prefix_fork_kind": "cold",
+        "cached_tokens": 0,
+        "spec_effective_tps": 56.49
+      },
+      "loop": false,
+      "preview": "Here's a clean implementation of an LRU cache using a doubly linked list and a hash map:\\n\\n```python\\nfrom typing import Any, Dict, Optional\\n\\n\\nclass Node:\\n    \"\"\"A single node in a doubly linked list.\"\"\"\\n    def __init__(s"
+    },
+    "tool_json": {
+      "tokens": 138,
+      "elapsed_s": 7.242,
+      "timings": {
+        "ttft_ms": 4423.19,
+        "decode_tps": 48.64,
+        "prefill_tps": 21.7,
+        "prefix_fork_kind": "cold",
+        "cached_tokens": 0,
+        "spec_effective_tps": 53.34
+      },
+      "valid_json": true,
+      "loop": false
+    },
+    "telemetry_spec": {
+      "spec_accept_rate": null,
+      "spec_effective_tps": null,
+      "last_decode_tps": null
+    }
+  }
+]

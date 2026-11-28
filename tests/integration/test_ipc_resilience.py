@@ -274,18 +274,24 @@ def test_release_version_and_default_engine_resolution(monkeypatch):
     monkeypatch.delenv("TENDOU_ENGINE_PATH", raising=False)
     repo_root = Path(__file__).resolve().parents[2]
     version_txt = (repo_root / "VERSION.txt").read_text(encoding="utf-8").strip()
-    assert version_txt == "0.16.3-stable"
+    assert version_txt == "0.17.1-stable"
     assert _resolve_version() == version_txt
     assert TENDOU_VERSION == version_txt
 
     resolved_exe = _resolve_default_engine_path()
+    expected_v171_bin = repo_root / "releases" / "tendou-v0.17.1-stable" / "bin" / "tendou-engine"
+    expected_v170_bin = repo_root / "releases" / "tendou-v0.17.0-stable" / "bin" / "tendou-engine"
     expected_v163_bin = repo_root / "releases" / "tendou-v0.16.3-stable" / "bin" / "tendou-engine"
     expected_v162_bin = repo_root / "releases" / "tendou-v0.16.2-stable" / "bin" / "tendou-engine"
     expected_v161_bin = repo_root / "releases" / "tendou-v0.16.1-stable" / "bin" / "tendou-engine"
     expected_v16_bin = repo_root / "releases" / "tendou-v0.16.0-stable" / "bin" / "tendou-engine"
     expected_v15_bin = repo_root / "releases" / "tendou-v0.15.0-stable" / "bin" / "tendou-engine"
     if os.name != "nt":
-        if expected_v163_bin.exists():
+        if expected_v171_bin.exists():
+            assert Path(resolved_exe) == expected_v171_bin
+        elif expected_v170_bin.exists():
+            assert Path(resolved_exe) == expected_v170_bin
+        elif expected_v163_bin.exists():
             assert Path(resolved_exe) == expected_v163_bin
         elif expected_v162_bin.exists():
             assert Path(resolved_exe) == expected_v162_bin

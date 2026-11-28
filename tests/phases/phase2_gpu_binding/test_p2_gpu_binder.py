@@ -1,6 +1,6 @@
 """Tests for P2 GPU Binder Simulator."""
 import pytest
-from src.atlas.p2_gpu_binder import ExpertIDMapper, GPUExpertBuffer, ExpertBindingPlan
+from tests.simulators.p2_gpu_binder import ExpertIDMapper, GPUExpertBuffer, ExpertBindingPlan
 
 # ExpertIDMapper Tests
 def test_expert_id_mapper_valid():

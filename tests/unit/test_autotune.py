@@ -191,3 +191,113 @@ def test_phase18_server_defaults_and_cli_knobs(tmp_path, monkeypatch):
         assert backend_q38_ram.mtp_path == str(qwen38_mtp)
         cmd_q38 = backend_q38_ram._build_cmd()
         assert cmd_q38[cmd_q38.index("--atlas-mtp-path") + 1] == str(qwen38_mtp)
+
+
+def test_solve_optimal_configuration_35b_embedded_mtp():
+    from src.atlas.autotune import compute_auto_plan
+
+    hw = HardwareProfile(
+        has_gpu=True,
+        gpu_name="NVIDIA RTX 5060 Laptop",
+        vram_total_mb=8151.0,
+        vram_free_mb=7200.0,
+        cpu_cores_physical=8,
+        cpu_cores_logical=16,
+        has_avx512_vnni=True,
+        has_avx512_vbmi=True,
+        has_avx2=True,
+        ram_total_gb=16.0,
+        ram_avail_gb=8.0,
+        is_windows=False,
+        directstorage_supported=True,
+    )
+    model_35b_mtp = ModelTopology(
+        model_path="dummy_35b_mtp.gguf",
+        model_name="Qwen3.6-35B-A3B-UD-IQ4_XS",
+        architecture="qwen35moe",
+        block_count=41,
+        expert_count=256,
+        expert_used_count=8,
+        intermediate_size=512,
+        file_size_gb=18.2,
+        quant_type="IQ4_XS",
+        expert_slice_bytes=1458176,
+        is_moe=True,
+        nextn_predict_layers=1,
+    )
+    cfg = solve_optimal_configuration(hw, model_35b_mtp)
+    assert cfg.mtp_mode == "vram"
+    assert cfg.mtp_draft_n == 2
+    plan = compute_auto_plan(hw, model_35b_mtp, ctx_size=8192)
+    assert plan.gpu_layers >= 3
+    assert plan.mtp_mode == "vram"
+    assert plan.rationale["embedded_mtp_vram_mb"] == 420.0
+    assert str(plan.rationale["gpu_layer_policy"]).startswith("auto_35b_fit_")
+
+
+def test_is_standalone_mtp_head_distinguishes_35b_from_draft(tmp_path):
+    import struct
+    from src.atlas.autotune import _is_standalone_mtp_head
+
+    # 35B full model sitting inside a parent directory named *MTP-GGUF* with 753 tensors
+    hub_dir = tmp_path / "models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF" / "snapshots" / "abc123"
+    hub_dir.mkdir(parents=True)
+    full_35b = hub_dir / "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"
+    full_35b.write_bytes(struct.pack("<4sIQQ", b"GGUF", 3, 753, 55))
+    topo_35b = ModelTopology(
+        model_path=str(full_35b),
+        model_name="Qwen3.6-35B-A3B-UD-IQ4_XS",
+        architecture="qwen35moe",
+        block_count=41,
+        expert_count=256,
+        expert_used_count=8,
+        intermediate_size=512,
+        file_size_gb=16.96,
+        quant_type="IQ4_XS",
+        expert_slice_bytes=1458176,
+        is_moe=True,
+        nextn_predict_layers=1,
+    )
+    assert _is_standalone_mtp_head(full_35b, topo_35b) is False
+
+    # Standalone draft head in models/mtp with 34 tensors
+    mtp_dir = tmp_path / "mtp"
+    mtp_dir.mkdir()
+    draft_head = mtp_dir / "Qwen3.8-Flash-Next-MTP-Q4_0.gguf"
+    draft_head.write_bytes(struct.pack("<4sIQQ", b"GGUF", 3, 34, 47))
+    topo_draft = ModelTopology(
+        model_path=str(draft_head),
+        model_name="Qwen3.8-Flash-Next-MTP-Q4_0",
+        architecture="qwen4exp",
+        block_count=49,
+        expert_count=512,
+        expert_used_count=10,
+        intermediate_size=512,
+        file_size_gb=2.2,
+        quant_type="Q4_0",
+        expert_slice_bytes=0,
+        is_moe=True,
+        nextn_predict_layers=1,
+    )
+    assert _is_standalone_mtp_head(draft_head, topo_draft) is True
+
+
+def test_sanitize_settings_clears_cross_model_physical_map():
+    from src.atlas.ui_config import sanitize_settings_for_model
+
+    cleaned = sanitize_settings_for_model(
+        {
+            "model_path": "/tmp/Qwen3.8-Flash-Next.gguf",
+            "physical_map": "config/atlas_physical_map_qwen38_iq3xxs.json",
+            "aexp_path": "models/qwen3.8-gsq-rco-iq3_xxs/Qwen3.8-Flash-Next-opt2a.aexp",
+            "mtp": "hybrid",
+            "mtp_mode": "hybrid",
+            "mtp_path": "models/mtp/Qwen3.8-Flash-Next-MTP-Q4_0.gguf",
+            "mtp_aexp_path": "models/mtp/Qwen3.8-Flash-Next-MTP-q2.aexp",
+        },
+        model_path="/tmp/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
+    )
+    assert cleaned["physical_map"] is None
+    assert cleaned["mtp_path"] is None
+    assert cleaned["mtp_aexp_path"] is None
+

@@ -13,7 +13,7 @@ def resolve_path(p):
     return str(path), str(path), False
 
 def inspect_all():
-    snapshot_dir = r"C:\Users\Ali\.cache\huggingface\hub\models--orcarouter--Qwen3.8-Flash-Next-Uncensored-GGUF\snapshots\06756566a4b4a29d0dee62ccb405914a15fdf80d"
+    snapshot_dir = str(Path.home() / ".cache/huggingface/hub" / "models--orcarouter--Qwen3.8-Flash-Next-Uncensored-GGUF/snapshots/06756566a4b4a29d0dee62ccb405914a15fdf80d")
     files = sorted(glob.glob(os.path.join(snapshot_dir, "*.gguf")))
     
     parts_info = []
@@ -72,7 +72,7 @@ def inspect_all():
             file_tensor_map[t.name] = t_info
 
     # Inspect MTP file
-    mtp_snap = r"C:\Users\Ali\.cache\huggingface\hub\models--unsloth--Qwen3.8-Flash-Next-GGUF\snapshots\38bb39ee97821de2c9009abb7e93950eec396e66\MTP\mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"
+    mtp_snap = str(Path.home() / ".cache/huggingface/hub" / "models--unsloth--Qwen3.8-Flash-Next-GGUF/snapshots/38bb39ee97821de2c9009abb7e93950eec396e66/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf")
     mtp_snap_path, mtp_blob_path, mtp_is_symlink = resolve_path(mtp_snap)
     mtp_size = os.path.getsize(mtp_blob_path) if os.path.exists(mtp_blob_path) else 0
     mtp_reader = gguf.GGUFReader(mtp_snap)

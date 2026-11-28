@@ -15,6 +15,41 @@ export interface TpsHistoryPoint {
   generating: boolean;
 }
 
+export interface ActiveRequestTelemetry {
+  req_id?: string;
+  session_id?: string | null;
+  slot?: number;
+  decode_tps?: number;
+  ttft_ms?: number;
+  tokens?: number;
+  status?: string;
+}
+
+export interface OpenAiModelEntry {
+  id: string;
+  object?: string;
+  created?: number;
+  owned_by?: string;
+  context_length?: number;
+}
+
+export interface OpenAiModelsResponse {
+  object?: string;
+  data: OpenAiModelEntry[];
+}
+
+export interface AgentProbeResult {
+  ok: boolean;
+  model: string;
+  session_id: string;
+  latency_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  decode_tps: number | null;
+  content: string;
+  error?: string;
+}
+
 export interface TelemetrySnapshot {
   ts: number;
   engine_status: EngineStatus;
@@ -26,11 +61,20 @@ export interface TelemetrySnapshot {
     last_ttft_ms: number;
     last_turn_decode_tps: number;
     last_turn_tokens: number;
+    last_spec_effective_tps?: number;
+    last_spec_acceptance_rate?: number;
+    last_spec_draft_tokens?: number;
+    last_spec_accepted_tokens?: number;
     is_generating: boolean;
     tokens_this_turn: number;
     tokens_session_total: number;
     requests_total: number;
     active_request_id: string | null;
+    active_requests?: number | Record<string, ActiveRequestTelemetry> | ActiveRequestTelemetry[];
+    active_requests_count?: number;
+    slot_decode_tps?: Record<string, number>;
+    per_slot_decode_tps?: Record<string, number>;
+    aggregate_decode_tps?: number;
     last_prefix_fork_kind: string;
     tps_history: TpsHistoryPoint[];
   };
@@ -81,6 +125,11 @@ export interface TelemetrySnapshot {
     active_session_id: string | null;
     last_session_id: string | null;
     waiters: Array<Record<string, unknown>>;
+    active_slots?: number;
+    max_slots?: number;
+    n_parallel?: number;
+    queued_by_priority?: Record<string, number>;
+    active_req_ids?: string[];
   };
 }
 
@@ -131,6 +180,7 @@ export interface LocalModelEntry {
   quant_type: string;
   is_moe: boolean;
   is_mtp_head: boolean;
+  has_embedded_mtp?: boolean;
   shards: number;
   active: boolean;
   autotune: {
@@ -144,6 +194,7 @@ export interface LocalModelEntry {
     ram_lock_policy: string;
     boost_level?: number;
     mtp_mode: string;
+    mtp_draft_n?: number;
     estimated_vram_peak_mb: number;
     estimated_decode_tps: number;
     expert_layer_vram_mb: number;
@@ -182,6 +233,9 @@ export interface ConfigPreset {
   name: string;
   badge: string;
   description: string;
+  quality_note?: string;
+  hardware_note?: string;
+  is_extreme?: boolean;
   overrides: Record<string, unknown>;
 }
 
@@ -259,6 +313,8 @@ export interface ChatTurnMetrics {
   prefix_fork_kind?: string | null;
   finish_reason?: string | null;
   live_tps?: number;
+  spec_effective_tps?: number | null;
+  spec_acceptance_rate?: number | null;
 }
 
 export interface ChatMessageRecord {

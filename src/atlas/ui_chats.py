@@ -41,6 +41,8 @@ class ChatTurnMetrics(BaseModel):
     context_limit: int = 65536
     prefix_fork_kind: Optional[str] = None
     finish_reason: Optional[str] = None
+    spec_effective_tps: Optional[float] = None
+    spec_acceptance_rate: Optional[float] = None
 
 
 class ChatMessageRecord(BaseModel):
@@ -196,11 +198,25 @@ def export_conversation_markdown(conv: ChatConversation) -> str:
 
 
 class ChatStore:
-    """Thread-safe atomic JSON directory store for Tendou Studio chats."""
+    """Thread-safe atomic JSON directory store for Tendou Studio chats with (mtime_ns, size) in-memory index."""
 
     def __init__(self, chats_dir: Path = DEFAULT_CHATS_DIR):
         self.chats_dir = Path(chats_dir)
         self._lock = threading.RLock()
+        # chat_id -> (mtime_ns, size, summary_dict, searchable_text_lower, pinned, updated_at)
+        self._index: Dict[str, tuple[int, int, Dict[str, Any], str, bool, float]] = {}
+
+    @staticmethod
+    def _build_index_entry(
+        st_mtime_ns: int, st_size: int, conv: ChatConversation
+    ) -> tuple[int, int, Dict[str, Any], str, bool, float]:
+        summary = summarize_conversation(conv)
+        parts = [conv.title.lower()]
+        for m in conv.messages:
+            if m.content:
+                parts.append(m.content.lower())
+        searchable = "\n".join(parts)
+        return (st_mtime_ns, st_size, summary, searchable, bool(conv.pinned), float(conv.updated_at))
 
     def _validate_id(self, chat_id: str) -> str:
         if not chat_id or not _SAFE_ID_RE.match(chat_id):
@@ -222,6 +238,11 @@ class ChatStore:
         try:
             tmp.write_text(json.dumps(conv.model_dump(), indent=2, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, path)
+            try:
+                st = path.stat()
+                self._index[conv.id] = self._build_index_entry(st.st_mtime_ns, st.st_size, conv)
+            except OSError:
+                self._index.pop(conv.id, None)
         finally:
             if tmp.exists():
                 try:
@@ -242,20 +263,36 @@ class ChatStore:
         q = (query or "").strip().lower()
         with self._lock:
             if not self.chats_dir.is_dir():
+                self._index.clear()
                 return []
-            convs: List[ChatConversation] = []
+            seen_ids: set[str] = set()
+            matched: List[tuple[bool, float, Dict[str, Any]]] = []
             for p in self.chats_dir.glob("*.json"):
-                conv = self._read_file(p)
-                if conv is None:
+                chat_key = p.stem
+                try:
+                    st = p.stat()
+                except OSError:
                     continue
-                if q:
-                    in_title = q in conv.title.lower()
-                    in_msgs = any(q in (m.content or "").lower() for m in conv.messages)
-                    if not (in_title or in_msgs):
+                seen_ids.add(chat_key)
+                entry = self._index.get(chat_key)
+                if entry is None or entry[0] != st.st_mtime_ns or entry[1] != st.st_size:
+                    conv = self._read_file(p)
+                    if conv is None:
+                        self._index.pop(chat_key, None)
                         continue
-                convs.append(conv)
-            convs.sort(key=lambda c: (not c.pinned, -c.updated_at))
-            return [summarize_conversation(c) for c in convs]
+                    entry = self._build_index_entry(st.st_mtime_ns, st.st_size, conv)
+                    self._index[chat_key] = entry
+                if q and q not in entry[3]:
+                    continue
+                matched.append((entry[4], entry[5], entry[2]))
+
+            # Prune removed chat files from in-memory index
+            stale_keys = [k for k in self._index if k not in seen_ids]
+            for k in stale_keys:
+                self._index.pop(k, None)
+
+            matched.sort(key=lambda item: (not item[0], -item[1]))
+            return [dict(item[2]) for item in matched]
 
     def get_chat(self, chat_id: str) -> Optional[ChatConversation]:
         with self._lock:
@@ -336,6 +373,8 @@ class ChatStore:
         with self._lock:
             path = self._path_for(chat_id)
             if not path.is_file():
+                self._index.pop(chat_id, None)
                 return False
             path.unlink()
+            self._index.pop(chat_id, None)
             return True

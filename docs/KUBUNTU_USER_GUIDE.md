@@ -1,8 +1,9 @@
 # Tendou Launcher — Kubuntu Kullanıcı, Sunucu ve Ajan CLI Kılavuzu
 
 **Hedef Sistem:** Kubuntu 26.04 (Linux 7.0+, GCC 14, NVIDIA CUDA 13.2 `sm_120a`)  
-**Doküman Kodu:** `DOC-KUBUNTU-GUIDE-14`  
-**Son Güncelleme:** 2026-11-09  
+**Sürüm:** `v0.17.1-stable`  
+**Doküman Kodu:** `DOC-KUBUNTU-GUIDE-17`  
+**Son Güncelleme:** 2026-11-27  
 
 ---
 
@@ -72,26 +73,26 @@ Sunucuyu çalıştırmak için proje kök dizininde hazır bulunan başlatma bet
 
 ### A. Hızlı Başlatma (Varsayılan Model)
 ```bash
-cd /mnt/Ortak/WebProjects/tendou-launcher
+cd /path/to/tendou-launcher
 ./start_server.sh --port 8000
 ```
-Sunucu hazır olduğunda ekranda şu çıktıyı görürsünüz:
+Motor (`tendou-engine`) hazır olduğunda `[ATLAS_READY]` satırını yazar ve FastAPI/Uvicorn sunucusu dinlemeye başlar:
 ```text
-[ATLAS_READY] Server initialized and listening on http://127.0.0.1:8000/v1
+INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
 ```
 
-### B. Farklı Model Seçimi ile Başlatma
-Sunucuya `--model-path` veya `--model` argümanı vererek dilediğiniz modeli başlatabilirsiniz:
+### B. Farklı Model ve Çoklu Paralel Slot (`--atlas-parallel`) ile Başlatma
+Sunucuya `--model-path`, `--model` veya eşzamanlı sürekli toplu işleme (`continuous batching`) için `--atlas-parallel N` (`1..8`) argümanı verebilirsiniz:
 
 ```bash
-# 1. Öneri: Qwen3.6-35B-A3B (Hızlı ve Güçlü - 80-104 TPS)
+# 1. Öneri: Qwen3.6-35B-A3B (Hızlı ve Güçlü)
 ./start_server.sh --model 35b --port 8000
 
-# 2. Öneri: Qwen3.8-Flash-Next (197B, 70.6 GiB Devasa Akıl Yürütme - 31-50 TPS)
+# 2. Öneri: Qwen3.8-Flash-Next (197B, 75.8 GB Akıl Yürütme)
 ./start_server.sh --model 38b --port 8000
 
-# Manuel Model Yolu ile:
-./start_server.sh --model-path /mnt/Ortak/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-GGUF/snapshots/.../Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --port 8000
+# 3. Çoklu Paralel Slot (2 eşzamanlı ajan akışı):
+./start_server.sh --model-path /path/to/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --atlas-parallel 2 --fp8-kv --ctx-size 8192 --port 8000
 ```
 
 ### C. Parametreler ve Anlamları
@@ -307,7 +308,7 @@ Editörde Cline panelini açın, sağ üstteki dişli çark simgesine (Settings)
 
 ## 9. Tendou Studio (Web UI & Tauri v2 Masaüstü) ve Geliştirici Komutları
 
-`./start_server.sh --port 8000` çalıştırıldığında kurumsal **Tendou Studio Web UI** (`ui/dist/`) otomatik olarak `http://127.0.0.1:8000/` adresinde açılır (canlı 4 Hz TPS sayacı, 52 CLI ayarı, Playground, Zero-Zombie Hot-Swap ve Agent Hub). Yerel **Tauri v2** masaüstü uygulaması için:
+`./start_server.sh --port 8000` çalıştırıldığında kurumsal **Tendou Studio Web UI** (`ui/dist/`) otomatik olarak `http://127.0.0.1:8000/` adresinde açılır (canlı 4 Hz TPS ve slot telemetrisi, 60 SSOT CLI ayarı + `--atlas-parallel`, Playground, Zero-Zombie Hot-Swap ve canlı Agent Hub). Yerel **Tauri v2** masaüstü uygulaması için:
 
 ```bash
 # Tendou Studio Tauri v2 Linux masaüstü uygulamasını derleme ve başlatma:
@@ -318,15 +319,15 @@ Editörde Cline panelini açın, sağ üstteki dişli çark simgesine (Settings)
 Motoru, CPU çekirdeğini ve testleri yerel olarak derlemek/çalıştırmak için:
 
 ```bash
-# 1. Tüm motoru, CPU çekirdeğini ve test ikililerini derleme:
+# 1. Tüm motoru, CPU çekirdeğini ve test ikililerini derleme (CUDA LTO + FA_ALL_QUANTS):
 ./scripts/build_runtime.sh && ./scripts/build_cpu_kernel.sh && ./scripts/build_native_tests.sh
 
-# 2. C++ 46 Kapı Native Testini Çalıştırma (Gates 1–46: CUDA Host Pinning, Boost-Aware & AVX2_x4 0-ULP):
+# 2. C++/CUDA 57 Kapı Native Testini Çalıştırma (Gates 1–57 + CUDA Gates 37–43 & 57-CUDA):
 ./llama.cpp/build-linux/bin/atlas-native-tests
 ./llama.cpp/build-linux/bin/atlas-partition-tests
 
 # 3. Python Birim ve Entegrasyon Testlerini Çalıştırma:
-./.venv-audit/bin/python -m pytest tests/unit tests/integration/test_openai_server.py tests/integration/test_ipc_resilience.py -q
+./.venv-audit/bin/python -m pytest tests/unit tests/integration/test_openai_server.py tests/integration/test_ipc_resilience.py -q --tb=short
 
 # 4. Bilgi Grafını Güncelleme (Graphify):
 ./.venv-audit/bin/graphify update .

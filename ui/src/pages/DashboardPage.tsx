@@ -158,13 +158,60 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ studio, telemetry 
   const sys = telemetry?.system;
   const moe = telemetry?.moe_cache;
   const prefix = telemetry?.prefix_cache;
+  const swarm = telemetry?.swarm;
+  const hw = studio?.hardware;
   const plan = (studio?.autotune_plan ?? null) as Record<string, unknown> | null;
   const rationale = (plan?.rationale ?? {}) as Record<string, unknown>;
 
-  const liveOrLastTps = tps?.is_generating ? tps.live_decode_tps : tps?.last_turn_decode_tps || tps?.ema_decode_tps || 0;
+  const liveOrLastTps = tps?.is_generating
+    ? (tps.aggregate_decode_tps ?? tps.live_decode_tps)
+    : tps?.last_turn_decode_tps ?? 0;
   const hotRamGb = (sys?.hot_ram_mb ?? 0) / 1024;
   const lockedGb = (sys?.engine_locked_mb ?? 0) / 1024;
+  const engineRssGb = (sys?.engine_rss_mb ?? 0) / 1024;
   const cachedGb = sys?.ram_cached_gb ?? 0;
+  const runCfg = studio?.running_settings as Record<string, unknown> | undefined;
+  const dynamicKFallback = runCfg?.boost
+    ? `Boost L${String(runCfg.boost_level ?? 2)}`
+    : `K=${String(runCfg?.expert_k ?? 5)}`;
+
+  const maxParallelSlots = Math.max(
+    1,
+    Number(
+      swarm?.max_slots ??
+        swarm?.n_parallel ??
+        runCfg?.n_parallel ??
+        studio?.settings?.n_parallel ??
+        1,
+    ),
+  );
+  const tpsActiveCount =
+    typeof tps?.active_requests_count === 'number'
+      ? tps.active_requests_count
+      : typeof tps?.active_requests === 'number'
+        ? tps.active_requests
+        : Array.isArray(tps?.active_requests)
+          ? tps.active_requests.length
+          : tps?.active_requests && typeof tps.active_requests === 'object'
+            ? Object.keys(tps.active_requests).length
+            : 0;
+  const activeRequests = Math.max(
+    swarm?.active_http_requests ?? 0,
+    swarm?.active_slots ?? 0,
+    tpsActiveCount,
+  );
+  const activeSlots = Math.min(
+    maxParallelSlots,
+    Math.max(0, swarm?.active_slots ?? (tps?.is_generating ? Math.max(1, tpsActiveCount) : 0)),
+  );
+  const queueDepth = swarm?.queue_depth ?? 0;
+
+  const tier0Hits = moe?.tier0_vram_hits ?? 0;
+  const tier1Hits = moe?.tier1_ram_hits ?? 0;
+  const tier2Hits = moe?.tier2_nvme_misses ?? 0;
+  const totalMoeHits = tier0Hits + tier1Hits + tier2Hits;
+  const simdLabel = hw?.has_avx512_vnni ? 'AVX-512 VNNI' : hw?.has_avx2 ? 'AVX2' : 'CPU';
+  const ioLabel = studio?.os === 'windows' || hw?.is_windows ? 'Direct I/O' : 'io_uring / pread';
 
   return (
     <div className="p-7 space-y-6 max-w-[1440px] mx-auto">
@@ -186,7 +233,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ studio, telemetry 
             color: 'var(--td-ink-2)',
           }}
         >
-          {studio?.active_model.id ?? 'No model'} · v{studio?.version ?? '0.16.3-stable'}
+          {studio?.active_model.id ?? 'No model'} · v{studio?.version ?? '0.17.1-stable'}
         </span>
       </div>
 
@@ -199,22 +246,34 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ studio, telemetry 
                 Inference Velocity
               </div>
               <div className="text-[11px]" style={{ color: 'var(--td-ink-3)' }}>
-                500 ms sliding window
+                1.0 s sliding window · Engine-verified
               </div>
             </div>
-            <span
-              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-medium"
-              style={{
-                background: tps?.is_generating ? 'var(--td-accent-soft)' : 'var(--td-surface-2)',
-                color: tps?.is_generating ? 'var(--td-accent)' : 'var(--td-ink-3)',
-                border: '1px solid var(--td-border)',
-              }}
-            >
-              {tps?.is_generating && (
-                <span className="w-1.5 h-1.5 rounded-full td-live-dot" style={{ background: 'var(--td-accent)' }} />
-              )}
-              {tps?.is_generating ? 'Generating' : 'Idle'}
-            </span>
+            <div className="flex items-center gap-1.5">
+              <span
+                className="px-2 py-0.5 rounded-full text-[10px] font-mono-num"
+                style={{
+                  background: activeSlots > 0 ? 'var(--td-blue-soft)' : 'var(--td-surface-2)',
+                  color: activeSlots > 0 ? 'var(--td-blue)' : 'var(--td-ink-3)',
+                  border: '1px solid var(--td-border)',
+                }}
+              >
+                {activeSlots}/{maxParallelSlots} slots
+              </span>
+              <span
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-medium"
+                style={{
+                  background: tps?.is_generating ? 'var(--td-accent-soft)' : 'var(--td-surface-2)',
+                  color: tps?.is_generating ? 'var(--td-accent)' : 'var(--td-ink-3)',
+                  border: '1px solid var(--td-border)',
+                }}
+              >
+                {tps?.is_generating && (
+                  <span className="w-1.5 h-1.5 rounded-full td-live-dot" style={{ background: 'var(--td-accent)' }} />
+                )}
+                {tps?.is_generating ? 'Generating' : 'Idle'}
+              </span>
+            </div>
           </div>
 
           <PrecisionArcGauge
@@ -222,6 +281,23 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ studio, telemetry 
             peak={tps?.peak_decode_tps ?? 0}
             isGenerating={Boolean(tps?.is_generating)}
           />
+          {(tps?.last_spec_draft_tokens ?? 0) > 0 && (tps?.last_spec_effective_tps ?? 0) > 0 && (
+            <div className="mt-1 flex items-center justify-center">
+              <span
+                className="px-2.5 py-0.5 rounded-full text-[10.5px] font-mono-num"
+                style={{
+                  background: 'var(--td-green-soft)',
+                  color: 'var(--td-green)',
+                  border: '1px solid var(--td-border)',
+                }}
+              >
+                Spec eff {tps!.last_spec_effective_tps!.toFixed(1)} tok/s
+                {(tps?.last_spec_acceptance_rate ?? 0) > 0
+                  ? ` · ${(tps!.last_spec_acceptance_rate! * 100).toFixed(0)}% acc`
+                  : ''}
+              </span>
+            </div>
+          )}
 
           <div className="grid grid-cols-3 gap-3 mt-3 pt-4" style={{ borderTop: '1px solid var(--td-border)' }}>
             <div>
@@ -266,7 +342,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ studio, telemetry 
           </div>
           <DualTelemetryChart
             history={tps?.tps_history ?? []}
-            vramTotalMb={gpu?.total_mb ?? studio?.hardware.vram_total_mb ?? 8151}
+            vramTotalMb={gpu?.total_mb || studio?.hardware.vram_total_mb || 8151}
           />
         </div>
       </div>
@@ -296,7 +372,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ studio, telemetry 
           <div className="font-mono-num text-[24px] font-semibold tracking-tight" style={{ color: 'var(--td-ink)' }}>
             {((gpu?.used_mb ?? 0) / 1024).toFixed(2)}
             <span className="text-[13px] font-normal ml-1" style={{ color: 'var(--td-ink-3)' }}>
-              / {((gpu?.total_mb ?? 8151) / 1024).toFixed(1)} GiB
+              / {((gpu?.total_mb || studio?.hardware.vram_total_mb || 0) / 1024).toFixed(1)} GiB
             </span>
           </div>
           <div className="text-[11px] font-mono-num mt-1.5" style={{ color: 'var(--td-ink-3)' }}>
@@ -306,34 +382,37 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ studio, telemetry 
 
         <div className="td-card p-5">
           <div className="flex items-center justify-between text-[12px] mb-2" style={{ color: 'var(--td-ink-3)' }}>
-            <span>Hot RAM &amp; CPU</span>
+            <span>System RAM &amp; Engine</span>
             <Cpu className="w-3.5 h-3.5" style={{ color: 'var(--td-accent)' }} />
           </div>
           <div className="font-mono-num text-[24px] font-semibold tracking-tight" style={{ color: 'var(--td-ink)' }}>
-            {(hotRamGb > 0.1 ? hotRamGb : (sys?.ram_used_gb ?? 0)).toFixed(2)}
+            {(sys?.ram_used_gb ?? 0).toFixed(2)}
             <span className="text-[13px] font-normal ml-1" style={{ color: 'var(--td-ink-3)' }}>
-              / {(sys?.ram_total_gb ?? 16).toFixed(1)} GiB
+              / {(sys?.ram_total_gb || studio?.hardware.ram_total_gb || 0).toFixed(1)} GiB
             </span>
           </div>
-          <div className="text-[11px] font-mono-num mt-1.5" style={{ color: 'var(--td-ink-3)' }}>
-            {lockedGb > 0.05
-              ? `Pinned ${lockedGb.toFixed(1)}G`
-              : `Cache ${cachedGb.toFixed(1)}G`}{' '}
-            · CPU {(sys?.engine_cpu_pct || sys?.cpu_util_pct || 0).toFixed(0)}%
-            {(sys?.engine_threads ?? 0) > 0 ? ` (${sys!.engine_threads}T)` : ''}
+          <div className="text-[11px] font-mono-num mt-1.5 truncate" style={{ color: 'var(--td-ink-3)' }}>
+            {engineRssGb > 0.05 ? `Eng ${engineRssGb.toFixed(1)}G` : `Cache ${cachedGb.toFixed(1)}G`}
+            {hotRamGb > 0.05 ? ` · Arena ${hotRamGb.toFixed(1)}G` : ''}
+            {' · '}CPU {(sys?.cpu_util_pct ?? 0).toFixed(0)}%
+            {(sys?.engine_cpu_pct ?? 0) > 0.1 ? ` (Eng ${(sys!.engine_cpu_pct ?? 0).toFixed(0)}%)` : ''}
+            {(sys?.engine_threads ?? 0) > 0 ? ` · ${sys!.engine_threads}T` : ''}
           </div>
         </div>
 
         <div className="td-card p-5">
           <div className="flex items-center justify-between text-[12px] mb-2" style={{ color: 'var(--td-ink-3)' }}>
-            <span>PrefixCache KV Tree</span>
+            <span>PrefixCache &amp; Parallel Slots</span>
             <Layers className="w-3.5 h-3.5" style={{ color: 'var(--td-green)' }} />
           </div>
           <div className="font-mono-num text-[24px] font-semibold tracking-tight" style={{ color: 'var(--td-ink)' }}>
             {(prefix?.hit_rate_pct ?? 0).toFixed(1)}%
+            <span className="text-[12px] font-normal ml-2" style={{ color: 'var(--td-ink-3)' }}>
+              {activeSlots}/{maxParallelSlots} active
+            </span>
           </div>
-          <div className="text-[11px] font-mono-num mt-1.5" style={{ color: 'var(--td-ink-3)' }}>
-            Slots {prefix?.slots_used ?? 0}/{prefix?.max_slots ?? 16} · {tps?.requests_total ?? 0} turns
+          <div className="text-[11px] font-mono-num mt-1.5 truncate" style={{ color: 'var(--td-ink-3)' }}>
+            KV {prefix?.slots_used ?? 0}/{prefix?.max_slots ?? 16} · Req {activeRequests} · Q {queueDepth} · {tps?.requests_total ?? 0} turns
           </div>
         </div>
       </div>
@@ -351,7 +430,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ studio, telemetry 
             <span className="font-mono-num text-[11.5px]" style={{ color: 'var(--td-ink-3)' }}>
               Dynamic-K:{' '}
               <strong style={{ color: 'var(--td-ink)' }}>
-                {(moe?.avg_dynamic_k ?? 0) > 0 ? moe!.avg_dynamic_k.toFixed(2) : 'Boost L2'}
+                {(moe?.avg_dynamic_k ?? 0) > 0 ? moe!.avg_dynamic_k.toFixed(2) : dynamicKFallback}
               </strong>
             </span>
           </div>
@@ -359,36 +438,36 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ studio, telemetry 
           <div className="space-y-4">
             {[
               {
-                label: 'Tier 0 · CUDA GDDR6 VRAM (Hot Anchors + Reasoning Band)',
+                label: `Tier 0 · GPU VRAM Cache (${gpu?.name || hw?.gpu_name || 'CUDA'})`,
                 pct: moe?.tier0_vram_pct ?? 0,
-                hits: moe?.tier0_vram_hits ?? 0,
+                hits: tier0Hits,
                 barColor: 'var(--td-blue)',
               },
               {
-                label: 'Tier 1 · Pinned Zero-Copy Hot RAM (THP + AVX-512 / AVX2 x4)',
+                label: `Tier 1 · Hot RAM Cache (${sys?.hot_ram_mode || simdLabel})`,
                 pct: moe?.tier1_ram_pct ?? 0,
-                hits: moe?.tier1_ram_hits ?? 0,
+                hits: tier1Hits,
                 barColor: 'var(--td-accent)',
               },
               {
-                label: 'Tier 2 · NVMe SSD Direct Streaming (io_uring / DirectStorage)',
+                label: `Tier 2 · NVMe / Disk Fallback (${ioLabel})`,
                 pct: moe?.tier2_nvme_pct ?? 0,
-                hits: moe?.tier2_nvme_misses ?? 0,
+                hits: tier2Hits,
                 barColor: 'var(--td-ink-3)',
               },
             ].map((tier) => (
               <div key={tier.label}>
                 <div className="flex items-center justify-between text-[12px] mb-1.5">
-                  <span style={{ color: 'var(--td-ink-2)' }}>{tier.label}</span>
-                  <span className="font-mono-num" style={{ color: 'var(--td-ink)' }}>
+                  <span className="truncate pr-2" style={{ color: 'var(--td-ink-2)' }}>{tier.label}</span>
+                  <span className="font-mono-num shrink-0" style={{ color: 'var(--td-ink)' }}>
                     {tier.pct.toFixed(1)}%{' '}
-                    <span style={{ color: 'var(--td-ink-3)' }}>({tier.hits})</span>
+                    <span style={{ color: 'var(--td-ink-3)' }}>({tier.hits.toLocaleString()})</span>
                   </span>
                 </div>
                 <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--td-surface-3)' }}>
                   <div
                     className="h-full rounded-full transition-all duration-300"
-                    style={{ width: `${tier.pct}%`, background: tier.barColor }}
+                    style={{ width: `${Math.min(100, Math.max(0, tier.pct))}%`, background: tier.barColor }}
                   />
                 </div>
               </div>
@@ -396,12 +475,17 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ studio, telemetry 
           </div>
 
           <div
-            className="mt-5 pt-4 flex items-center justify-between text-[11px]"
+            className="mt-5 pt-4 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num"
             style={{ borderTop: '1px solid var(--td-border)', color: 'var(--td-ink-3)' }}
           >
-            <span>Kernels: IQ4_XS_x4 · IQ3_S_x4 · IQ3_XXS_x4 (AVX-512 VNNI)</span>
-            <span className="font-mono-num" style={{ color: 'var(--td-green)' }}>
-              0-ULP Verified
+            <span>
+              {simdLabel}
+              {hw ? ` · ${hw.cpu_cores_physical}C/${hw.cpu_cores_logical}T` : ''}
+              {' · '}
+              {totalMoeHits > 0 ? `${totalMoeHits.toLocaleString()} live MoE lookups` : 'No MoE lookups recorded yet'}
+            </span>
+            <span style={{ color: activeRequests > 0 ? 'var(--td-accent)' : 'var(--td-ink-2)' }}>
+              {activeRequests} active req · {activeSlots}/{maxParallelSlots} parallel
             </span>
           </div>
         </div>
@@ -414,16 +498,28 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ studio, telemetry 
                 Active AutoTune Plan
               </h2>
             </div>
-            <span
-              className="px-2.5 py-0.5 rounded-full text-[10.5px] font-mono-num"
-              style={{
-                background: 'var(--td-surface-2)',
-                border: '1px solid var(--td-border)',
-                color: 'var(--td-ink-2)',
-              }}
-            >
-              MTP {String((studio?.settings?.mtp as string) ?? 'off').toUpperCase()}
-            </span>
+            <div className="flex items-center gap-1.5">
+              <span
+                className="px-2.5 py-0.5 rounded-full text-[10.5px] font-mono-num"
+                style={{
+                  background: 'var(--td-surface-2)',
+                  border: '1px solid var(--td-border)',
+                  color: 'var(--td-ink-2)',
+                }}
+              >
+                PARALLEL {maxParallelSlots}×
+              </span>
+              <span
+                className="px-2.5 py-0.5 rounded-full text-[10.5px] font-mono-num"
+                style={{
+                  background: 'var(--td-surface-2)',
+                  border: '1px solid var(--td-border)',
+                  color: 'var(--td-ink-2)',
+                }}
+              >
+                MTP {String((studio?.running_settings?.mtp as string) ?? 'off').toUpperCase()}
+              </span>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-3 text-xs">
@@ -462,7 +558,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ studio, telemetry 
               color: 'var(--td-ink-3)',
             }}
           >
-            Engine: <span style={{ color: 'var(--td-ink-2)' }}>{studio?.exe_path ?? 'releases/tendou-v0.16.3-stable/bin/tendou-engine'}</span>
+            Engine: <span style={{ color: 'var(--td-ink-2)' }}>{studio?.exe_path ?? 'Auto-detected engine binary'}</span>
           </div>
         </div>
       </div>

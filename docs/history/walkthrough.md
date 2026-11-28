@@ -2,19 +2,19 @@
 
 ## Summary of Completed Work
 
-Experiment F (**2-Step-Ahead Prefetch**) has been fully implemented across both the discrete-event logical simulator ([`atlas_simulator.py`](file:///c:/Users/Ali/WebProjects/atlas-engine/atlas_simulator.py)) and the exact-tensor-slice physical simulator ([`atlas_physical_simulator.py`](file:///c:/Users/Ali/WebProjects/atlas-engine/atlas_physical_simulator.py)). 14 new dedicated unit tests were added to [`test_experiment_f.py`](file:///c:/Users/Ali/WebProjects/atlas-engine/test_experiment_f.py), bringing the total test suite to **37 tests (all passing)**.
+Experiment F (**2-Step-Ahead Prefetch**) has been fully implemented across both the discrete-event logical simulator ([`atlas_simulator.py`](atlas_simulator.py)) and the exact-tensor-slice physical simulator ([`atlas_physical_simulator.py`](atlas_physical_simulator.py)). 14 new dedicated unit tests were added to [`test_experiment_f.py`](test_experiment_f.py), bringing the total test suite to **37 tests (all passing)**.
 
-A complete benchmark comparison across 10 configurations for both logical and physical simulators was executed via [`run_v7_benchmark.py`](file:///c:/Users/Ali/WebProjects/atlas-engine/run_v7_benchmark.py).
+A complete benchmark comparison across 10 configurations for both logical and physical simulators was executed via [`run_v7_benchmark.py`](run_v7_benchmark.py).
 
 ---
 
 ## 1. Architecture & Design Implementation Details
 
 1. **Current Architecture**: Models the memory hierarchy `NVMe -> RAM -> PCIe -> VRAM -> GPU Execution`. The simulation isolates request-local VRAM from a global RAM warm-cache.
-2. **Predictor Location**: [`atlas_predictor.py`](file:///c:/Users/Ali/WebProjects/atlas-engine/atlas_predictor.py) (`AtlasPredictor` and `_SessionState`). Predictions are phase-aware (prompt vs decode) with transient session state and post-session commits.
+2. **Predictor Location**: [`atlas_predictor.py`](atlas_predictor.py) (`AtlasPredictor` and `_SessionState`). Predictions are phase-aware (prompt vs decode) with transient session state and post-session commits.
 3. **Prefetch Scheduling Location**: 
-   - Logical simulator: [`atlas_simulator.py:evaluate_policy()`](file:///c:/Users/Ali/WebProjects/atlas-engine/atlas_simulator.py) inside the token loop before `sim.run_token()`.
-   - Physical simulator: [`atlas_physical_simulator.py:PhysicalSim.run()`](file:///c:/Users/Ali/WebProjects/atlas-engine/atlas_physical_simulator.py) before `ensure_batch()`.
+   - Logical simulator: [`atlas_simulator.py:evaluate_policy()`](atlas_simulator.py) inside the token loop before `sim.run_token()`.
+   - Physical simulator: [`atlas_physical_simulator.py:PhysicalSim.run()`](atlas_physical_simulator.py) before `ensure_batch()`.
 4. **Candidate Limit**: Controlled per-layer by `max_candidates_per_layer`, with dynamic budget expansion based on prediction confidence concentration: `budget_k = ceil(k * (1.0 + (budget_scale - 1.0) * conf))`.
 5. **PCIe Budget Enforcement**: Derived from physical compute window: `max_deadline_candidates = floor((compute_ms - pcie_lat) / 1000 * pcie_gbps * 1024 / expert_size_mb)`.
 6. **VRAM Residency Tracking**: Global byte-budget cache with LRU eviction (`OrderedDict`) or frequency-biased eviction (`FrequencyBiasedVRAM`).
@@ -25,10 +25,10 @@ A complete benchmark comparison across 10 configurations for both logical and ph
    - Allocate step-2 budget: $\text{Cap}_2 = \min(|H_2|, \lfloor(\text{MaxBudget} - |H_1|) \times \text{step2\_budget\_fraction}\rfloor)$.
    - Combined prefetch set: $P = H_1 \cup H_2^{\text{top\_ranked}}$.
 8. **Modified Files**:
-   - [`atlas_simulator.py`](file:///c:/Users/Ali/WebProjects/atlas-engine/atlas_simulator.py)
-   - [`atlas_physical_simulator.py`](file:///c:/Users/Ali/WebProjects/atlas-engine/atlas_physical_simulator.py)
-   - [`run_v7_benchmark.py`](file:///c:/Users/Ali/WebProjects/atlas-engine/run_v7_benchmark.py)
-   - [`test_experiment_f.py`](file:///c:/Users/Ali/WebProjects/atlas-engine/test_experiment_f.py) (New)
+   - [`atlas_simulator.py`](atlas_simulator.py)
+   - [`atlas_physical_simulator.py`](atlas_physical_simulator.py)
+   - [`run_v7_benchmark.py`](run_v7_benchmark.py)
+   - [`test_experiment_f.py`](test_experiment_f.py) (New)
 9. **Tests Added**: 14 tests verifying deduplication, priority ordering, PCIe budget cap, zero-budget equivalence, and mode isolation.
 
 ---

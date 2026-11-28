@@ -1,5 +1,5 @@
 import pytest
-from src.atlas.p5_mtp_evaluator import (
+from tests.simulators.p5_mtp_evaluator import (
     DraftQuality,
     MTPDraftEvaluator,
     APICompatibilityChecker,

@@ -1,0 +1,70 @@
+{
+  "timestamp": "2026-11-22T09:42:06",
+  "runs": [
+    {
+      "label": "phase1_lossless_aexp",
+      "load_sec": 4.1,
+      "ctx_size": 65536,
+      "threads": 8,
+      "boost_level": 2,
+      "temp": 0.6,
+      "mtp": "off",
+      "extra_args": [
+        "--aexp-path",
+        "models\\qwen3.8-gsq-rco-iq3_xxs\\Qwen3.8-Flash-Next-lossless.aexp"
+      ],
+      "prompt_tokens": 111,
+      "completion_tokens": 1024,
+      "finish_reason": "length",
+      "ttft_ms": 5626.4,
+      "decode_tps": 12.62,
+      "ms_per_tok": 79.22,
+      "total_sec": 86.67,
+      "vram_peak_mb": 7334.0,
+      "rss_peak_mb": 6936.7,
+      "repetition_loop": false,
+      "spec_draft_tokens": 0,
+      "spec_accepted_tokens": 0,
+      "spec_acceptance_rate": 0.0,
+      "preview_head": "This design targets a **Mixture-of-Experts (MoE)** model optimized for a consumer laptop with **8 GB VRAM** and **16 GB RAM**, using an **NVMe SSD** as external memory. The core challenge is fitting large expert weights onto fast flash stor",
+      "preview_tail": "cache** to skip full expert evaluation when confidence is high.\n\n### Router Cache Design\n- Store `expert_logits` and `top_k_scores` for each layer in **unified memory** (VRAM + CPU).\n- For each token, compute logits only if the cached logit"
+    },
+    {
+      "label": "phase1_lossless_aexp_tool_json",
+      "load_sec": 6.41,
+      "ctx_size": 65536,
+      "threads": 8,
+      "boost_level": 2,
+      "temp": 0.0,
+      "mtp": "off",
+      "extra_args": [
+        "--aexp-path",
+        "models\\qwen3.8-gsq-rco-iq3_xxs\\Qwen3.8-Flash-Next-lossless.aexp"
+      ],
+      "prompt_tokens": 106,
+      "completion_tokens": 50,
+      "finish_reason": "stop",
+      "ttft_ms": 5730.27,
+      "decode_tps": 9.3,
+      "ms_per_tok": 107.48,
+      "total_sec": 11.0,
+      "vram_peak_mb": 7321.0,
+      "rss_peak_mb": 7689.2,
+      "repetition_loop": false,
+      "spec_draft_tokens": 0,
+      "spec_accepted_tokens": 0,
+      "spec_acceptance_rate": 0.0,
+      "preview_head": "```json\n{\n    \"model\": \"qwen3.8\",\n    \"ctx_size\": 65536,\n    \"boost_level\": 2,\n    \"threads\": 8\n}\n```",
+      "preview_tail": "```json\n{\n    \"model\": \"qwen3.8\",\n    \"ctx_size\": 65536,\n    \"boost_level\": 2,\n    \"threads\": 8\n}\n```",
+      "tool_json_check": {
+        "valid_json": true,
+        "parsed": {
+          "model": "qwen3.8",
+          "ctx_size": 65536,
+          "boost_level": 2,
+          "threads": 8
+        }
+      }
+    }
+  ]
+}

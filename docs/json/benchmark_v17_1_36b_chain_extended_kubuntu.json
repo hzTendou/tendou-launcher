@@ -1,0 +1,266 @@
+[
+  {
+    "config": "mtp_then_enginepld_k2",
+    "mtp": "hybrid",
+    "env": {
+      "ATLAS_MTP_K": "2",
+      "ATLAS_PLD_PLUS_MTP": "0",
+      "ATLAS_HYBRID_PLD_FALLBACK": "1"
+    },
+    "workloads": {
+      "code_new": [
+        {
+          "tokens": 512,
+          "wall_tps": 51.05,
+          "decode_tps": 65.15,
+          "eff_tps": 73.17,
+          "ttft_ms": 2182.77,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": null
+        },
+        {
+          "tokens": 512,
+          "wall_tps": 58.46,
+          "decode_tps": 64.59,
+          "eff_tps": 73.26,
+          "ttft_ms": 845.14,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": null
+        }
+      ],
+      "code_edit": [
+        {
+          "tokens": 323,
+          "wall_tps": 20.1,
+          "decode_tps": 61.34,
+          "eff_tps": 68.48,
+          "ttft_ms": 10816.41,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": null
+        },
+        {
+          "tokens": 323,
+          "wall_tps": 35.45,
+          "decode_tps": 70.81,
+          "eff_tps": 81.22,
+          "ttft_ms": 4563.32,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": null
+        }
+      ],
+      "json_tool": [
+        {
+          "tokens": 145,
+          "wall_tps": 26.98,
+          "decode_tps": 63.34,
+          "eff_tps": 71.72,
+          "ttft_ms": 3098.12,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": true
+        },
+        {
+          "tokens": 147,
+          "wall_tps": 50.01,
+          "decode_tps": 69.81,
+          "eff_tps": 80.22,
+          "ttft_ms": 846.36,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": true
+        }
+      ],
+      "prose": [
+        {
+          "tokens": 257,
+          "wall_tps": 47.69,
+          "decode_tps": 66.02,
+          "eff_tps": 75.68,
+          "ttft_ms": 1509.09,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": null
+        },
+        {
+          "tokens": 300,
+          "wall_tps": 56.07,
+          "decode_tps": 72.31,
+          "eff_tps": 83.33,
+          "ttft_ms": 1213.82,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": null
+        }
+      ],
+      "repeat": [
+        {
+          "tokens": 102,
+          "wall_tps": 26.18,
+          "decode_tps": 62.83,
+          "eff_tps": 70.85,
+          "ttft_ms": 2286.02,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": null
+        },
+        {
+          "tokens": 102,
+          "wall_tps": 38.12,
+          "decode_tps": 70.6,
+          "eff_tps": 82.01,
+          "ttft_ms": 1242.71,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": null
+        }
+      ]
+    },
+    "vram_mib": 7653
+  },
+  {
+    "config": "chain_ngram_mtp_k2",
+    "mtp": "hybrid",
+    "env": {
+      "ATLAS_MTP_K": "2",
+      "ATLAS_PLD_PLUS_MTP": "1",
+      "ATLAS_HYBRID_PLD_FALLBACK": "0"
+    },
+    "workloads": {
+      "code_new": [
+        {
+          "tokens": 512,
+          "wall_tps": 49.8,
+          "decode_tps": 63.85,
+          "eff_tps": 71.8,
+          "ttft_ms": 2276.69,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": null
+        },
+        {
+          "tokens": 512,
+          "wall_tps": 66.49,
+          "decode_tps": 70.81,
+          "eff_tps": 81.02,
+          "ttft_ms": 481.31,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": null
+        }
+      ],
+      "code_edit": [
+        {
+          "tokens": 323,
+          "wall_tps": 21.18,
+          "decode_tps": 60.12,
+          "eff_tps": 67.01,
+          "ttft_ms": 9892.46,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": null
+        },
+        {
+          "tokens": 323,
+          "wall_tps": 36.16,
+          "decode_tps": 67.88,
+          "eff_tps": 77.87,
+          "ttft_ms": 4186.17,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": null
+        }
+      ],
+      "json_tool": [
+        {
+          "tokens": 137,
+          "wall_tps": 26.07,
+          "decode_tps": 65.86,
+          "eff_tps": 76.72,
+          "ttft_ms": 3188.09,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": true
+        },
+        {
+          "tokens": 137,
+          "wall_tps": 48.84,
+          "decode_tps": 68.85,
+          "eff_tps": 79.03,
+          "ttft_ms": 827.85,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": true
+        }
+      ],
+      "prose": [
+        {
+          "tokens": 260,
+          "wall_tps": 49.72,
+          "decode_tps": 66.02,
+          "eff_tps": 75.24,
+          "ttft_ms": 1304.12,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": null
+        },
+        {
+          "tokens": 300,
+          "wall_tps": 58.86,
+          "decode_tps": 71.95,
+          "eff_tps": 82.79,
+          "ttft_ms": 939.14,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": null
+        }
+      ],
+      "repeat": [
+        {
+          "tokens": 102,
+          "wall_tps": 28.8,
+          "decode_tps": 61.26,
+          "eff_tps": 69.19,
+          "ttft_ms": 1891.09,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": null
+        },
+        {
+          "tokens": 102,
+          "wall_tps": 37.62,
+          "decode_tps": 71.6,
+          "eff_tps": 83.01,
+          "ttft_ms": 1298.92,
+          "drafted": 0,
+          "accepted": 0,
+          "loop": false,
+          "valid_json": null
+        }
+      ]
+    },
+    "vram_mib": 7658
+  }
+]

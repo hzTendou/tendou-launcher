@@ -1,0 +1,65 @@
+{
+  "timestamp": "2026-11-22T04:39:01",
+  "runs": [
+    {
+      "label": "phase0_v017",
+      "load_sec": 6.57,
+      "ctx_size": 65536,
+      "threads": 8,
+      "boost_level": 2,
+      "temp": 0.6,
+      "mtp": "off",
+      "extra_args": [],
+      "prompt_tokens": 111,
+      "completion_tokens": 1024,
+      "finish_reason": "length",
+      "ttft_ms": 5768.83,
+      "decode_tps": 12.4,
+      "ms_per_tok": 80.66,
+      "total_sec": 88.28,
+      "vram_peak_mb": 5954.0,
+      "rss_peak_mb": 7931.9,
+      "repetition_loop": false,
+      "spec_draft_tokens": 0,
+      "spec_accepted_tokens": 0,
+      "spec_acceptance_rate": 0.0,
+      "preview_head": "This is a comprehensive technical design for a **3-Tier Mixture-of-Experts (MoE) Inference Runtime** optimized for consumer-grade hardware with 8 GB VRAM, 16 GB system RAM, and NVMe storage.\n\n---\n\n# Executive Summary: The Core Challenge\n\nIn",
+      "preview_tail": "1 cache.\n3.  **Top-K Selection with Cache Invalidation:** \n    - Compute logits $L$.\n    - Apply top-K selection (e.g., $K=2$).\n    - For each selected expert, check if it was in the **previous layer's top-2**. If yes, it is \"cache-friendly"
+    },
+    {
+      "label": "phase0_v017_tool_json",
+      "load_sec": 6.26,
+      "ctx_size": 65536,
+      "threads": 8,
+      "boost_level": 2,
+      "temp": 0.0,
+      "mtp": "off",
+      "extra_args": [],
+      "prompt_tokens": 106,
+      "completion_tokens": 60,
+      "finish_reason": "stop",
+      "ttft_ms": 5971.15,
+      "decode_tps": 8.92,
+      "ms_per_tok": 112.09,
+      "total_sec": 12.58,
+      "vram_peak_mb": 5911.0,
+      "rss_peak_mb": 9603.4,
+      "repetition_loop": false,
+      "spec_draft_tokens": 0,
+      "spec_accepted_tokens": 0,
+      "spec_acceptance_rate": 0.0,
+      "preview_head": "```json\n{\n    \"tool\": \"run_benchmark\",\n    \"model\": \"qwen3.8\",\n    \"ctx_size\": 65536,\n    \"boost_level\": 2,\n    \"threads\": 8\n}\n```",
+      "preview_tail": "```json\n{\n    \"tool\": \"run_benchmark\",\n    \"model\": \"qwen3.8\",\n    \"ctx_size\": 65536,\n    \"boost_level\": 2,\n    \"threads\": 8\n}\n```",
+      "tool_json_check": {
+        "valid_json": true,
+        "parsed": {
+          "tool": "run_benchmark",
+          "model": "qwen3.8",
+          "ctx_size": 65536,
+          "boost_level": 2,
+          "threads": 8
+        }
+      }
+    }
+  ]
+}

@@ -7,7 +7,7 @@ sys.path.insert(0, str(ROOT))
 
 from src.atlas.server import AtlasSubprocessBackend, ChatMessage, format_chatml_prompt
 
-MODEL_PATH = r"C:\Users\Ali\.cache\huggingface\hub\models--orcarouter--Qwen3.8-Flash-Next-Uncensored-GGUF\snapshots\06756566a4b4a29d0dee62ccb405914a15fdf80d\Qwen3.8-Flash-Next-Uncensored-Q5_K_S-00001-of-00003.gguf"
+MODEL_PATH = str(Path.home() / ".cache/huggingface/hub" / "models--orcarouter--Qwen3.8-Flash-Next-Uncensored-GGUF/snapshots/06756566a4b4a29d0dee62ccb405914a15fdf80d/Qwen3.8-Flash-Next-Uncensored-Q5_K_S-00001-of-00003.gguf")
 
 async def main():
     os.environ["TENDOU_DUMP_SPLITS"] = "1"

@@ -49,10 +49,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 
 
 MODEL_QWEN36 = Path(
-    r"C:\Users\Ali\.cache\huggingface\hub\models--unsloth--Qwen3.6-35B-A3B-GGUF\snapshots\a483e9e6cbd595906af30beda3187c2663a1118c\Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"
+    str(Path.home() / ".cache/huggingface/hub" / "models--unsloth--Qwen3.6-35B-A3B-GGUF/snapshots/a483e9e6cbd595906af30beda3187c2663a1118c/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
 )
 MODEL_QWEN38 = Path(
-    r"C:\Users\Ali\WebProjects\tendou-launcher\models\qwen3.8-gsq-rco-iq3_xxs\IQ3_XXS\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+    str(Path(__file__).resolve().parents[1] / "models/qwen3.8-gsq-rco-iq3_xxs/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf")
 )
 ENGINE_V13 = ROOT / "releases" / "tendou-v0.13.0-stable" / "bin" / "tendou-engine.exe"
 ENGINE_V11 = ROOT / "releases" / "tendou-v0.11.0-stable" / "bin" / "tendou-engine.exe"

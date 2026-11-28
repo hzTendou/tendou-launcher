@@ -92,9 +92,16 @@ models/
 models/**
 **/models/**
 *.gguf
+*.aexp
 *.safetensors
 *.bin
 *.state
 *.part*
+.cuda-win/
 checkpoints/
 **/checkpoints/**
+
+# NVIDIA CUDA Toolkit redistributables (>100 MiB exceeds GitHub hard limit; resolved from CUDA_PATH / .cuda-win)
+cublasLt64_*.dll
+cublas64_*.dll
+cudart64_*.dll

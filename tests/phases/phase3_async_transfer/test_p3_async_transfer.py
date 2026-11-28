@@ -1,5 +1,5 @@
 import pytest
-from src.atlas.p3_async_transfer import PinnedStagingBuffer, H2DTransferQueue, CUDAEventFence, AsyncTransferPipeline
+from tests.simulators.p3_async_transfer import PinnedStagingBuffer, H2DTransferQueue, CUDAEventFence, AsyncTransferPipeline
 
 def test_pinned_buffer_acquire_release():
     buf = PinnedStagingBuffer(2, 1024)

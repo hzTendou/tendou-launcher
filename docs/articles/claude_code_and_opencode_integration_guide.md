@@ -66,7 +66,7 @@ Claude Code CLI, Tendou Launcher'ın `/v1/messages` ve `/messages` uç noktalar�
 
 ## 3. OpenCode Entegrasyonu
 
-Tendou Launcher kök dizininde hazır bulunan [`opencode.json`](file:///c:/Users/Ali/WebProjects/tendou-launcher/opencode.json) yapılandırması üzerinden OpenCode doğrudan çalışır:
+Tendou Launcher kök dizininde hazır bulunan [`opencode.json`](../../opencode.json) yapılandırması üzerinden OpenCode doğrudan çalışır:
 
 ```json
 {

@@ -1,7 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play, Search, Terminal, Trash2, Zap } from 'lucide-react';
-import { API_BASE, studioApi } from '../api/client';
+import { getApiBase, studioApi } from '../api/client';
 import type { BenchmarkHistoryVersion, LogEntry, QuickBenchmarkResult } from '../types/api';
+
+type UiLogEntry = LogEntry & { _uid: string };
+const MAX_LOG_BUFFER = 500;
 
 const VERSION_COLORS: Record<string, string> = {
   'v0.14.0': 'var(--td-ink-3)',
@@ -19,33 +22,84 @@ export const BenchmarksLogsPage: React.FC = () => {
   const [selectedModel, setSelectedModel] = useState<string>('qwen3.6-35b-a3b');
   const [metric, setMetric] = useState<'tps' | 'ttft'>('tps');
 
-  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [logs, setLogs] = useState<UiLogEntry[]>([]);
   const [logSource, setLogSource] = useState<'all' | 'engine' | 'server'>('all');
   const [logFilter, setLogFilter] = useState('');
   const [paused, setPaused] = useState(false);
+  const [pendingCount, setPendingCount] = useState(0);
   const pausedRef = useRef(false);
+  const pendingLogsRef = useRef<UiLogEntry[]>([]);
+  const lastSeqRef = useRef(0);
+  const lastTsRef = useRef(0);
+  const streamGenRef = useRef(0);
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     pausedRef.current = paused;
+    if (!paused && pendingLogsRef.current.length > 0) {
+      const queued = pendingLogsRef.current;
+      pendingLogsRef.current = [];
+      setPendingCount(0);
+      setLogs((prev) => {
+        const merged = [...prev, ...queued];
+        return merged.length > MAX_LOG_BUFFER ? merged.slice(-MAX_LOG_BUFFER) : merged;
+      });
+    }
   }, [paused]);
 
   useEffect(() => {
-    void studioApi.getBenchmarkHistory().then((res) => {
-      setHistory(res.versions);
-      if (res.last_live_run) setLiveRun(res.last_live_run);
-    });
+    const controller = new AbortController();
+    void studioApi
+      .getBenchmarkHistory({ signal: controller.signal })
+      .then((res) => {
+        setHistory(res.versions);
+        if (res.last_live_run) setLiveRun(res.last_live_run);
+      })
+      .catch(() => {});
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
-    const es = new EventSource(`${API_BASE}/api/ui/logs/stream?replay=120`);
+    const es = new EventSource(`${getApiBase()}/api/ui/logs/stream?replay=120`);
     es.onmessage = (ev) => {
       try {
         const entry = JSON.parse(ev.data) as LogEntry;
+        if (typeof entry.seq !== 'number') return;
+
+        // Detect server restart (seq reset with a newer timestamp) vs normal SSE replay of older entries
+        if (entry.seq <= lastSeqRef.current) {
+          if (typeof entry.ts === 'number' && entry.ts > lastTsRef.current + 0.001) {
+            streamGenRef.current += 1;
+            lastSeqRef.current = entry.seq;
+            lastTsRef.current = entry.ts;
+          } else {
+            return;
+          }
+        } else {
+          lastSeqRef.current = entry.seq;
+          if (typeof entry.ts === 'number' && entry.ts > lastTsRef.current) {
+            lastTsRef.current = entry.ts;
+          }
+        }
+
+        const uiEntry: UiLogEntry = {
+          ...entry,
+          _uid: `${streamGenRef.current}-${entry.seq}`,
+        };
+
+        if (pausedRef.current) {
+          const buf = pendingLogsRef.current;
+          buf.push(uiEntry);
+          if (buf.length > MAX_LOG_BUFFER) {
+            buf.splice(0, buf.length - MAX_LOG_BUFFER);
+          }
+          setPendingCount(buf.length);
+          return;
+        }
+
         setLogs((prev) => {
-          if (prev.length > 0 && prev[prev.length - 1].seq >= entry.seq) return prev;
-          const next = [...prev, entry];
-          return next.length > 500 ? next.slice(-500) : next;
+          const next = [...prev, uiEntry];
+          return next.length > MAX_LOG_BUFFER ? next.slice(-MAX_LOG_BUFFER) : next;
         });
       } catch {
         // ignore keepalive
@@ -297,11 +351,15 @@ export const BenchmarksLogsPage: React.FC = () => {
               className="td-btn-secondary px-2.5 py-1 rounded-full text-xs inline-flex items-center gap-1 cursor-pointer"
             >
               {paused ? <Play className="w-3 h-3" style={{ color: 'var(--td-green)' }} /> : <Pause className="w-3 h-3" style={{ color: 'var(--td-accent)' }} />}
-              {paused ? 'Resume' : 'Pause'}
+              {paused ? (pendingCount > 0 ? `Resume (+${pendingCount})` : 'Resume') : 'Pause'}
             </button>
             <button
               type="button"
-              onClick={() => setLogs([])}
+              onClick={() => {
+                pendingLogsRef.current = [];
+                setPendingCount(0);
+                setLogs([]);
+              }}
               className="td-btn-secondary p-1.5 rounded-full cursor-pointer"
               title="Clear console view"
             >
@@ -318,7 +376,7 @@ export const BenchmarksLogsPage: React.FC = () => {
             <div style={{ color: 'var(--td-ink-3)' }}>Waiting for engine &amp; server logs…</div>
           )}
           {filteredLogs.map((l) => (
-            <div key={l.seq} className="flex gap-2.5 leading-snug">
+            <div key={l._uid} className="flex gap-2.5 leading-snug">
               <span
                 className="shrink-0 uppercase text-[9.5px] px-1.5 py-0.5 rounded-md font-medium"
                 style={{

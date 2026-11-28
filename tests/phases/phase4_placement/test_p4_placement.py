@@ -1,5 +1,5 @@
 import pytest
-from src.atlas.p4_placement import (
+from tests.simulators.p4_placement import (
     PlacementTier,
     ExpertPrediction,
     PlacementPolicy,

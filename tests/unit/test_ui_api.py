@@ -44,15 +44,40 @@ def test_engine_settings_model_covers_all_cli_flags_and_serializers():
     assert linux_ser["backend_kwargs"]["gpu_layers"] == 6
 
     schema = get_settings_schema(ram_total_gb=14.9, vram_total_mb=8151.0)
-    assert schema["total_flags"] >= 49
-    assert len(schema["groups"]) == 6
+    assert schema["total_flags"] >= 56
+    assert len(schema["groups"]) == 7
     mtp_field = next(f for f in schema["fields"] if f["key"] == "mtp")
     assert mtp_field["safety_warning"] is not None
 
+    # Default EngineSettingsModel strictly keeps MTP OFF
+    assert EngineSettingsModel().mtp == "off"
+
     presets = get_presets()
-    assert len(presets) >= 4
+    assert len(presets) >= 6
+    by_id = {p["id"]: p for p in presets}
+    assert {"lossless_turbo", "balanced_hyper", "max_velocity", "overdrive_max", "long_context", "low_vram_safe"}.issubset(by_id.keys())
     for p in presets:
-        assert p["overrides"].get("mtp", "off") == "off"
+        assert p.get("description")
+        assert p.get("quality_note")
+        assert p.get("hardware_note")
+        validated = EngineSettingsModel(**p["overrides"])
+        if p["id"] in ("max_velocity", "overdrive_max"):
+            assert validated.mtp == "hybrid"
+            assert validated.mtp_aexp_path is not None
+        else:
+            assert validated.mtp == "off"
+
+    od_cfg = EngineSettingsModel(**by_id["overdrive_max"]["overrides"])
+    assert od_cfg.atlas_entropy_k1 is False
+    assert od_cfg.odmoe_quick_evict is False
+    for plat in ("linux", "windows"):
+        od_ser = serialize_to_cli_args(od_cfg, platform=plat)
+        assert "--aexp-path" in od_ser["args"]
+        assert "--mtp-aexp-path" in od_ser["args"]
+        assert "--atlas-car" in od_ser["args"]
+        assert "--atlas-coldcap" in od_ser["args"]
+        assert "--atlas-relax-alpha" in od_ser["args"]
+        assert "--atlas-entropy-k1" not in od_ser["args"]
 
 
 def test_profile_store_atomic_roundtrip_and_diff(tmp_path):
@@ -117,18 +142,18 @@ def test_ui_api_endpoints_end_to_end(tmp_path):
         assert r_state.status_code == 200
         st = r_state.json()
         assert st["status"] == "ready"
-        assert st["version"] == "0.16.3-stable"
+        assert st["version"] == "0.17.1-stable"
         assert st["os"] in ("linux", "windows")
         assert "telemetry" in st
 
         # 2. /api/ui/config/schema & /presets
         r_schema = client.get("/api/ui/config/schema")
         assert r_schema.status_code == 200
-        assert r_schema.json()["total_flags"] >= 49
+        assert r_schema.json()["total_flags"] >= 56
 
         r_presets = client.get("/api/ui/config/presets")
         assert r_presets.status_code == 200
-        assert len(r_presets.json()["presets"]) >= 4
+        assert len(r_presets.json()["presets"]) >= 6
 
         # 3. GET / PUT /api/ui/config
         r_cfg = client.get("/api/ui/config")
@@ -464,6 +489,413 @@ def test_unlimited_max_tokens_and_512e_boost_level(tmp_path):
     )
     assert compute_auto_plan(hw, topo_38b, ctx_size=16384).boost_level == 1
     assert compute_auto_plan(hw, topo_35b, ctx_size=16384).boost_level == 2
+
+
+def test_36b_preset_alias_and_cross_model_sanitization(tmp_path):
+    from src.atlas.server import AtlasSubprocessBackend, resolve_model_preset
+    from src.atlas.ui_config import detect_model_family, sanitize_settings_for_model
+
+    assert detect_model_family("/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf") == "qwen3.6-35b"
+    assert detect_model_family(None, "36b") == "qwen3.6-35b"
+    assert detect_model_family("/models/Qwen3.8-Flash-Next-IQ3_XXS.gguf") == "qwen3.8"
+
+    res_36b = resolve_model_preset("36b")
+    res_35b = resolve_model_preset("35b")
+    assert res_36b == res_35b
+
+    presets_36b = get_presets(model_path="/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
+    by_id_36 = {p["id"]: p for p in presets_36b}
+    for pid in ("max_velocity", "overdrive_max"):
+        cfg36 = EngineSettingsModel(**by_id_36[pid]["overrides"])
+        assert cfg36.mtp == "pld"
+        assert cfg36.mtp_path is None
+        assert cfg36.mtp_aexp_path is None
+        assert cfg36.aexp_path is None or "qwen3.8" not in cfg36.aexp_path.lower()
+
+    # Simulate 38B overdrive_max settings followed by hot-swap to 36B
+    presets_38b = {p["id"]: p for p in get_presets()}
+    leaked = dict(presets_38b["overdrive_max"]["overrides"])
+    sanitized = sanitize_settings_for_model(leaked, model_path="/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
+    assert sanitized["mtp"] == "pld"
+    assert sanitized["mtp_loc"] is None
+    assert sanitized["mtp_path"] is None
+    assert sanitized["mtp_aexp_path"] is None
+    assert sanitized["aexp_path"] is None or "qwen3.8" not in sanitized["aexp_path"].lower()
+
+    # Subprocess CLI builder must also strip leaked 38B MTP/aexp args when running 36B
+    sub = AtlasSubprocessBackend(
+        exe_path="tendou-engine",
+        model_path="/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
+        mtp="hybrid",
+        mtp_loc="hybrid",
+        mtp_path="models/mtp/Qwen3.8-Flash-Next-MTP-Q4_0.gguf",
+        aexp_path="models/qwen3.8-gsq-rco-iq3_xxs/Qwen3.8-Flash-Next-opt2a.aexp",
+        mtp_aexp_path="models/mtp/Qwen3.8-Flash-Next-MTP-q2.aexp",
+    )
+    cmd = sub._build_cmd()
+    assert "--atlas-mtp" in cmd
+    assert cmd[cmd.index("--atlas-mtp") + 1] == "pld"
+    assert "--atlas-mtp-path" not in cmd
+    assert "--mtp-aexp-path" not in cmd
+    assert not any("Qwen3.8" in a for a in cmd)
+
+    # /api/ui/config/presets honors ?model_path=... and restart sanitizes leaked 38B config
+    backend = MockAtlasBackend(model_id="qwen3.8-flash-next")
+    app = create_app(backend=backend, host="127.0.0.1", port=18130)
+    with TestClient(app) as client:
+        r_pre = client.get("/api/ui/config/presets", params={"model_path": "/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"})
+        assert r_pre.status_code == 200
+        pre_map = {p["id"]: p for p in r_pre.json()["presets"]}
+        assert pre_map["overdrive_max"]["overrides"]["mtp"] == "pld"
+        assert pre_map["overdrive_max"]["overrides"]["mtp_path"] is None
+
+
+def test_36b_embedded_mtp_gguf_presets_and_sanitization(tmp_path):
+    import struct
+    from src.atlas.server import AtlasSubprocessBackend
+    from src.atlas.ui_config import gguf_has_embedded_mtp, sanitize_settings_for_model
+
+    def _wstr(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    mtp_gguf = tmp_path / "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"
+    buf = bytearray(b"GGUF")
+    buf += struct.pack("<IQQ", 3, 0, 3)
+    buf += _wstr("general.architecture") + struct.pack("<I", 8) + _wstr("qwen35moe")
+    buf += _wstr("qwen35moe.block_count") + struct.pack("<II", 4, 41)
+    buf += _wstr("qwen35moe.nextn_predict_layers") + struct.pack("<II", 4, 1)
+    mtp_gguf.write_bytes(bytes(buf))
+
+    assert gguf_has_embedded_mtp(str(mtp_gguf)) is True
+
+    presets = {p["id"]: p for p in get_presets(model_path=str(mtp_gguf))}
+    for pid in ("max_velocity", "overdrive_max"):
+        cfg = EngineSettingsModel(**presets[pid]["overrides"])
+        assert cfg.mtp == "vram"
+        assert cfg.mtp_loc == "vram"
+        assert cfg.mtp_path is None
+        assert cfg.mtp_aexp_path is None
+        assert cfg.odmoe_quick_evict is False
+
+    # Hot-swap from 38B overdrive_max to embedded-MTP 36B promotes leaked 38B MTP to full-VRAM blk.40 MTP
+    presets_38b = {p["id"]: p for p in get_presets()}
+    leaked = dict(presets_38b["overdrive_max"]["overrides"])
+    sanitized = sanitize_settings_for_model(leaked, model_path=str(mtp_gguf))
+    assert sanitized["mtp"] == "vram"
+    assert sanitized["mtp_loc"] == "vram"
+    assert sanitized["mtp_path"] is None
+    assert sanitized["mtp_aexp_path"] is None
+
+    # Embedded-MTP 35B in full-VRAM mode MUST preserve gpu_layers > 0 and vram_cache > 0
+    sub_vram = AtlasSubprocessBackend(
+        exe_path="tendou-engine",
+        model_path=str(mtp_gguf),
+        mtp="vram",
+        mtp_loc="vram",
+        gpu=True,
+        gpu_layers=None,
+        vram_cache=3200,
+    )
+    cmd_vram = sub_vram._build_cmd()
+    assert cmd_vram[cmd_vram.index("--atlas-mtp") + 1] == "vram"
+    assert int(cmd_vram[cmd_vram.index("--atlas-gpu-layers") + 1]) > 0
+    assert int(cmd_vram[cmd_vram.index("--atlas-vram-cache") + 1]) > 0
+
+    # Explicit hybrid mode without leaked 38B paths preserves hybrid MTP on embedded 35B GGUF
+    sub_hybrid = AtlasSubprocessBackend(
+        exe_path="tendou-engine",
+        model_path=str(mtp_gguf),
+        mtp="hybrid",
+        mtp_loc="hybrid",
+    )
+    cmd_hybrid = sub_hybrid._build_cmd()
+    assert "--atlas-mtp" in cmd_hybrid
+    assert cmd_hybrid[cmd_hybrid.index("--atlas-mtp") + 1] == "hybrid"
+
+    # Leaked 38B MTP sidecar paths are stripped and promoted to full-VRAM blk.40 MTP
+    sub = AtlasSubprocessBackend(
+        exe_path="tendou-engine",
+        model_path=str(mtp_gguf),
+        mtp="hybrid",
+        mtp_loc="hybrid",
+        mtp_path="models/mtp/Qwen3.8-Flash-Next-MTP-Q4_0.gguf",
+        aexp_path="models/qwen3.8-gsq-rco-iq3_xxs/Qwen3.8-Flash-Next-opt2a.aexp",
+        mtp_aexp_path="models/mtp/Qwen3.8-Flash-Next-MTP-q2.aexp",
+    )
+    cmd = sub._build_cmd()
+    assert "--atlas-mtp" in cmd
+    assert cmd[cmd.index("--atlas-mtp") + 1] == "vram"
+    assert "--atlas-mtp-path" not in cmd
+    assert "--mtp-aexp-path" not in cmd
+    assert not any("Qwen3.8" in a for a in cmd)
+
+
+def test_telemetry_hub_forwards_spec_draft_and_accepted_tokens():
+    hub = TelemetryHub()
+    hub.on_request_start("spec-1", prompt_tokens=16)
+    hub.on_token(3)
+    hub.on_request_done(
+        prompt_tokens=16,
+        completion_tokens=48,
+        decode_tps=65.0,
+        spec_effective_tps=74.2,
+        spec_acceptance_rate=0.75,
+        spec_draft_tokens=40,
+        spec_accepted_tokens=30,
+    )
+    snap = hub.snapshot(engine_status="ready", record_history=False)
+    assert snap["tps"]["last_spec_effective_tps"] == 74.2
+    assert snap["tps"]["last_spec_acceptance_rate"] == 0.75
+    assert snap["tps"]["last_spec_draft_tokens"] == 40
+    assert snap["tps"]["last_spec_accepted_tokens"] == 30
+
+
+def test_telemetry_hub_ssot_consistency_and_benchmark_parity(tmp_path):
+    # 1. Sub-80ms burst spikes must NEVER inflate peak_decode_tps
+    hub = TelemetryHub()
+    hub.on_request_start("burst-1", prompt_tokens=32)
+    hub.on_token(2)
+    time.sleep(0.03)
+    hub.on_token(2)
+    snap_burst = hub.snapshot(engine_status="ready", record_history=False)
+    assert snap_burst["tps"]["peak_decode_tps"] == 0.0
+    hub.on_request_done(prompt_tokens=32, completion_tokens=4)
+
+    # 2. Failed 0-token request decrements requests_total cleanly
+    hub.on_request_start("fail-0", prompt_tokens=32)
+    hub.on_request_done(prompt_tokens=32, completion_tokens=0, failed=True)
+    snap_fail = hub.snapshot(engine_status="ready", record_history=False)
+    assert snap_fail["tps"]["requests_total"] == 1
+
+    # 3. tokens_session_total reconciles with authoritative completion_tokens and ingests real engine metrics
+    hub.on_request_start("real-1", prompt_tokens=100)
+    for _ in range(5):
+        hub.on_token(1)
+    hub.on_request_done(
+        prompt_tokens=100,
+        completion_tokens=42,
+        ttft_ms=125.0,
+        decode_tps=64.5,
+        prefill_tps=800.0,
+        prefix_fork_kind="turn_boundary",
+        prefix_tree_slots=2,
+        tier0_vram_hits=100,
+        tier1_ram_hits=850,
+        tier2_nvme_misses=50,
+        avg_dynamic_k=4.25,
+        aexp_arena_mb=5120.0,
+        spec_effective_tps=71.2,
+        spec_acceptance_rate=0.35,
+    )
+    snap = hub.snapshot(engine_status="ready", record_history=False)
+    assert snap["tps"]["tokens_session_total"] == 46
+    assert snap["tps"]["last_turn_tokens"] == 42
+    assert snap["tps"]["last_turn_decode_tps"] == 64.5
+    assert snap["tps"]["peak_decode_tps"] == 64.5
+    assert snap["tps"]["last_spec_effective_tps"] == 71.2
+    assert snap["tps"]["last_spec_acceptance_rate"] == 0.35
+    assert snap["prefix_cache"]["slots_used"] == 2
+    assert snap["moe_cache"]["tier0_vram_hits"] == 100
+    assert snap["moe_cache"]["tier1_ram_hits"] == 850
+    assert snap["moe_cache"]["tier2_nvme_misses"] == 50
+    assert snap["moe_cache"]["tier0_vram_pct"] == 10.0
+    assert snap["moe_cache"]["tier1_ram_pct"] == 85.0
+    assert snap["moe_cache"]["tier2_nvme_pct"] == 5.0
+    assert snap["moe_cache"]["avg_dynamic_k"] == 4.25
+    assert snap["system"]["hot_ram_mb"] == 5120.0
+
+    # 4. hot_ram_mb must NEVER conflate engine_rss_mb when no arena/mlock is active
+    hub2 = TelemetryHub()
+    hub2.snapshot(engine_status="ready", record_history=False)  # prime sys metrics cache
+    hub2._engine_rss_mb = 4321.0
+    snap2 = hub2.snapshot(engine_status="ready", record_history=False)
+    assert snap2["system"]["engine_rss_mb"] == 4321.0
+    assert snap2["system"]["hot_ram_mb"] == 0.0
+
+    # Startup [ATLAS-AEXP] log parsing sets aexp-slru arena footprint immediately
+    hub2.push_log(
+        "[ATLAS-AEXP] Direct Managed RAM Arena active (dual-pool): Qwen3.6.aexp (100+100=200 slots = 5.50 GiB / 9.26 GiB total)",
+        source="engine",
+    )
+    snap2_aexp = hub2.snapshot(engine_status="ready", record_history=False)
+    assert snap2_aexp["system"]["hot_ram_mode"] == "aexp-slru"
+    assert abs(snap2_aexp["system"]["hot_ram_mb"] - 5.50 * 1024.0) < 0.2
+
+    # 5. prefix_cache.slots_used must stay exact (never fabricated as min(prefix_total, 16))
+    class _DummyBackend:
+        prefix_fork_counts = {"root_anchor": 1, "turn_boundary": 5, "exact": 2, "cold": 1}
+        engine_gate = None
+        proc = None
+
+    hub.prefix_fork_counts_dummy = None
+    snap_slots = hub.snapshot(backend=_DummyBackend(), engine_status="ready", record_history=False)
+    assert snap_slots["prefix_cache"]["slots_used"] == 2
+
+    # 6. reset_engine_session clears per-engine metrics cleanly
+    hub.reset_engine_session()
+    snap_reset = hub.snapshot(engine_status="stopped", record_history=False)
+    assert snap_reset["tps"]["last_turn_decode_tps"] == 0.0
+    assert snap_reset["tps"]["peak_decode_tps"] == 0.0
+    assert snap_reset["prefix_cache"]["slots_used"] == 0
+    assert snap_reset["moe_cache"]["tier1_ram_hits"] == 0
+    assert snap_reset["system"]["hot_ram_mb"] == 0.0
+
+    # 7. /api/ui/benchmark/run reports exact engine-provided TTFT/TPS matching TelemetryHub
+    class _AuthoritativeBackend:
+        def __init__(self):
+            self.model_id = "qwen3.6-35b"
+            self.mtp = "pld"
+            self.telemetry_hub = None
+            self.prefix_fork_counts = {"root_anchor": 0, "turn_boundary": 0, "exact": 0, "cold": 0}
+            self._pass = 0
+
+        async def generate(self, **kwargs):
+            self._pass += 1
+            ttft = 321.5 if self._pass == 1 else 45.2
+            tps = 62.4 if self._pass == 1 else 66.8
+            if self.telemetry_hub:
+                self.telemetry_hub.on_request_start(kwargs.get("req_id", "b"), prompt_tokens=20)
+                self.telemetry_hub.on_token(32)
+            yield {"event": "token", "token": "hello ", "n_tokens": 32}
+            done_ev = {
+                "event": "done",
+                "prompt_tokens": 20,
+                "completion_tokens": 32,
+                "ttft_ms": ttft,
+                "decode_tps": tps,
+                "prefill_tps": 150.0,
+                "spec_effective_tps": 72.5,
+                "prefix_fork_kind": "cold" if self._pass == 1 else "turn_boundary",
+                "prefix_tree_slots": self._pass,
+                "tier0_vram_hits": 12,
+                "tier1_ram_hits": 400,
+                "tier2_nvme_misses": 8,
+                "effective_k": 5.0,
+                "aexp_arena_mb": 4096.0,
+            }
+            if self.telemetry_hub:
+                self.telemetry_hub.on_request_done(
+                    prompt_tokens=20,
+                    completion_tokens=32,
+                    ttft_ms=ttft,
+                    decode_tps=tps,
+                    prefill_tps=150.0,
+                    prefix_fork_kind=done_ev["prefix_fork_kind"],
+                    prefix_tree_slots=done_ev["prefix_tree_slots"],
+                    tier0_vram_hits=12,
+                    tier1_ram_hits=400,
+                    tier2_nvme_misses=8,
+                    avg_dynamic_k=5.0,
+                    aexp_arena_mb=4096.0,
+                    spec_effective_tps=72.5,
+                )
+            yield done_ev
+
+        async def start(self):
+            return None
+
+        async def stop(self):
+            return None
+
+        def is_healthy(self):
+            return True
+
+        async def health(self):
+            return True
+
+        def info(self):
+            return {"model": self.model_id, "backend": "dummy"}
+
+    app_p = create_app(backend=_AuthoritativeBackend(), host="127.0.0.1", port=18131)
+    app_p.state.studio.profile_store = ProfileStore(tmp_path / "p.json")
+    with TestClient(app_p) as c_p:
+        rb = c_p.post("/api/ui/benchmark/run", json={"max_tokens": 32})
+        assert rb.status_code == 200
+        bres = rb.json()
+        assert bres["cold"]["ttft_ms"] == 321.5
+        assert bres["cold"]["decode_tps"] == 62.4
+        assert bres["warm"]["ttft_ms"] == 45.2
+        assert bres["warm"]["decode_tps"] == 66.8
+        assert bres["warm"]["spec_effective_tps"] == 72.5
+        st_p = c_p.get("/api/ui/state").json()["telemetry"]
+        assert st_p["tps"]["last_ttft_ms"] == 45.2
+        assert st_p["tps"]["last_turn_decode_tps"] == 66.8
+        assert st_p["tps"]["tokens_session_total"] == 64
+        assert st_p["prefix_cache"]["slots_used"] == 2
+
+
+def test_telemetry_hub_aggregate_live_tps_and_zero_draft_spec_guard():
+    hub = TelemetryHub()
+    hub.on_request_start("req-a", prompt_tokens=32)
+    for _ in range(12):
+        hub.on_token(1, request_id="req-a")
+        time.sleep(0.01)
+    live = hub.get_request_live_tps("req-a")
+    assert live > 10.0
+    snap = hub.snapshot(engine_status="ready", record_history=False)
+    assert snap["tps"]["aggregate_decode_tps"] == snap["tps"]["live_decode_tps"]
+
+    # When engine explicitly reports 0 speculative draft tokens, spec_effective_tps must clear to 0.0
+    hub.on_request_done(
+        prompt_tokens=32,
+        completion_tokens=12,
+        decode_tps=22.5,
+        spec_effective_tps=22.5,
+        spec_draft_tokens=0,
+        spec_accepted_tokens=0,
+        request_id="req-a",
+    )
+    snap_done = hub.snapshot(engine_status="ready", record_history=False)
+    assert snap_done["tps"]["last_turn_decode_tps"] == 22.5
+    assert snap_done["tps"]["last_spec_effective_tps"] == 0.0
+
+
+def test_stop_engine_cancels_active_requests_and_clears_backend(tmp_path):
+    from fastapi.testclient import TestClient
+    from src.atlas.server import create_app
+    from src.atlas.ui_config import ProfileStore
+
+    class _StopTrackingBackend:
+        def __init__(self):
+            self.model_id = "qwen3.6-35b"
+            self.mtp = "vram"
+            self.telemetry_hub = None
+            self.prefix_fork_counts = {"root_anchor": 0, "turn_boundary": 0, "exact": 0, "cold": 0}
+            self.cancelled_all = False
+            self.stopped = False
+
+        async def start(self):
+            return None
+
+        async def cancel_all(self):
+            self.cancelled_all = True
+
+        async def stop(self):
+            self.stopped = True
+
+        def is_healthy(self):
+            return not self.stopped
+
+        async def health(self):
+            return not self.stopped
+
+        def info(self):
+            return {"model": self.model_id, "backend": "dummy"}
+
+    backend = _StopTrackingBackend()
+    app = create_app(backend=backend, host="127.0.0.1", port=18132)
+    app.state.studio.profile_store = ProfileStore(tmp_path / "p.json")
+    with TestClient(app) as client:
+        r = client.post("/api/ui/engine/stop")
+        assert r.status_code == 200
+        assert r.json()["status"] == "stopped"
+        assert backend.cancelled_all is True
+        assert backend.stopped is True
+        assert app.state.backend is None
+
+
+
 
 
 

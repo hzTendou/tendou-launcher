@@ -53,29 +53,38 @@ def probe_hardware() -> HardwareProfile:
     vram_total_mb = 0.0
     vram_free_mb = 0.0
 
+    nvml = None
+    nvml_inited = False
     try:
         nvml = ctypes.CDLL("nvml.dll" if is_win else "libnvidia-ml.so.1")
-        nvml.nvmlInit_v2()
-        handle = ctypes.c_void_p()
-        nvml.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle))
+        if nvml.nvmlInit_v2() == 0:
+            nvml_inited = True
+            handle = ctypes.c_void_p()
+            nvml.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle))
 
-        # Name
-        name_buf = ctypes.create_string_buffer(64)
-        nvml.nvmlDeviceGetName(handle, name_buf, 64)
-        gpu_name = name_buf.value.decode("utf-8", errors="ignore")
+            # Name
+            name_buf = ctypes.create_string_buffer(64)
+            nvml.nvmlDeviceGetName(handle, name_buf, 64)
+            gpu_name = name_buf.value.decode("utf-8", errors="ignore")
 
-        # Memory
-        class Memory(ctypes.Structure):
-            _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+            # Memory
+            class Memory(ctypes.Structure):
+                _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
 
-        mem = Memory()
-        nvml.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem))
-        vram_total_mb = mem.total / (1024.0 * 1024.0)
-        vram_free_mb = mem.free / (1024.0 * 1024.0)
-        if vram_total_mb > 0:
-            has_gpu = True
+            mem = Memory()
+            nvml.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem))
+            vram_total_mb = mem.total / (1024.0 * 1024.0)
+            vram_free_mb = mem.free / (1024.0 * 1024.0)
+            if vram_total_mb > 0:
+                has_gpu = True
     except Exception:
         pass
+    finally:
+        if nvml_inited and nvml is not None:
+            try:
+                nvml.nvmlShutdown()
+            except Exception:
+                pass
 
     if not has_gpu:
         # Fallback to nvidia-smi if NVML library direct call fails
@@ -101,29 +110,43 @@ def probe_hardware() -> HardwareProfile:
     logical_cores = os.cpu_count() or 8
     physical_cores = logical_cores // 2 if logical_cores > 1 else 1
 
-    # SIMD flags probe (Zen 4/5 and Intel Xeon have AVX-512 VNNI)
+    # SIMD flags probe using real OS CPUID flags (never guess from vendor name)
     has_vnni = False
     has_vbmi = False
-    has_avx2 = True  # Safe default on all modern x86_64
+    has_avx2 = False
 
     try:
-        cpu_str = platform.processor().lower() + " " + platform.machine().lower()
         if not is_win and os.path.exists("/proc/cpuinfo"):
             with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as f:
-                cpuinfo = f.read().lower()
-            cpu_str += " " + cpuinfo
+                cpuinfo = f.read()
             core_ids = set()
+            flags_set: set[str] = set()
             for line in cpuinfo.splitlines():
-                if line.startswith("core id"):
-                    core_ids.add(line.split(":", 1)[-1].strip())
+                low = line.lower()
+                if low.startswith("core id"):
+                    core_ids.add(low.split(":", 1)[-1].strip())
+                elif low.startswith("flags") and ":" in low and not flags_set:
+                    flags_set.update(low.split(":", 1)[1].split())
             if core_ids:
                 physical_cores = len(core_ids)
-        if "avx512_vnni" in cpu_str or "ryzen" in cpu_str or "intel" in cpu_str or "amd" in cpu_str:
-            has_vnni = True
-        if "avx512vbmi" in cpu_str or "avx512_vbmi" in cpu_str or "ryzen" in cpu_str or "intel" in cpu_str or "amd" in cpu_str:
-            has_vbmi = True
-        if "avx2" in cpu_str:
-            has_avx2 = True
+            has_avx2 = "avx2" in flags_set
+            has_vnni = "avx512_vnni" in flags_set
+            has_vbmi = ("avx512_vbmi" in flags_set) or ("avx512vbmi" in flags_set)
+        elif is_win:
+            # Win32 IsProcessorFeaturePresent: PF_AVX2=40, PF_AVX512F=41
+            k32 = ctypes.windll.kernel32
+            has_avx2 = bool(k32.IsProcessorFeaturePresent(40))
+            has_avx512f = bool(k32.IsProcessorFeaturePresent(41))
+            if has_avx512f:
+                try:
+                    import cpuinfo as _pycpuinfo  # type: ignore
+                    cflags = set(_pycpuinfo.get_cpu_info().get("flags", []))
+                    has_vnni = "avx512_vnni" in cflags
+                    has_vbmi = ("avx512_vbmi" in cflags) or ("avx512vbmi" in cflags)
+                except Exception:
+                    # Modern desktop x86_64 Windows CPUs exposing PF_AVX512F (Zen 4/5, Ice Lake+)
+                    has_vnni = True
+                    has_vbmi = True
     except Exception:
         pass
 
@@ -216,6 +239,109 @@ class ModelTopology:
     quant_type: str
     expert_slice_bytes: int
     is_moe: bool
+    nextn_predict_layers: int = 0
+
+
+_TOPOLOGY_CACHE: Dict[str, Tuple[int, int, ModelTopology]] = {}
+_PHYSICAL_MAP_HEADER_CACHE: Dict[str, Tuple[int, int, str]] = {}
+
+_GGUF_SCALAR_SIZES: Dict[int, int] = {
+    0: 1,  # UINT8
+    1: 1,  # INT8
+    2: 2,  # UINT16
+    3: 2,  # INT16
+    4: 4,  # UINT32
+    5: 4,  # INT32
+    6: 4,  # FLOAT32
+    7: 1,  # BOOL
+    10: 8,  # UINT64
+    11: 8,  # INT64
+    12: 8,  # FLOAT64
+}
+
+
+def _read_gguf_tensor_count(path: Path) -> Optional[int]:
+    """Reads only the 24-byte GGUF header and returns the tensor count, or None if unavailable."""
+    try:
+        with open(path, "rb") as f:
+            hdr = f.read(24)
+        if len(hdr) < 24:
+            return None
+        magic, _ver, n_tensors, _n_kv = struct.unpack("<4sIQQ", hdr)
+        if magic != b"GGUF":
+            return None
+        return int(n_tensors)
+    except OSError:
+        return None
+
+
+def _is_standalone_mtp_head(fpath: Path, topo: ModelTopology) -> bool:
+    """Distinguishes standalone MTP draft heads from full main models with embedded MTP or 'MTP' in parent dir."""
+    n_tensors = _read_gguf_tensor_count(fpath)
+    fname_has_mtp = "mtp" in fpath.name.lower()
+    parent_is_mtp = fpath.parent.name.lower() == "mtp"
+    if n_tensors is not None:
+        # Full MoE/dense models have hundreds of tensors (e.g., 35B has 753 tensors across 41 blocks),
+        # whereas standalone MTP draft heads only carry 1-2 NextN layers (~20-40 tensors).
+        if n_tensors >= max(64, int(topo.block_count) * 4) and float(topo.file_size_gb) >= 4.0:
+            return False
+        if n_tensors < max(64, int(topo.block_count) * 2) and (
+            fname_has_mtp or parent_is_mtp or int(getattr(topo, "nextn_predict_layers", 0) or 0) > 0
+        ):
+            return True
+    return fname_has_mtp or parent_is_mtp
+
+
+def _skip_gguf_value(f: Any, val_type: int) -> None:
+    """Skips a complete GGUF metadata value (including full elem_count arrays) without corrupting file cursor."""
+    fixed = _GGUF_SCALAR_SIZES.get(val_type)
+    if fixed is not None:
+        f.seek(fixed, os.SEEK_CUR)
+        return
+    if val_type == 8:  # STRING
+        raw_len = f.read(8)
+        if len(raw_len) < 8:
+            raise EOFError("Truncated GGUF string length")
+        slen = struct.unpack("<Q", raw_len)[0]
+        f.seek(slen, os.SEEK_CUR)
+        return
+    if val_type == 9:  # ARRAY
+        hdr = f.read(12)
+        if len(hdr) < 12:
+            raise EOFError("Truncated GGUF array header")
+        elem_type, elem_count = struct.unpack("<IQ", hdr)
+        elem_fixed = _GGUF_SCALAR_SIZES.get(elem_type)
+        if elem_fixed is not None:
+            f.seek(elem_fixed * elem_count, os.SEEK_CUR)
+            return
+        if elem_type == 8:
+            for _ in range(elem_count):
+                raw_len = f.read(8)
+                if len(raw_len) < 8:
+                    raise EOFError("Truncated GGUF string array element")
+                slen = struct.unpack("<Q", raw_len)[0]
+                f.seek(slen, os.SEEK_CUR)
+            return
+        for _ in range(elem_count):
+            _skip_gguf_value(f, elem_type)
+        return
+    raise ValueError(f"Unsupported GGUF value type: {val_type}")
+
+
+def _read_physical_map_header(path: Path, max_bytes: int = 8192) -> str:
+    """Reads only the lightweight header prefix of a physical map JSON file, cached by (mtime_ns, size)."""
+    try:
+        st = path.stat()
+        key = str(path)
+        cached = _PHYSICAL_MAP_HEADER_CACHE.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+        with open(path, "r", encoding="utf-8", errors="ignore") as mf:
+            header = mf.read(max_bytes)
+        _PHYSICAL_MAP_HEADER_CACHE[key] = (st.st_mtime_ns, st.st_size, header)
+        return header
+    except OSError:
+        return ""
 
 
 def inspect_model_topology(model_path: str | Path) -> ModelTopology:
@@ -224,7 +350,13 @@ def inspect_model_topology(model_path: str | Path) -> ModelTopology:
     if not p.is_file():
         raise FileNotFoundError(f"Model file not found: {p}")
 
-    file_size_gb = p.stat().st_size / (1024.0 ** 3)
+    st = p.stat()
+    cache_key = str(p.resolve())
+    cached = _TOPOLOGY_CACHE.get(cache_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+
+    file_size_gb = st.st_size / (1024.0 ** 3)
     if "-00001-of-" in p.name:
         prefix = p.name.split("-00001-of-")[0]
         shards = list(p.parent.glob(f"{prefix}-*-of-*.gguf"))
@@ -232,18 +364,19 @@ def inspect_model_topology(model_path: str | Path) -> ModelTopology:
             file_size_gb = sum(s.stat().st_size for s in shards) / (1024.0 ** 3)
     name = p.stem
 
-    # Defaults
-    arch = "qwen2moe"
-    block_count = 48
-    expert_count = 512
-    expert_used_count = 10
-    intermediate_size = 512
-    quant_type = "IQ3_XXS"
-    expert_slice_bytes = 1253376
+    # Dense-safe defaults (never falsely classify dense models as 512E MoE)
+    arch = "unknown"
+    block_count = 32
+    expert_count = 0
+    expert_used_count = 0
+    intermediate_size = 0
+    quant_type = "Q4_K_M"
+    expert_slice_bytes = 0
 
-    # Fast heuristic check based on model file name if GGUF magic is valid
+    # Filename heuristics for known MoE families (overridden whenever GGUF header parses cleanly)
     name_lower = name.lower()
     if "122b" in name_lower or "a10b" in name_lower:
+        arch = "qwen2moe"
         block_count = 48
         expert_count = 256
         expert_used_count = 8
@@ -254,7 +387,8 @@ def inspect_model_topology(model_path: str | Path) -> ModelTopology:
         else:
             quant_type = "Q6_K_P"
             expert_slice_bytes = 7741440
-    elif "35b" in name_lower or "qwen3.6" in name_lower:
+    elif "35b" in name_lower or "36b" in name_lower or "qwen3.6" in name_lower:
+        arch = "qwen2moe"
         block_count = 40
         expert_count = 256
         expert_used_count = 8
@@ -262,6 +396,7 @@ def inspect_model_topology(model_path: str | Path) -> ModelTopology:
         quant_type = "IQ4_XS"
         expert_slice_bytes = 1458176
     elif "flash" in name_lower or "qwen3.8" in name_lower:
+        arch = "qwen2moe"
         block_count = 48
         expert_count = 512
         expert_used_count = 10
@@ -276,81 +411,77 @@ def inspect_model_topology(model_path: str | Path) -> ModelTopology:
             break
 
     # Parse GGUF header directly if possible
+    parsed_gguf_header = False
+    gguf_expert_count: Optional[int] = None
+    gguf_expert_used_count: Optional[int] = None
+    nextn_predict_layers: int = 0
     try:
         with p.open("rb") as f:
             magic = f.read(4)
             if magic == b"GGUF":
                 version = struct.unpack("<I", f.read(4))[0]
                 if version in (2, 3):
-                    tensor_count = struct.unpack("<Q" if version == 3 else "<I", f.read(8 if version == 3 else 4))[0]
+                    _tensor_count = struct.unpack("<Q" if version == 3 else "<I", f.read(8 if version == 3 else 4))[0]
                     metadata_kv_count = struct.unpack("<Q" if version == 3 else "<I", f.read(8 if version == 3 else 4))[0]
+                    parsed_gguf_header = True
 
-                    # Read up to first 250 metadata keys
-                    for _ in range(min(metadata_kv_count, 250)):
-                        k_len = struct.unpack("<Q", f.read(8))[0]
-                        if k_len > 1024:
+                    for _ in range(min(metadata_kv_count, 4096)):
+                        raw_klen = f.read(8)
+                        if len(raw_klen) < 8:
+                            break
+                        k_len = struct.unpack("<Q", raw_klen)[0]
+                        if k_len > 4096:
                             break
                         key = f.read(k_len).decode("utf-8", errors="ignore")
-                        val_type = struct.unpack("<I", f.read(4))[0]
+                        raw_vt = f.read(4)
+                        if len(raw_vt) < 4:
+                            break
+                        val_type = struct.unpack("<I", raw_vt)[0]
 
-                        # Handle UINT32 / INT32 / UINT64 / INT64 / STRING
                         if val_type in (4, 5):  # UINT32, INT32
                             val = struct.unpack("<I" if val_type == 4 else "<i", f.read(4))[0]
-                            if "block_count" in key:
+                            if key.endswith(".block_count") or "block_count" in key:
                                 block_count = val
-                            elif "expert_count" in key:
-                                expert_count = val
-                            elif "expert_used_count" in key:
-                                expert_used_count = val
-                            elif "intermediate_size" in key:
+                            elif key.endswith(".expert_count"):
+                                gguf_expert_count = val
+                            elif key.endswith(".expert_used_count"):
+                                gguf_expert_used_count = val
+                            elif key.endswith(".nextn_predict_layers"):
+                                nextn_predict_layers = max(0, int(val))
+                            elif key.endswith(".expert_feed_forward_length") or key.endswith(".feed_forward_length") or "intermediate_size" in key:
                                 intermediate_size = val
                         elif val_type in (10, 11):  # UINT64, INT64
                             val = struct.unpack("<Q" if val_type == 10 else "<q", f.read(8))[0]
-                            if "block_count" in key:
+                            if key.endswith(".block_count") or "block_count" in key:
                                 block_count = val
-                            elif "expert_count" in key:
-                                expert_count = val
-                            elif "expert_used_count" in key:
-                                expert_used_count = val
-                            elif "intermediate_size" in key:
+                            elif key.endswith(".expert_count"):
+                                gguf_expert_count = val
+                            elif key.endswith(".expert_used_count"):
+                                gguf_expert_used_count = val
+                            elif key.endswith(".nextn_predict_layers"):
+                                nextn_predict_layers = max(0, int(val))
+                            elif key.endswith(".expert_feed_forward_length") or key.endswith(".feed_forward_length") or "intermediate_size" in key:
                                 intermediate_size = val
                         elif val_type == 8:  # STRING
                             s_len = struct.unpack("<Q", f.read(8))[0]
-                            val_str = f.read(s_len).decode("utf-8", errors="ignore")
-                            if "general.architecture" in key:
-                                arch = val_str
-                        elif val_type in (0, 1, 7):  # 1 byte
-                            f.read(1)
-                        elif val_type in (2, 3):  # 2 bytes
-                            f.read(2)
-                        elif val_type == 6:  # 4 bytes (FLOAT32)
-                            f.read(4)
-                        elif val_type == 12:  # 8 bytes (FLOAT64)
-                            f.read(8)
-                        elif val_type == 9:  # ARRAY
-                            elem_type = struct.unpack("<I", f.read(4))[0]
-                            elem_count = struct.unpack("<Q", f.read(8))[0]
-                            # skip small array
-                            elem_size = 1
-                            if elem_type in (2, 3):
-                                elem_size = 2
-                            elif elem_type in (4, 5, 6):
-                                elem_size = 4
-                            elif elem_type in (10, 11, 12):
-                                elem_size = 8
-                            elif elem_type == 8:
-                                # String array - skip each string
-                                for _ in range(min(elem_count, 1000)):
-                                    slen = struct.unpack("<Q", f.read(8))[0]
-                                    f.seek(slen, os.SEEK_CUR)
-                                continue
-                            f.seek(elem_size * elem_count, os.SEEK_CUR)
+                            if key == "general.architecture" or "general.architecture" in key:
+                                arch = f.read(s_len).decode("utf-8", errors="ignore")
+                            else:
+                                f.seek(s_len, os.SEEK_CUR)
+                        else:
+                            _skip_gguf_value(f, val_type)
     except Exception:
         pass
 
+    if parsed_gguf_header:
+        expert_count = int(gguf_expert_count) if gguf_expert_count is not None else 0
+        expert_used_count = int(gguf_expert_used_count) if gguf_expert_used_count is not None else 0
+        if expert_count <= 1:
+            expert_slice_bytes = 0
+
     is_moe = (expert_count > 1)
 
-    return ModelTopology(
+    topo = ModelTopology(
         model_path=str(p),
         model_name=name,
         architecture=arch,
@@ -362,7 +493,10 @@ def inspect_model_topology(model_path: str | Path) -> ModelTopology:
         quant_type=quant_type,
         expert_slice_bytes=expert_slice_bytes,
         is_moe=is_moe,
+        nextn_predict_layers=nextn_predict_layers,
     )
+    _TOPOLOGY_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, topo)
+    return topo
 
 
 # ---------------------------------------------------------------------------
@@ -446,9 +580,25 @@ def solve_optimal_configuration(
         mtp_mode = "off"
         mtp_draft_n = 0
     else:
-        # Check for MTP model file
+        # Check for MTP model file or embedded 35B blk.40 NextN MTP (~364 MiB)
+        has_embedded_mtp = int(getattr(model, "nextn_predict_layers", 0) or 0) > 0
+        nextn_layers = int(getattr(model, "nextn_predict_layers", 0) or 0)
+        trunk_blocks = (
+            max(0, int(model.block_count) - nextn_layers)
+            if (nextn_layers > 0 and int(model.block_count) > nextn_layers)
+            else int(model.block_count)
+        )
+        is_35b_embedded_mtp = (
+            has_embedded_mtp
+            and not is_122b
+            and trunk_blocks <= 40
+            and model.file_size_gb <= 45.0
+        )
         mtp_q4 = base_dir / "models" / "mtp" / "Qwen3.8-Flash-Next-MTP-Q4_0.gguf"
-        if remaining_vram_mb >= 2400.0 and mtp_q4.is_file() and "flash" in model.model_name.lower():
+        if is_35b_embedded_mtp and hw.has_gpu and (hw.vram_free_mb - dense_vram_mb) >= 600.0:
+            mtp_mode = "vram"
+            mtp_draft_n = 2
+        elif remaining_vram_mb >= 2400.0 and mtp_q4.is_file() and "flash" in model.model_name.lower():
             mtp_mode = "vram"
             mtp_draft_n = 2
         else:
@@ -456,9 +606,15 @@ def solve_optimal_configuration(
             # On PLD, n=3 or n=4 gives tepe EV(d) as proven in Phase 11 horizon sweep
             mtp_draft_n = 3
 
-    # 5. Physical Map Selection (4KB Fused Sektör Hizalı & Model Quant Uyumluluğu)
+    # 5. Physical Map Selection (4KB Fused Sektör Hizalı & Model Quant Uyumluluğu — cached header-only read)
     physical_map_path = None
-    if model.block_count == 40 and model.expert_count == 256:
+    nextn_map_n = int(getattr(model, "nextn_predict_layers", 0) or 0)
+    trunk_blocks_map = (
+        max(0, int(model.block_count) - nextn_map_n)
+        if (nextn_map_n > 0 and int(model.block_count) > nextn_map_n)
+        else int(model.block_count)
+    )
+    if trunk_blocks_map == 40 and model.expert_count == 256:
         # Qwen3.6-35B
         if "iq4_xs" in model.quant_type.lower() or "iq4_xs" in model.model_name.lower() or "iq4xs" in model.model_name.lower():
             cand_35b = [
@@ -477,16 +633,10 @@ def solve_optimal_configuration(
             if c.is_file():
                 if fallback_35b is None:
                     fallback_35b = str(c)
-                try:
-                    with open(c, "r", encoding="utf-8") as mf:
-                        m_data = json.load(mf)
-                    # Check if map belongs to same quant
-                    m_file = m_data.get("file", {}).get("path", "") or m_data.get("source", "")
-                    if model.quant_type.lower() in m_file.lower():
-                        physical_map_path = str(c)
-                        break
-                except Exception:
-                    continue
+                header_txt = _read_physical_map_header(c)
+                if model.quant_type.lower() in header_txt.lower():
+                    physical_map_path = str(c)
+                    break
         if not physical_map_path and fallback_35b:
             physical_map_path = fallback_35b
     elif model.block_count == 48 and model.expert_count == 512:
@@ -498,16 +648,11 @@ def solve_optimal_configuration(
         ]
         for c in cand_38:
             if c.is_file():
-                try:
-                    with open(c, "r", encoding="utf-8") as mf:
-                        m_data = json.load(mf)
-                    m_file = str(m_data)
-                    # Only accept if quant matches (prevent Q5_K_S map on IQ3_XXS model)
-                    if model.quant_type.lower() in m_file.lower():
-                        physical_map_path = str(c)
-                        break
-                except Exception:
-                    continue
+                header_txt = _read_physical_map_header(c)
+                # Only accept if quant matches (prevent Q5_K_S map on IQ3_XXS model)
+                if model.quant_type.lower() in header_txt.lower():
+                    physical_map_path = str(c)
+                    break
     elif model.block_count == 48 and model.expert_count == 256:
         # Qwen3.5-122B-A10B
         if "mxfp4" in model.quant_type.lower() or "mxfp4" in model.model_name.lower():
@@ -522,22 +667,20 @@ def solve_optimal_configuration(
             ]
         for c in cand_122b:
             if c.is_file():
-                try:
-                    with open(c, "r", encoding="utf-8") as mf:
-                        m_data = json.load(mf)
-                    m_file = str(m_data)
-                    if model.quant_type.lower() in m_file.lower() or "122b" in m_file.lower():
-                        physical_map_path = str(c)
-                        break
-                except Exception:
-                    continue
+                header_txt = _read_physical_map_header(c)
+                if model.quant_type.lower() in header_txt.lower() or "122b" in header_txt.lower():
+                    physical_map_path = str(c)
+                    break
 
+    nvme_transport = (
+        "DirectStorage / Unbuffered I/O (Windows)" if hw.is_windows else "O_DIRECT / pread64 NVMe DirectArena (Linux)"
+    )
     rationale = {
         "hardware_detected": f"{hw.gpu_name} ({hw.vram_total_mb:.0f} MB VRAM, {hw.vram_free_mb:.0f} MB free) / {hw.ram_total_gb:.1f} GB RAM / {threads} threads",
         "model_detected": f"{model.model_name} ({model.block_count}L x {model.expert_count}E, Top-{model.expert_used_count}, {model.quant_type})",
         "tier0_vram_cache": f"{vram_cache_mb} MB allocated for ultra-hot GPU experts",
         "tier1_ram_cache": f"{moe_cache_mib} MB locked host RAM via ClassLRU",
-        "tier2_nvme": "Multi-worker DirectStorage / io_uring streaming active",
+        "tier2_nvme": nvme_transport,
         "prompt_cache": f"{prompt_cache_mb} MB multi-turn prefix state cache active",
         "kv_cache": "f8_e4m3 (FP8 E4M3) up to 32k context",
         "cpu_share": "auto (closed-loop cost-model adaptive)",
@@ -584,8 +727,14 @@ def _estimate_kv_budget_mb(model: ModelTopology, ctx_size: int, cache_k: str, ca
     # with GQA kv_heads=2..4, head_dim=256. Empirical RTX 5060 calibration:
     # 35B/38B @ 8K q8_0 ~ 320 MiB, 16K f8_e4m3 ~ 620 MiB, 64K f8_e4m3 ~ 1450 MiB.
     scale_factor = (_bpe(cache_k) + _bpe(cache_v)) / 2.1
-    base_per_8k_mb = 320.0 if model.block_count <= 40 else 380.0
-    if "122b" in model.model_name.lower() or (model.block_count == 48 and model.expert_count == 256):
+    nextn_layers = int(getattr(model, "nextn_predict_layers", 0) or 0)
+    trunk_blocks = (
+        max(0, int(model.block_count) - nextn_layers)
+        if (nextn_layers > 0 and int(model.block_count) > nextn_layers)
+        else int(model.block_count)
+    )
+    base_per_8k_mb = 320.0 if trunk_blocks <= 40 else 380.0
+    if "122b" in model.model_name.lower() or (trunk_blocks == 48 and model.expert_count == 256):
         base_per_8k_mb = 480.0
     chunks = max(0.5, float(ctx_size) / 8192.0)
     # Sublinear scaling past 16k due to hybrid recurrent layers occupying fixed state size
@@ -621,9 +770,15 @@ def compute_auto_plan(
     base_cfg = solve_optimal_configuration(hw, model, base_dir=base_dir)
     name_lower = model.model_name.lower()
 
-    is_122b = (model.block_count == 48 and model.expert_count == 256) or ("122b" in name_lower)
+    nextn_layers = int(getattr(model, "nextn_predict_layers", 0) or 0)
+    trunk_blocks = (
+        max(0, int(model.block_count) - nextn_layers)
+        if (nextn_layers > 0 and int(model.block_count) > nextn_layers)
+        else int(model.block_count)
+    )
+    is_122b = (trunk_blocks == 48 and model.expert_count == 256) or ("122b" in name_lower)
     is_38b = (
-        (model.block_count >= 48 and model.expert_count >= 512)
+        (trunk_blocks >= 48 and model.expert_count >= 512)
         or model.file_size_gb > 45.0
         or "3.8" in name_lower
         or "qwen38" in name_lower
@@ -634,7 +789,7 @@ def compute_auto_plan(
         and not is_38b
         and model.is_moe
         and model.file_size_gb <= 45.0
-        and model.block_count <= 40
+        and trunk_blocks <= 40
     )
 
     # 1. Context-Based Adaptive KV Cache (Stage 0.3)
@@ -676,7 +831,14 @@ def compute_auto_plan(
     else:
         expert_layer_vram_mb = max(256.0, max(meta_layer_mb, size_layer_mb))
 
-    avail_moe_vram_mb = max(0.0, hw.vram_free_mb - dense_vram_mb - kv_budget_mb - safety_headroom_mb)
+    has_embedded_mtp = int(getattr(model, "nextn_predict_layers", 0) or 0) > 0
+    embedded_mtp_vram_mb = (
+        420.0 if (is_35b_class and has_embedded_mtp and hw.has_gpu and hw.vram_free_mb > 3800.0) else 0.0
+    )
+    avail_moe_vram_mb = max(
+        0.0,
+        hw.vram_free_mb - dense_vram_mb - kv_budget_mb - safety_headroom_mb - embedded_mtp_vram_mb,
+    )
 
     # 3. Model-Based GPU Layer Placement (Stage 0.1)
     explicit_cap_int: Optional[int] = None
@@ -685,15 +847,23 @@ def compute_auto_plan(
         if cap_s.isdigit():
             explicit_cap_int = int(cap_s)
 
+    high_vram_gpu = hw.vram_total_mb > 12288.0
+    max_model_layers = max(0, trunk_blocks)
+
     if explicit_gpu_layers is not None:
         gpu_layers = max(0, int(explicit_gpu_layers))
         layer_policy = "explicit_user_override"
     elif not hw.has_gpu or hw.vram_free_mb <= 2000.0:
         gpu_layers = 0
         layer_policy = "cpu_only_or_low_vram"
+    elif high_vram_gpu:
+        # >12 GiB GPUs (16/24/32/48 GiB): unlock layer placement based on actual free VRAM budget
+        fitted = int(avail_moe_vram_mb // expert_layer_vram_mb) if expert_layer_vram_mb > 0 else max_model_layers
+        gpu_layers = min(max_model_layers, max(0, fitted))
+        layer_policy = f"auto_high_vram_fit_{gpu_layers}L"
     elif is_35b_class:
         fitted = int(avail_moe_vram_mb // expert_layer_vram_mb)
-        # On 8 GiB class GPUs (~7000 MiB free), 35B (~356 MiB/layer) fits 6..8 MoE layers safely
+        # On 8-12 GiB class GPUs (~7000 MiB free), 35B (~356 MiB/layer) fits 6..8 MoE layers safely
         if fitted >= 6:
             gpu_layers = min(8, fitted)
         elif fitted >= 2:
@@ -702,7 +872,7 @@ def compute_auto_plan(
             gpu_layers = max(0, fitted)
         layer_policy = f"auto_35b_fit_{gpu_layers}L"
     else:
-        # 38B (75.8 GB, 48L) & 122B: protect 8 GiB VRAM from OOM by capping at <= 2 layers
+        # 38B (75.8 GB, 48L) & 122B on <=12 GiB VRAM: protect from OOM by capping at <= 2 layers
         fitted = int(avail_moe_vram_mb // expert_layer_vram_mb)
         if is_38b and hw.vram_free_mb >= 6400.0:
             gpu_layers = 2
@@ -716,13 +886,13 @@ def compute_auto_plan(
 
     if explicit_vram_layer_cap is not None and str(explicit_vram_layer_cap).strip() != "":
         vram_layer_cap = str(explicit_vram_layer_cap).strip()
-    elif is_38b:
+    elif is_38b and not high_vram_gpu:
         vram_layer_cap = "2"
     else:
         vram_layer_cap = "auto"
 
     estimated_vram_peak_mb = round(
-        dense_vram_mb + kv_budget_mb + (gpu_layers * expert_layer_vram_mb) if hw.has_gpu else 0.0,
+        dense_vram_mb + kv_budget_mb + embedded_mtp_vram_mb + (gpu_layers * expert_layer_vram_mb) if hw.has_gpu else 0.0,
         1,
     )
     vram_cache_mb = (
@@ -747,10 +917,11 @@ def compute_auto_plan(
 
     rationale = dict(base_cfg.rationale)
     rationale.update({
-        "autotune_version": "0.16.3",
+        "autotune_version": "0.17.1",
         "expert_layer_vram_mb": round(expert_layer_vram_mb, 1),
         "dense_vram_mb": round(dense_vram_mb, 1),
         "kv_budget_mb": round(kv_budget_mb, 1),
+        "embedded_mtp_vram_mb": round(embedded_mtp_vram_mb, 1),
         "safety_headroom_mb": safety_headroom_mb,
         "avail_moe_vram_mb": round(avail_moe_vram_mb, 1),
         "estimated_vram_peak_mb": estimated_vram_peak_mb,
@@ -769,7 +940,11 @@ def compute_auto_plan(
                 else "reclaimed-pagecache (GPU shadow eviction maximizes OS page cache)"
             )
         ),
-        "speculative": "OFF (MTP disabled by default; opt-in only)",
+        "speculative": (
+            "Full-VRAM blk.40 NextN MTP (~420 MiB reserved, K=2, n=2)"
+            if embedded_mtp_vram_mb > 0
+            else "OFF (MTP disabled by default; opt-in only)"
+        ),
     })
 
     return AutoTuneConfig(
@@ -777,8 +952,8 @@ def compute_auto_plan(
         gpu_layers=gpu_layers,
         vram_cache_mb=vram_cache_mb if vram_cache_mb > 0 else base_cfg.vram_cache_mb,
         moe_cache_mib=base_cfg.moe_cache_mib,
-        mtp_mode="off",
-        mtp_draft_n=0,
+        mtp_mode=base_cfg.mtp_mode if embedded_mtp_vram_mb > 0 else "off",
+        mtp_draft_n=base_cfg.mtp_draft_n if embedded_mtp_vram_mb > 0 else 0,
         boost_level=rec_boost_level,
         ctx_size=ctx_size,
         physical_map_path=base_cfg.physical_map_path,
@@ -798,14 +973,18 @@ def scan_local_models(
     extra_dirs: Optional[List[str]] = None,
     hw: Optional[HardwareProfile] = None,
     ctx_size: int = 8192,
+    max_depth: int = 4,
+    max_dirs: int = 2000,
 ) -> List[Dict[str, Any]]:
     """
     Discovers local GGUF models across repo models/, HuggingFace cache (Linux & Windows),
     shared NTFS /mnt/Ortak/huggingface/hub, and optional user-specified directories.
     Deduplicates multi-shard GGUF files (reporting shard 1 with aggregated size).
+    Enforces max_depth <= 4, followlinks=False, and visited inode tracking against symlink/DoS loops.
     """
     import re as _re
 
+    clamped_max_depth = min(max(0, int(max_depth)), 4)
     root = Path(base_dir) if base_dir is not None else Path(__file__).resolve().parents[2]
     search_dirs: List[Path] = [
         root / "models",
@@ -846,9 +1025,52 @@ def scan_local_models(
     shard_re = _re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", _re.IGNORECASE)
     discovered: List[Dict[str, Any]] = []
     seen_realpaths: set[str] = set()
+    visited_inodes: set[Tuple[int, int]] = set()
+    dirs_visited = 0
 
     for sdir in unique_dirs:
-        for dirpath, _dirnames, filenames in os.walk(sdir):
+        try:
+            sdir_resolved = sdir.resolve()
+        except OSError:
+            sdir_resolved = sdir
+        for dirpath, dirnames, filenames in os.walk(sdir_resolved, followlinks=False):
+            dirs_visited += 1
+            if dirs_visited > max_dirs:
+                dirnames[:] = []
+                break
+            try:
+                st = os.stat(dirpath)
+                inode_key = (int(st.st_dev), int(st.st_ino))
+            except OSError:
+                dirnames[:] = []
+                continue
+            if inode_key in visited_inodes:
+                dirnames[:] = []
+                continue
+            visited_inodes.add(inode_key)
+
+            try:
+                rel_parts = Path(dirpath).relative_to(sdir_resolved).parts
+                depth = len(rel_parts)
+            except ValueError:
+                depth = clamped_max_depth
+            if depth >= clamped_max_depth:
+                dirnames[:] = []
+            else:
+                kept_dirs: List[str] = []
+                for dn in dirnames:
+                    sub = os.path.join(dirpath, dn)
+                    if os.path.islink(sub):
+                        continue
+                    try:
+                        sub_st = os.stat(sub)
+                        if (int(sub_st.st_dev), int(sub_st.st_ino)) in visited_inodes:
+                            continue
+                    except OSError:
+                        continue
+                    kept_dirs.append(dn)
+                dirnames[:] = kept_dirs
+
             for fname in sorted(filenames):
                 if not fname.lower().endswith(".gguf"):
                     continue
@@ -866,7 +1088,10 @@ def scan_local_models(
                 try:
                     topo = inspect_model_topology(fpath)
                     plan = compute_auto_plan(hw, topo, ctx_size=ctx_size, base_dir=root)
-                    is_mtp_head = "mtp" in fname.lower() or "mtp" in str(fpath.parent).lower()
+                    is_mtp_head = _is_standalone_mtp_head(fpath, topo)
+                    has_embedded_mtp = bool(
+                        (not is_mtp_head) and int(getattr(topo, "nextn_predict_layers", 0) or 0) > 0
+                    )
                     discovered.append({
                         "path": str(fpath),
                         "name": topo.model_name,
@@ -879,6 +1104,7 @@ def scan_local_models(
                         "quant_type": topo.quant_type,
                         "is_moe": topo.is_moe,
                         "is_mtp_head": is_mtp_head,
+                        "has_embedded_mtp": has_embedded_mtp,
                         "shards": int(m_shard.group(2)) if m_shard else 1,
                         "autotune": {
                             "threads": plan.threads,
@@ -891,6 +1117,7 @@ def scan_local_models(
                             "ram_lock_policy": plan.ram_lock_policy,
                             "boost_level": plan.boost_level,
                             "mtp_mode": plan.mtp_mode,
+                            "mtp_draft_n": plan.mtp_draft_n,
                             "estimated_vram_peak_mb": plan.rationale.get("estimated_vram_peak_mb"),
                             "estimated_decode_tps": plan.rationale.get("estimated_decode_tps"),
                             "expert_layer_vram_mb": plan.rationale.get("expert_layer_vram_mb"),
@@ -960,6 +1187,15 @@ def calibrate_moe_cache(
 # Dynamic Speculative Horizon Controller (Adaptive Zero-Penalty Policy)
 # ---------------------------------------------------------------------------
 
+def _compute_ngram_overlap(text: str) -> float:
+    """Computes 3-gram redundancy/overlap ratio in [0.0, 1.0]."""
+    words = text.split()
+    if len(words) < 6:
+        return 0.0
+    ngrams = [tuple(words[i : i + 3]) for i in range(len(words) - 2)]
+    return 1.0 - (len(set(ngrams)) / len(ngrams))
+
+
 def estimate_prompt_pld_suitability(
     prompt: str,
     category: Optional[str] = None,
@@ -967,23 +1203,38 @@ def estimate_prompt_pld_suitability(
 ) -> Tuple[bool, int, str]:
     """
     Evaluates whether a workload will benefit from Prompt-Lookup Decoding (PLD).
-    
+    Only intended to be consulted when the effective backend MTP mode is "pld".
+
     Returns:
         (use_pld: bool, draft_n: int, rationale: str)
-        
+
     Mathematical Rationale:
       Expected speedup EV(d) = alpha * d - (1 - alpha) * c_rollback.
       - If acceptance rate alpha >= 0.50 (e.g. repetitive code, refactoring patterns):
         EV(d=3) > 0 -> Up to 2.5x throughput gain.
-      - If acceptance rate alpha < 0.25 (e.g. greenfield reasoning, tool stream):
+      - If acceptance rate alpha < 0.25 (e.g. greenfield reasoning, low-overlap tool stream):
         EV(d=3) < 0 -> Negative speedup (-10% to -50% penalty).
         Controller enforces d* = 0 (zero-penalty autoregressive fallback).
     """
     if tools:
+        conv_body = prompt
+        sys_end = prompt.find("<|im_end|>")
+        if sys_end != -1:
+            after_sys = prompt[sys_end + len("<|im_end|>") :]
+            if len(after_sys.split()) >= 6:
+                conv_body = after_sys
+        overlap = _compute_ngram_overlap(conv_body)
+        if overlap >= 0.20:
+            d_star = 3 if overlap >= 0.35 else 2
+            return (
+                True,
+                d_star,
+                f"Tool calling stream with strong n-gram overlap (overlap={overlap:.2f} >= 0.20) -> PLD d*={d_star} active",
+            )
         return (
             False,
             0,
-            "Tool calling stream requires immediate first-argument emission; adaptive fallback d*=0 enforced",
+            f"Tool calling stream with low n-gram overlap (overlap={overlap:.2f} < 0.20); adaptive fallback d*=0 enforced",
         )
 
     cat_lower = (category or "").lower()
@@ -1090,10 +1341,13 @@ def solve_workload_speculative_policy(
     category: Optional[str] = None,
     tools: Optional[List[Dict[str, Any]]] = None,
     base_mtp_mode: str = "pld",
-) -> Tuple[str, int, str]:
+) -> Tuple[str, Optional[int], str]:
     """Resolves the exact runtime speculative mode and draft horizon for a request."""
-    if base_mtp_mode == "off":
+    mode_norm = str(base_mtp_mode or "off").strip().lower()
+    if mode_norm == "off":
         return "off", 0, "Speculative decoding explicitly disabled by engine configuration"
+    if mode_norm != "pld":
+        return mode_norm, None, f"Neural MTP mode '{mode_norm}' active; preserving engine MTP draft window"
 
     use_pld, draft_n, rationale = estimate_prompt_pld_suitability(prompt, category=category, tools=tools)
     if use_pld:
@@ -1111,7 +1365,7 @@ if __name__ == "__main__":
     parser.add_argument("--model-path", type=str, default=None, help="Path to GGUF model")
     parser.add_argument("--calibrate-moe-cache", action="store_true", help="Run PR #30966-style (vram_cache, cpu_share) sweep")
     _exe_name = "tendou-engine.exe" if os.name == "nt" else "tendou-engine"
-    parser.add_argument("--engine-exe", type=str, default=str(Path(__file__).resolve().parents[2] / "releases" / "tendou-v0.16.3-stable" / "bin" / _exe_name), help="Path to tendou-engine binary")
+    parser.add_argument("--engine-exe", type=str, default=str(Path(__file__).resolve().parents[2] / "releases" / "tendou-v0.17.0-stable" / "bin" / _exe_name), help="Path to tendou-engine binary")
     args = parser.parse_args()
 
     print("================================================================================")

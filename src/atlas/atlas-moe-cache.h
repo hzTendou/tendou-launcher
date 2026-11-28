@@ -215,10 +215,40 @@ public:
         return true;
     }
 
+    // Lazily decay stale high-class tail candidates so old hot experts age out over time.
+    void lazy_age_tails(uint64_t current_step, int per_class_budget = 4) {
+        if (current_step == 0 || half_life_ <= 0.0f) return;
+        for (int c = NUM_CLASSES - 1; c >= 1; --c) {
+            int cur = tail_[c];
+            int budget = per_class_budget;
+            int guard = counts_[c] + 1;
+            while (cur >= 0 && budget-- > 0 && guard-- > 0) {
+                SlotNode & n = nodes_[size_t(cur)];
+                const int prev = n.prev;
+                if (n.occupied && !n.in_flight_reserved && current_step > n.last_step) {
+                    const uint64_t dt = current_step - n.last_step;
+                    const float decayed = n.crf_score * std::exp2f(-float(dt) / half_life_);
+                    const int8_t new_cls = score_to_class(decayed);
+                    n.crf_score = decayed;
+                    n.last_step = current_step;
+                    if (new_cls < c) {
+                        unlink(cur);
+                        link_back(cur, new_cls);
+                    }
+                }
+                cur = prev;
+            }
+        }
+    }
+
     // Evict lowest-class LRU slot that is not protected or in-flight reserved. Returns evicted slot id, or -1.
     int evict_victim(const std::function<bool(int, int)> & is_protected = nullptr,
                      int * out_layer = nullptr,
-                     int * out_expert = nullptr) {
+                     int * out_expert = nullptr,
+                     uint64_t current_step = 0) {
+        if (current_step > 0) {
+            lazy_age_tails(current_step);
+        }
         for (int c = 0; c < NUM_CLASSES; ++c) {
             int cur = tail_[c];
             int guard = counts_[c] + 1;
@@ -312,6 +342,19 @@ private:
         head_[c] = slot;
         counts_[c]++;
     }
+
+    void link_back(int slot, int8_t c) {
+        if (c < 0) c = 0;
+        if (c >= NUM_CLASSES) c = NUM_CLASSES - 1;
+        SlotNode & n = nodes_[size_t(slot)];
+        n.cls  = c;
+        n.next = -1;
+        n.prev = tail_[c];
+        if (tail_[c] >= 0) nodes_[size_t(tail_[c])].next = slot;
+        else               head_[c] = slot;
+        tail_[c] = slot;
+        counts_[c]++;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -325,7 +368,9 @@ public:
         bool available   = false;
 #if defined(_WIN32)
         using cuInit_t                = int (__stdcall *)(unsigned int);
+        using cuGetCtx_t              = int (__stdcall *)(void **);
         using cuRetainCtx_t           = int (__stdcall *)(void **, int);
+        using cuReleaseCtx_t          = int (__stdcall *)(int);
         using cuSetCtx_t              = int (__stdcall *)(void *);
         using cuMemAlloc_t            = int (__stdcall *)(uint64_t *, size_t);
         using cuMemFree_t             = int (__stdcall *)(uint64_t);
@@ -344,7 +389,9 @@ public:
         using cuEventSync_t           = int (__stdcall *)(void *);
 #else
         using cuInit_t                = int (*)(unsigned int);
+        using cuGetCtx_t              = int (*)(void **);
         using cuRetainCtx_t           = int (*)(void **, int);
+        using cuReleaseCtx_t          = int (*)(int);
         using cuSetCtx_t              = int (*)(void *);
         using cuMemAlloc_t            = int (*)(uint64_t *, size_t);
         using cuMemFree_t             = int (*)(uint64_t);
@@ -363,7 +410,9 @@ public:
         using cuEventSync_t           = int (*)(void *);
 #endif
         cuInit_t             fnInit           = nullptr;
+        cuGetCtx_t           fnGetCtx         = nullptr;
         cuRetainCtx_t        fnRetainCtx      = nullptr;
+        cuReleaseCtx_t       fnReleaseCtx     = nullptr;
         cuSetCtx_t           fnSetCtx         = nullptr;
         cuMemAlloc_t         fnMemAlloc       = nullptr;
         cuMemFree_t          fnMemFree        = nullptr;
@@ -387,15 +436,43 @@ public:
         return s_api;
     }
 
+    static void release_retained_context() noexcept {
+        primary_ctx_holder().release();
+    }
+
     static bool ensure_context() {
         Api & a = api();
         if (!a.available) return false;
-        if (a.fnInit) a.fnInit(0);
-        if (a.fnRetainCtx && a.fnSetCtx) {
-            void * ctx = nullptr;
-            if (a.fnRetainCtx(&ctx, 0) == 0 && ctx) {
-                a.fnSetCtx(ctx);
+        // Fast path: if a CUDA context is already current on this thread, never retain again
+        if (a.fnGetCtx) {
+            void * cur = nullptr;
+            if (a.fnGetCtx(&cur) == 0 && cur != nullptr) {
                 return true;
+            }
+        }
+        static std::once_flag s_cu_init_once;
+        std::call_once(s_cu_init_once, [&a]() {
+            if (a.fnInit) a.fnInit(0);
+        });
+        if (a.fnGetCtx) {
+            void * cur = nullptr;
+            if (a.fnGetCtx(&cur) == 0 && cur != nullptr) {
+                return true;
+            }
+        }
+        if (a.fnRetainCtx && a.fnSetCtx) {
+            PrimaryCtxHolder & h = primary_ctx_holder();
+            std::lock_guard<std::mutex> lk(h.mtx);
+            if (!h.retained) {
+                void * ctx = nullptr;
+                if (a.fnRetainCtx(&ctx, 0) == 0 && ctx) {
+                    h.ctx      = ctx;
+                    h.device   = 0;
+                    h.retained = true;
+                }
+            }
+            if (h.ctx) {
+                return a.fnSetCtx(h.ctx) == 0;
             }
         }
         return false;
@@ -463,6 +540,32 @@ public:
     }
 
 private:
+    struct PrimaryCtxHolder {
+        void *     ctx      = nullptr;
+        bool       retained = false;
+        int        device   = 0;
+        std::mutex mtx;
+
+        ~PrimaryCtxHolder() { release(); }
+
+        void release() noexcept {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (retained) {
+                Api & a = CudaDriverMemBridge::api();
+                if (a.fnReleaseCtx) {
+                    a.fnReleaseCtx(device);
+                }
+                retained = false;
+                ctx      = nullptr;
+            }
+        }
+    };
+
+    static PrimaryCtxHolder & primary_ctx_holder() {
+        static PrimaryCtxHolder s_holder;
+        return s_holder;
+    }
+
     static Api load_api() {
         Api a;
         a.initialized = true;
@@ -478,7 +581,10 @@ private:
         auto sym = [&](const char * name) -> void * { return dlsym(h, name); };
 #endif
         a.fnInit          = (Api::cuInit_t)sym("cuInit");
+        a.fnGetCtx        = (Api::cuGetCtx_t)sym("cuCtxGetCurrent");
         a.fnRetainCtx     = (Api::cuRetainCtx_t)sym("cuDevicePrimaryCtxRetain");
+        a.fnReleaseCtx    = (Api::cuReleaseCtx_t)sym("cuDevicePrimaryCtxRelease_v2");
+        if (!a.fnReleaseCtx) a.fnReleaseCtx = (Api::cuReleaseCtx_t)sym("cuDevicePrimaryCtxRelease");
         a.fnSetCtx        = (Api::cuSetCtx_t)sym("cuCtxSetCurrent");
         a.fnMemAlloc      = (Api::cuMemAlloc_t)sym("cuMemAlloc_v2");
         if (!a.fnMemAlloc) a.fnMemAlloc = (Api::cuMemAlloc_t)sym("cuMemAlloc");
@@ -524,7 +630,7 @@ struct alignas(64) LayerRouterMailbox {
 
 class MappedRouterMailboxRing {
 public:
-    static constexpr int MAX_LAYERS = 64;
+    static constexpr int MAX_LAYERS = 128;
 
     MappedRouterMailboxRing() = default;
     ~MappedRouterMailboxRing() { release(); }
@@ -909,7 +1015,7 @@ struct AsyncVramReservation {
 // ---------------------------------------------------------------------------
 class UnifiedTieredExpertCache {
 public:
-    static constexpr int MAX_LAYERS  = 64;
+    static constexpr int MAX_LAYERS  = 128;
     static constexpr int MAX_EXPERTS = 512;
     using AsyncVramReservation = atlas::AsyncVramReservation;
 
@@ -942,11 +1048,36 @@ public:
         const uint8_t * down_base = nullptr;
     };
 
-    UnifiedTieredExpertCache() = default;
+    UnifiedTieredExpertCache() {
+        for (int l = 0; l < MAX_LAYERS; ++l) {
+            for (int e = 0; e < MAX_EXPERTS; ++e) {
+                vram_lut_[l][e].store(-1, std::memory_order_relaxed);
+                ram_lut_[l][e].store(-1, std::memory_order_relaxed);
+            }
+        }
+    }
     ~UnifiedTieredExpertCache() { shutdown(); }
 
     UnifiedTieredExpertCache(const UnifiedTieredExpertCache &) = delete;
     UnifiedTieredExpertCache & operator=(const UnifiedTieredExpertCache &) = delete;
+
+    // Advance the CRF token clock ONCE per decoded token (prevents 384x/token half-life collapse).
+    void advance_token_step() noexcept {
+        step_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    uint64_t token_step() const noexcept {
+        return step_.load(std::memory_order_acquire);
+    }
+
+    // Track active GPU forward-pass window so mid-forward-pass async DMA never evicts live VRAM slots.
+    void set_forward_pass_active(bool active) noexcept {
+        forward_pass_active_.store(active, std::memory_order_release);
+    }
+
+    bool is_forward_pass_active() const noexcept {
+        return forward_pass_active_.load(std::memory_order_acquire);
+    }
 
     bool init(size_t vram_budget_bytes,
               size_t ram_budget_bytes,
@@ -980,11 +1111,17 @@ public:
             }
         }
 
-        std::fill(&vram_lut_[0][0], &vram_lut_[0][0] + MAX_LAYERS * MAX_EXPERTS, int32_t(-1));
-        std::fill(&ram_lut_[0][0],  &ram_lut_[0][0]  + MAX_LAYERS * MAX_EXPERTS, int32_t(-1));
+        for (int l = 0; l < MAX_LAYERS; ++l) {
+            for (int e = 0; e < MAX_EXPERTS; ++e) {
+                vram_lut_[l][e].store(-1, std::memory_order_relaxed);
+                ram_lut_[l][e].store(-1, std::memory_order_relaxed);
+            }
+        }
         std::memset(access_freq_, 0, sizeof(access_freq_));
         std::memset(step_hits_,   0, sizeof(step_hits_));
         touched_pairs_.clear();
+        step_.store(0, std::memory_order_relaxed);
+        forward_pass_active_.store(false, std::memory_order_release);
         initialized_ = true;
         return true;
     }
@@ -1003,13 +1140,13 @@ public:
     // Lookup Tier-0 VRAM slot (-1 if miss)
     inline int32_t get_vram_slot(int layer, int expert) const {
         if (layer < 0 || layer >= MAX_LAYERS || expert < 0 || expert >= MAX_EXPERTS) return -1;
-        return vram_lut_[layer][expert];
+        return vram_lut_[layer][expert].load(std::memory_order_acquire);
     }
 
     // Lookup Tier-1 Locked RAM pointer for specific tensor (kind: 0=gate, 1=up, 2=down)
     inline const void * get_ram_tensor_ptr(int layer, int expert, int kind) const {
         if (!ram_host_base_ || layer < 0 || layer >= MAX_LAYERS || expert < 0 || expert >= MAX_EXPERTS) return nullptr;
-        const int32_t rslot = ram_lut_[layer][expert];
+        const int32_t rslot = ram_lut_[layer][expert].load(std::memory_order_acquire);
         if (rslot < 0) return nullptr;
         const LayerMeta & m = layer_meta_[layer];
         const size_t base_off = size_t(rslot) * slot_stride_bytes_;
@@ -1043,13 +1180,120 @@ public:
         on_vram_event_ = std::move(cb);
     }
 
+    using ExternalExpertSourceFn = std::function<bool(int layer, int expert, const void * out_ptrs[3], size_t out_sizes[3])>;
+
+    void set_external_expert_source(ExternalExpertSourceFn fn) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        external_expert_source_ = std::move(fn);
+    }
+
     // Phase 18 WP1.2: Layer-concentrated Tier-0 VRAM mask (default ~0ULL = all layers)
     void set_vram_layer_mask(uint64_t mask) {
-        vram_layer_mask_.store(mask, std::memory_order_release);
+        vram_layer_mask_lo_.store(mask, std::memory_order_release);
+        vram_layer_mask_hi_.store((mask == ~0ULL) ? ~0ULL : 0ULL, std::memory_order_release);
+    }
+
+    void set_vram_layer_mask_128(uint64_t mask_lo, uint64_t mask_hi) {
+        vram_layer_mask_lo_.store(mask_lo, std::memory_order_release);
+        vram_layer_mask_hi_.store(mask_hi, std::memory_order_release);
     }
 
     uint64_t vram_layer_mask() const {
-        return vram_layer_mask_.load(std::memory_order_acquire);
+        return vram_layer_mask_lo_.load(std::memory_order_acquire);
+    }
+
+    bool is_vram_layer_allowed(int layer) const noexcept {
+        if (layer < 0 || layer >= MAX_LAYERS) return false;
+        const uint64_t word = (layer < 64)
+            ? vram_layer_mask_lo_.load(std::memory_order_acquire)
+            : vram_layer_mask_hi_.load(std::memory_order_acquire);
+        return ((word >> (layer & 63)) & 1ULL) != 0ULL;
+    }
+
+    // Online layer-heat calibration for --atlas-vram-layer-cap auto:
+    // Ranks stride-compatible layers by observed expert reuse concentration (hits / unique_experts).
+    uint64_t calibrate_vram_layer_mask_from_heat(
+            const uint64_t * layer_hits,
+            const uint64_t * layer_unique_experts,
+            int n_layers) const {
+        if (!layer_hits || !layer_unique_experts || vram_slots_ <= 0 || slot_stride_bytes_ == 0) {
+            return vram_layer_mask_lo_.load(std::memory_order_acquire);
+        }
+        struct HeatCand {
+            double score;
+            int layer;
+        };
+        const int lim = std::min<int>(64, std::min<int>(n_layers, MAX_LAYERS));
+        std::vector<HeatCand> cands;
+        cands.reserve(size_t(lim));
+        for (int l = 0; l < lim; ++l) {
+            const LayerMeta & m = layer_meta_[l];
+            const size_t sb = m.slot_bytes();
+            if (sb == 0 || sb > slot_stride_bytes_ || m.gate_type < 0 || m.up_type < 0 || m.down_type < 0) {
+                continue;
+            }
+            const double h = double(layer_hits[l]);
+            const double u = double(std::max<uint64_t>(1, layer_unique_experts[l]));
+            // Higher reuse concentration (hits per unique expert) and higher total heat win VRAM slots
+            const double score = (h > 0.0) ? ((h / u) * (1.0 + 0.1 * std::log1p(h))) : 0.0;
+            cands.push_back({score, l});
+        }
+        if (cands.empty()) {
+            return vram_layer_mask_lo_.load(std::memory_order_acquire);
+        }
+        std::sort(cands.begin(), cands.end(), [](const HeatCand & a, const HeatCand & b) {
+            if (a.score != b.score) return a.score > b.score;
+            return a.layer < b.layer;
+        });
+        int target_layers = std::max(1, std::min<int>(int(cands.size()), std::max(1, vram_slots_ / 32)));
+        uint64_t mask = 0ULL;
+        if (target_layers >= int(cands.size())) {
+            for (const auto & c : cands) {
+                mask |= (1ULL << c.layer);
+            }
+        } else {
+            for (int i = 0; i < target_layers; ++i) {
+                mask |= (1ULL << cands[size_t(i)].layer);
+            }
+        }
+        return mask;
+    }
+
+    // Real OD-MoE quick-evict hook: demotes completed-layer cold slots outside active forward pass
+    // only when VRAM headroom is under pressure and never evicts hot/recently-used experts.
+    int quick_evict_completed_layer(int completed_layer, int max_evict = 2) {
+        if (completed_layer < 0 || completed_layer >= MAX_LAYERS || max_evict <= 0) return 0;
+        if (forward_pass_active_.load(std::memory_order_acquire)) return 0;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!initialized_ || !has_real_vram()) return 0;
+        const int pressure_thresh = std::max(8, vram_policy_.max_slots() / 16);
+        if (vram_policy_.free_slots() >= pressure_thresh) {
+            return 0;
+        }
+        int evicted = 0;
+        const uint64_t cur_step = step_.load(std::memory_order_acquire);
+        auto protect_others = [&](int l, int e) -> bool {
+            if (l != completed_layer) return true;
+            if (e >= 0 && e < MAX_EXPERTS && step_hits_[l][e] > 0) return true;
+            const int slot = vram_policy_.lookup_slot(l, e);
+            const auto * node = vram_policy_.get_node(slot);
+            if (node && (node->cls >= 2 || (cur_step >= node->last_step && (cur_step - node->last_step) <= 8ULL))) {
+                return true;
+            }
+            return false;
+        };
+        for (int i = 0; i < max_evict; ++i) {
+            int ev_l = -1, ev_e = -1;
+            const int ev = vram_policy_.evict_victim(protect_others, &ev_l, &ev_e, cur_step);
+            if (ev < 0) break;
+            if (ev_l >= 0 && ev_l < MAX_LAYERS && ev_e >= 0 && ev_e < MAX_EXPERTS) {
+                vram_lut_[ev_l][ev_e].store(-1, std::memory_order_release);
+                lut_dirty_.store(true, std::memory_order_release);
+                if (on_vram_event_) on_vram_event_(ev_l, ev_e, ev, false);
+                ++evicted;
+            }
+        }
+        return evicted;
     }
 
     // Phase 18 WP3: Async DMA LUT dirty tracking
@@ -1066,36 +1310,46 @@ public:
     }
 
     // Phase 18 WP3: Reserve a non-evictable Tier-0 VRAM destination slot for async 3-tensor DMA.
-    // Evicts lowest-priority non-reserved slot if full (immediately clearing old owner's LUT entry
-    // and marking lut_dirty_ = true) without publishing the new (layer, expert) until commit.
+    // Mid-forward-pass eviction is forbidden by default (allow_evict=false or forward_pass_active_):
+    // if no free slot is available and eviction is unsafe, returns an invalid/empty reservation.
     AsyncVramReservation reserve_async_vram_slot(
             int layer,
             int expert,
-            const std::function<bool(int, int)> & is_protected = nullptr) {
+            const std::function<bool(int, int)> & is_protected = nullptr,
+            bool allow_evict = false) {
         AsyncVramReservation out;
         if (layer < 0 || layer >= MAX_LAYERS || expert < 0 || expert >= MAX_EXPERTS) return out;
 
         std::lock_guard<std::mutex> lk(mtx_);
         if (!initialized_ || !has_real_vram()) return out;
 
-        const uint64_t mask = vram_layer_mask_.load(std::memory_order_acquire);
-        if (((mask >> layer) & 1ULL) == 0ULL) return out;
+        if (!is_vram_layer_allowed(layer)) return out;
 
         const LayerMeta & m = layer_meta_[layer];
         const size_t needed = m.slot_bytes();
         if (needed == 0 || needed > slot_stride_bytes_) return out;
 
-        if (vram_lut_[layer][expert] >= 0) return out;
+        if (vram_lut_[layer][expert].load(std::memory_order_acquire) >= 0) return out;
         if (vram_policy_.is_reserved_key(layer, expert)) return out;
 
         if (vram_policy_.free_slots() == 0) {
+            if (!allow_evict || forward_pass_active_.load(std::memory_order_acquire)) {
+                return out; // Never evict a live VRAM slot mid-forward-pass
+            }
+            auto effective_protected = [&](int l, int e) -> bool {
+                if (l >= 0 && l < MAX_LAYERS && e >= 0 && e < MAX_EXPERTS && step_hits_[l][e] > 0) {
+                    return true;
+                }
+                return is_protected && is_protected(l, e);
+            };
             int ev_l = -1, ev_e = -1;
-            const int ev = vram_policy_.evict_victim(is_protected, &ev_l, &ev_e);
+            const int ev = vram_policy_.evict_victim(
+                effective_protected, &ev_l, &ev_e, step_.load(std::memory_order_acquire));
             if (ev < 0) {
                 return out; // All VRAM slots are in-flight reserved or protected
             }
             if (ev_l >= 0 && ev_l < MAX_LAYERS && ev_e >= 0 && ev_e < MAX_EXPERTS) {
-                vram_lut_[ev_l][ev_e] = -1;
+                vram_lut_[ev_l][ev_e].store(-1, std::memory_order_release);
                 lut_dirty_.store(true, std::memory_order_release);
                 if (on_vram_event_) on_vram_event_(ev_l, ev_e, ev, false);
             }
@@ -1125,13 +1379,13 @@ public:
         if (!initialized_ || !has_real_vram()) return false;
         if (slot < 0 || slot >= vram_slots_) return false;
 
-        step_++;
+        const uint64_t cur_step = step_.load(std::memory_order_acquire);
         const float boost = layer_importance(layer);
-        if (!vram_policy_.commit_reserved_slot(slot, layer, expert, step_, boost)) {
+        if (!vram_policy_.commit_reserved_slot(slot, layer, expert, cur_step, boost)) {
             return false;
         }
 
-        vram_lut_[layer][expert] = slot;
+        vram_lut_[layer][expert].store(slot, std::memory_order_release);
         lut_dirty_.store(true, std::memory_order_release);
         dma_promoted_.fetch_add(1, std::memory_order_relaxed);
         const LayerMeta & m = layer_meta_[layer];
@@ -1153,20 +1407,20 @@ public:
                             const std::function<bool(int, int)> & is_protected = nullptr) {
         if (layer < 0 || layer >= MAX_LAYERS || expert < 0 || expert >= MAX_EXPERTS) return false;
         std::lock_guard<std::mutex> lk(mtx_);
-        step_++;
+        const uint64_t cur_step = step_.load(std::memory_order_acquire);
         const float boost = layer_importance(layer);
 
-        const int32_t vslot = vram_lut_[layer][expert];
+        const int32_t vslot = vram_lut_[layer][expert].load(std::memory_order_acquire);
         if (vslot >= 0) {
-            vram_policy_.touch(vslot, step_, boost);
+            vram_policy_.touch(vslot, cur_step, boost);
             vram_hits_++;
             return true;
         }
         vram_misses_++;
 
-        int32_t rslot = ram_lut_[layer][expert];
+        int32_t rslot = ram_lut_[layer][expert].load(std::memory_order_acquire);
         if (rslot >= 0) {
-            ram_policy_.touch(rslot, step_, boost);
+            ram_policy_.touch(rslot, cur_step, boost);
             ram_hits_++;
         } else {
             ram_misses_++;
@@ -1175,8 +1429,7 @@ public:
             }
         }
 
-        const uint64_t mask = vram_layer_mask_.load(std::memory_order_acquire);
-        const bool layer_vram_allowed = (layer >= 0 && layer < 64 && ((mask >> layer) & 1ULL) != 0ULL);
+        const bool layer_vram_allowed = is_vram_layer_allowed(layer);
         if (promote_to_vram && layer_vram_allowed && vram_slots_ > 0 && vram_dev_base_ != 0) {
             const int new_vslot = admit_vram_unlocked(layer, expert, rslot, boost, is_protected, true);
             if (new_vslot >= 0) return true;
@@ -1191,21 +1444,21 @@ public:
     void touch_or_queue_candidate(int layer, int expert, float score = 1.0f) {
         if (layer < 0 || layer >= MAX_LAYERS || expert < 0 || expert >= MAX_EXPERTS) return;
         std::lock_guard<std::mutex> lk(mtx_);
-        step_++;
+        const uint64_t cur_step = step_.load(std::memory_order_acquire);
         if (access_freq_[layer][expert] < 65535u) {
             access_freq_[layer][expert]++;
         }
         const float boost = layer_importance(layer) * std::max(0.25f, score);
-        const int32_t vslot = vram_lut_[layer][expert];
+        const int32_t vslot = vram_lut_[layer][expert].load(std::memory_order_acquire);
         if (vslot >= 0) {
-            vram_policy_.touch(vslot, step_, boost);
+            vram_policy_.touch(vslot, cur_step, boost);
             vram_hits_++;
             return;
         }
         vram_misses_++;
-        const int32_t rslot = ram_lut_[layer][expert];
+        const int32_t rslot = ram_lut_[layer][expert].load(std::memory_order_acquire);
         if (rslot >= 0) {
-            ram_policy_.touch(rslot, step_, boost);
+            ram_policy_.touch(rslot, cur_step, boost);
             ram_hits_++;
         } else {
             ram_misses_++;
@@ -1251,10 +1504,10 @@ public:
         int vram_uploaded = 0;
         int ram_uploaded  = 0;
 
-        const uint64_t layer_mask = vram_layer_mask_.load(std::memory_order_acquire);
         const bool vram_has_free = (vram_policy_.free_slots() > 0);
         const bool ram_has_free  = (ram_policy_.free_slots() > 0);
-        const int warm_vram_cap  = std::min<int>(max_vram_uploads, vram_has_free ? std::min<int>(vram_slots_, 256) : 6);
+        const int warm_replace_cap = external_expert_source_ ? 2 : 6;
+        const int warm_vram_cap  = std::min<int>(max_vram_uploads, vram_has_free ? std::min<int>(vram_slots_, 256) : warm_replace_cap);
         const int warm_ram_cap   = ram_has_free ? std::min<int>(ram_slots_, 512) : 16;
 
         // Compute PR #30966 share budget on effective miss pool
@@ -1270,19 +1523,20 @@ public:
             }
         }
 
+        const uint16_t min_vram_freq = (!vram_has_free && external_expert_source_) ? 4 : 2;
         for (const auto & c : unique_cands) {
-            int32_t rslot = ram_lut_[c.layer][c.expert];
+            int32_t rslot = ram_lut_[c.layer][c.expert].load(std::memory_order_acquire);
             if (rslot < 0 && promote_ram && ram_slots_ > 0 && ram_uploaded < warm_ram_cap) {
                 if (ram_has_free || access_freq_[c.layer][c.expert] >= 2) {
                     rslot = admit_ram_unlocked(c.layer, c.expert, c.score, is_protected);
                     if (rslot >= 0) ram_uploaded++;
                 }
             }
-            const bool layer_vram_allowed = (c.layer >= 0 && c.layer < 64 && ((layer_mask >> c.layer) & 1ULL) != 0ULL);
+            const bool layer_vram_allowed = is_vram_layer_allowed(c.layer);
             if (promote_vram && layer_vram_allowed && vram_slots_ > 0 && vram_dev_base_ != 0 &&
-                vram_lut_[c.layer][c.expert] < 0 && vram_uploaded < vram_cap) {
-                // Scan-resistant 2-hit admission once VRAM is full (never evicts warm experts for 1-off scans)
-                if (vram_has_free || access_freq_[c.layer][c.expert] >= 2) {
+                vram_lut_[c.layer][c.expert].load(std::memory_order_acquire) < 0 && vram_uploaded < vram_cap) {
+                // Scan-resistant 2-hit (or 4-hit Zero-H2D external) admission once VRAM is full
+                if (vram_has_free || access_freq_[c.layer][c.expert] >= min_vram_freq) {
                     const int new_vslot = admit_vram_unlocked(c.layer, c.expert, rslot, c.score, is_protected, false);
                     if (new_vslot >= 0) {
                         vram_uploaded++;
@@ -1325,12 +1579,19 @@ public:
     uint64_t get_dma_promoted() const { return dma_promoted_.load(std::memory_order_relaxed); }
 
     MappedRouterMailboxRing & mailbox() { return mailbox_; }
-    const int32_t * vram_lut_flat() const { return &vram_lut_[0][0]; }
+    const int32_t * vram_lut_flat() const {
+        static_assert(sizeof(std::atomic<int32_t>) == sizeof(int32_t),
+                      "std::atomic<int32_t> must match int32_t size");
+        static_assert(sizeof(vram_lut_) == MAX_LAYERS * MAX_EXPERTS * sizeof(int32_t),
+                      "vram_lut must be contiguous");
+        return reinterpret_cast<const int32_t *>(&vram_lut_[0][0]);
+    }
 
 private:
     mutable std::mutex mtx_;
     bool initialized_ = false;
-    uint64_t step_ = 0;
+    std::atomic<uint64_t> step_{0};
+    std::atomic<bool>     forward_pass_active_{false};
     size_t slot_stride_bytes_ = 0;
 
     int vram_slots_ = 0;
@@ -1343,8 +1604,8 @@ private:
     bool ram_locked_ = false;
     ClassLRUPolicy ram_policy_;
 
-    int32_t vram_lut_[MAX_LAYERS][MAX_EXPERTS];
-    int32_t ram_lut_[MAX_LAYERS][MAX_EXPERTS];
+    std::atomic<int32_t> vram_lut_[MAX_LAYERS][MAX_EXPERTS];
+    std::atomic<int32_t> ram_lut_[MAX_LAYERS][MAX_EXPERTS];
     uint16_t access_freq_[MAX_LAYERS][MAX_EXPERTS] = {};
     uint32_t step_hits_[MAX_LAYERS][MAX_EXPERTS] = {};
     std::vector<std::pair<int, int>> touched_pairs_;
@@ -1353,6 +1614,7 @@ private:
     MappedRouterMailboxRing mailbox_;
     SlotEventCallback on_ram_event_;
     SlotEventCallback on_vram_event_;
+    ExternalExpertSourceFn external_expert_source_;
 
     uint64_t vram_hits_ = 0;
     uint64_t vram_misses_ = 0;
@@ -1360,7 +1622,8 @@ private:
     uint64_t ram_misses_ = 0;
     std::atomic<uint64_t> h2d_bytes_copied_{0};
     uint64_t ram_bytes_copied_ = 0;
-    std::atomic<uint64_t> vram_layer_mask_{~0ULL};
+    std::atomic<uint64_t> vram_layer_mask_lo_{~0ULL};
+    std::atomic<uint64_t> vram_layer_mask_hi_{~0ULL};
     std::atomic<bool>     lut_dirty_{false};
     std::atomic<uint64_t> dma_promoted_{0};
 
@@ -1418,15 +1681,16 @@ private:
         const size_t needed = m.slot_bytes();
         if (needed == 0 || needed > slot_stride_bytes_) return -1;
 
+        const uint64_t cur_step = step_.load(std::memory_order_acquire);
         if (ram_policy_.free_slots() == 0) {
             int ev_l = -1, ev_e = -1;
-            const int ev = ram_policy_.evict_victim(is_protected, &ev_l, &ev_e);
+            const int ev = ram_policy_.evict_victim(is_protected, &ev_l, &ev_e, cur_step);
             if (ev >= 0 && ev_l >= 0 && ev_e >= 0) {
-                ram_lut_[ev_l][ev_e] = -1;
+                ram_lut_[ev_l][ev_e].store(-1, std::memory_order_release);
                 if (on_ram_event_) on_ram_event_(ev_l, ev_e, ev, false);
             }
         }
-        const int rslot = ram_policy_.admit(layer, expert, step_, boost);
+        const int rslot = ram_policy_.admit(layer, expert, cur_step, boost);
         if (rslot < 0) return -1;
 
         uint8_t * dst = ram_host_base_ + size_t(rslot) * slot_stride_bytes_;
@@ -1444,7 +1708,7 @@ private:
             off += align256(m.down_expert_bytes);
         }
         ram_bytes_copied_ += m.gate_expert_bytes + m.up_expert_bytes + m.down_expert_bytes;
-        ram_lut_[layer][expert] = rslot;
+        ram_lut_[layer][expert].store(rslot, std::memory_order_release);
         if (on_ram_event_) on_ram_event_(layer, expert, rslot, true);
         return rslot;
     }
@@ -1457,15 +1721,30 @@ private:
         const size_t needed = m.slot_bytes();
         if (needed == 0 || needed > slot_stride_bytes_) return -1;
 
+        const void * ext_ptrs[3] = { nullptr, nullptr, nullptr };
+        size_t ext_sizes[3] = { 0, 0, 0 };
+        if (!(rslot >= 0 && ram_host_base_) && external_expert_source_) {
+            if (!external_expert_source_(layer, expert, ext_ptrs, ext_sizes)) {
+                return -1; // Zero-mmap & pre-eviction guard: never evict a warm VRAM expert if source is cold
+            }
+            if ((ext_sizes[0] != m.gate_expert_bytes) ||
+                (ext_sizes[1] != m.up_expert_bytes) ||
+                (ext_sizes[2] != m.down_expert_bytes)) {
+                return -1; // Shape/type safety guard against overridden non-2bit layer mismatch
+            }
+        }
+
+        const uint64_t cur_step = step_.load(std::memory_order_acquire);
         if (vram_policy_.free_slots() == 0) {
             int ev_l = -1, ev_e = -1;
-            const int ev = vram_policy_.evict_victim(is_protected, &ev_l, &ev_e);
+            const int ev = vram_policy_.evict_victim(is_protected, &ev_l, &ev_e, cur_step);
             if (ev >= 0 && ev_l >= 0 && ev_e >= 0) {
-                vram_lut_[ev_l][ev_e] = -1;
+                vram_lut_[ev_l][ev_e].store(-1, std::memory_order_release);
                 if (on_vram_event_) on_vram_event_(ev_l, ev_e, ev, false);
             }
         }
-        const int vslot = vram_policy_.admit(layer, expert, step_, boost);
+
+        const int vslot = vram_policy_.admit(layer, expert, cur_step, boost);
         if (vslot < 0) return -1;
 
         const uint64_t dev_dst = vram_dev_base_ + size_t(vslot) * slot_stride_bytes_;
@@ -1474,6 +1753,24 @@ private:
             const uint8_t * src_ram = ram_host_base_ + size_t(rslot) * slot_stride_bytes_;
             copied = CudaDriverMemBridge::copy_h2d_async(dev_dst, src_ram, needed, h2d_stream_);
             if (copied) h2d_bytes_copied_.fetch_add(needed, std::memory_order_relaxed);
+        } else if (external_expert_source_) {
+            size_t off = 0;
+            bool ok = true;
+            if (ext_ptrs[0] && ext_sizes[0] > 0) {
+                ok &= CudaDriverMemBridge::copy_h2d_async(dev_dst + off, ext_ptrs[0], ext_sizes[0], h2d_stream_);
+                off += align256(ext_sizes[0]);
+            }
+            if (ok && ext_ptrs[1] && ext_sizes[1] > 0) {
+                ok &= CudaDriverMemBridge::copy_h2d_async(dev_dst + off, ext_ptrs[1], ext_sizes[1], h2d_stream_);
+                off += align256(ext_sizes[1]);
+            }
+            if (ok && ext_ptrs[2] && ext_sizes[2] > 0) {
+                ok &= CudaDriverMemBridge::copy_h2d_async(dev_dst + off, ext_ptrs[2], ext_sizes[2], h2d_stream_);
+            }
+            copied = ok;
+            if (copied) {
+                h2d_bytes_copied_.fetch_add(ext_sizes[0] + ext_sizes[1] + ext_sizes[2], std::memory_order_relaxed);
+            }
         } else {
             size_t off = 0;
             bool ok = true;
@@ -1505,12 +1802,13 @@ private:
         if (sync_now) {
             CudaDriverMemBridge::sync_stream(h2d_stream_);
         }
-        vram_lut_[layer][expert] = vslot;
+        vram_lut_[layer][expert].store(vslot, std::memory_order_release);
         if (on_vram_event_) on_vram_event_(layer, expert, vslot, true);
         return vslot;
     }
 
     void shutdown_unlocked() {
+        forward_pass_active_.store(false, std::memory_order_release);
         mailbox_.release();
         if (h2d_stream_) {
             CudaDriverMemBridge::destroy_stream(h2d_stream_);
@@ -1533,5 +1831,70 @@ private:
         initialized_ = false;
     }
 };
+
+inline uint64_t compute_concentrated_vram_layer_mask(
+        const std::vector<UnifiedTieredExpertCache::LayerMeta> & metas,
+        size_t vram_budget_bytes,
+        size_t * out_vram_stride) {
+    struct LayerCand {
+        size_t bytes;
+        int layer;
+    };
+    std::vector<LayerCand> cands;
+    const int n_layers = std::min<int>(64, std::min<int>(UnifiedTieredExpertCache::MAX_LAYERS, int(metas.size())));
+    cands.reserve(size_t(n_layers));
+    for (int l = 0; l < n_layers; ++l) {
+        const auto & m = metas[size_t(l)];
+        const size_t sb = m.slot_bytes();
+        if (sb > 0 && m.gate_type >= 0 && m.up_type >= 0 && m.down_type >= 0) {
+            cands.push_back({sb, l});
+        }
+    }
+    if (cands.empty() || vram_budget_bytes == 0) {
+        if (out_vram_stride) *out_vram_stride = 0;
+        return 0ULL;
+    }
+    std::sort(cands.begin(), cands.end(), [](const LayerCand & a, const LayerCand & b) {
+        if (a.bytes != b.bytes) return a.bytes < b.bytes;
+        return a.layer < b.layer;
+    });
+    auto align256_fn = [](size_t x) -> size_t { return (x + 255ULL) & ~size_t(255ULL); };
+    const int max_n = int(cands.size());
+    const int min_n = std::min<int>(6, max_n);
+    int best_n = 0;
+    size_t best_eff = 0;
+    for (int n = max_n; n >= min_n; --n) {
+        const size_t stride_n = std::max<size_t>(4096ULL, align256_fn(cands[size_t(n - 1)].bytes));
+        const size_t slots_n = vram_budget_bytes / stride_n;
+        if (slots_n >= size_t(32) * size_t(n)) {
+            const size_t eff = std::min<size_t>(slots_n, size_t(n) * 128ULL);
+            if (eff > best_eff) {
+                best_eff = eff;
+                best_n = n;
+            }
+        }
+    }
+    if (best_n == 0) {
+        for (int n = min_n; n >= 1; --n) {
+            const size_t stride_n = std::max<size_t>(4096ULL, align256_fn(cands[size_t(n - 1)].bytes));
+            if (vram_budget_bytes / stride_n >= size_t(std::max(1, n))) {
+                best_n = n;
+                break;
+            }
+        }
+    }
+    if (best_n == 0) {
+        if (out_vram_stride) *out_vram_stride = 0;
+        return 0ULL;
+    }
+    uint64_t mask = 0ULL;
+    size_t max_b = 0;
+    for (int i = 0; i < best_n; ++i) {
+        mask |= (1ULL << cands[size_t(i)].layer);
+        if (cands[size_t(i)].bytes > max_b) max_b = cands[size_t(i)].bytes;
+    }
+    if (out_vram_stride) *out_vram_stride = std::max<size_t>(4096ULL, align256_fn(max_b));
+    return mask;
+}
 
 } // namespace atlas

@@ -34,7 +34,7 @@ Kendisine ait bellek yöneticisi (`PhysicalExpert`, `CrossLayerGPUPinning`), sı
 PowerShell konsolunu açın:
 
 ```powershell
-cd C:\Users\Ali\WebProjects\tendou-launcher
+cd C:\path\to\tendou-launcher
 
 # Python sanal ortamını oluşturun
 py -3.12 -m venv .venv
@@ -47,7 +47,7 @@ python -m pip install -r requirements.txt
 
 ### Adım 2: Kararlı Motor İkililerinin Doğrulanması
 Tendou Launcher, hazır ve mühürlenmiş kararlı sürümlerle birlikte gelir:
-- En güncel kararlı sürüm: [`releases/tendou-v0.9.0-stable/bin/tendou-engine.exe`](file:///c:/Users/Ali/WebProjects/tendou-launcher/releases/tendou-v0.9.0-stable/bin/tendou-engine.exe)
+- En güncel kararlı sürüm: [`releases/tendou-v0.17.1-stable/`](../releases/tendou-v0.17.1-stable/) (Windows derlemesi için `cmd /c scripts\build_windows_all.cmd`)
 - Motor arama sırası otomatik olarak `tendou-engine.exe`'yi algılar; manuel bir derleme yapmanıza gerek yoktur.
 
 ---

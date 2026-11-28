@@ -10,7 +10,7 @@ from src.atlas.server import AtlasSubprocessBackend
 
 MODEL_PATH = os.environ.get(
     "TENDOU_MODEL_PATH",
-    r"C:\Users\Ali\.cache\huggingface\hub\models--orcarouter--Qwen3.8-Flash-Next-Uncensored-GGUF\snapshots\06756566a4b4a29d0dee62ccb405914a15fdf80d\Qwen3.8-Flash-Next-Uncensored-Q5_K_S-00001-of-00003.gguf"
+    str(Path.home() / ".cache/huggingface/hub" / "models--orcarouter--Qwen3.8-Flash-Next-Uncensored-GGUF/snapshots/06756566a4b4a29d0dee62ccb405914a15fdf80d/Qwen3.8-Flash-Next-Uncensored-Q5_K_S-00001-of-00003.gguf")
 )
 MTP_PATH = str(ROOT / "models" / "mtp" / "Qwen3.8-Flash-Next-MTP-Q4_0.gguf")
 

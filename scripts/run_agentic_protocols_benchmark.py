@@ -45,7 +45,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 def _resolve_qwen36_path() -> Path:
     rel = Path("models--unsloth--Qwen3.6-35B-A3B-GGUF/snapshots/a483e9e6cbd595906af30beda3187c2663a1118c/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
     candidates = (
-        [Path(r"C:\Users\Ali\.cache\huggingface\hub") / rel, Path.home() / ".cache" / "huggingface" / "hub" / rel]
+        [Path.home() / ".cache" / "huggingface" / "hub" / rel, Path.home() / ".cache" / "huggingface" / "hub" / rel]
         if os.name == "nt"
         else [Path("/mnt/Ortak/huggingface/hub") / rel, Path.home() / ".cache" / "huggingface" / "hub" / rel]
     )

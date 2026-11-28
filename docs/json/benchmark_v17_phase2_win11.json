@@ -1,0 +1,144 @@
+{
+  "phase": "phase2",
+  "timestamp": "2026-11-22T11:22:59",
+  "runs": [
+    {
+      "label": "phase2_lossless_turbo",
+      "load_sec": 6.24,
+      "ctx_size": 65536,
+      "threads": 8,
+      "boost_level": 2,
+      "temp": 0.6,
+      "mtp": "off",
+      "extra_args": [
+        "--aexp-path",
+        "models\\qwen3.8-gsq-rco-iq3_xxs\\Qwen3.8-Flash-Next-lossless.aexp"
+      ],
+      "prompt_tokens": 111,
+      "completion_tokens": 1024,
+      "finish_reason": "length",
+      "ttft_ms": 4654.89,
+      "decode_tps": 11.92,
+      "ms_per_tok": 83.88,
+      "total_sec": 90.46,
+      "vram_peak_mb": 7392.0,
+      "rss_peak_mb": 7044.1,
+      "repetition_loop": false,
+      "spec_draft_tokens": 0,
+      "spec_accepted_tokens": 0,
+      "spec_acceptance_rate": 0.0,
+      "preview_head": "This is a complex systems design problem. We will build a **hybrid CPU-GPU inference engine** for a 3-tier Mixture-of-Experts (MoE) model on consumer hardware. The core challenge is fitting the largest expert weights into VRAM while keeping",
+      "preview_tail": "outer Output Quality:**\nTo maintain output quality, we use **logit distillation**. We take the logits from a large teacher model (e.g., 13B parameters) and fine-tune our small router on these soft labels. This ensures that even if an expert"
+    },
+    {
+      "label": "phase2_lossless_turbo_tool_json",
+      "load_sec": 6.15,
+      "ctx_size": 65536,
+      "threads": 8,
+      "boost_level": 2,
+      "temp": 0.0,
+      "mtp": "off",
+      "extra_args": [
+        "--aexp-path",
+        "models\\qwen3.8-gsq-rco-iq3_xxs\\Qwen3.8-Flash-Next-lossless.aexp"
+      ],
+      "prompt_tokens": 106,
+      "completion_tokens": 50,
+      "finish_reason": "stop",
+      "ttft_ms": 4426.38,
+      "decode_tps": 9.23,
+      "ms_per_tok": 108.32,
+      "total_sec": 9.73,
+      "vram_peak_mb": 7370.0,
+      "rss_peak_mb": 6593.6,
+      "repetition_loop": false,
+      "spec_draft_tokens": 0,
+      "spec_accepted_tokens": 0,
+      "spec_acceptance_rate": 0.0,
+      "preview_head": "```json\n{\n  \"model\": \"qwen3.8\",\n  \"ctx_size\": 65536,\n  \"boost_level\": 2,\n  \"threads\": 8\n}\n```",
+      "preview_tail": "```json\n{\n  \"model\": \"qwen3.8\",\n  \"ctx_size\": 65536,\n  \"boost_level\": 2,\n  \"threads\": 8\n}\n```",
+      "tool_json_check": {
+        "valid_json": true,
+        "parsed": {
+          "model": "qwen3.8",
+          "ctx_size": 65536,
+          "boost_level": 2,
+          "threads": 8
+        }
+      }
+    },
+    {
+      "label": "phase2_balanced_hyper",
+      "load_sec": 6.46,
+      "ctx_size": 65536,
+      "threads": 8,
+      "boost_level": 2,
+      "temp": 0.6,
+      "mtp": "off",
+      "extra_args": [
+        "--aexp-path",
+        "models\\qwen3.8-gsq-rco-iq3_xxs\\Qwen3.8-Flash-Next-opt2a.aexp",
+        "--atlas-car",
+        "--atlas-car-ratio",
+        "2.0"
+      ],
+      "prompt_tokens": 111,
+      "completion_tokens": 1671,
+      "finish_reason": "stop",
+      "ttft_ms": 3761.87,
+      "decode_tps": 15.62,
+      "ms_per_tok": 64.02,
+      "total_sec": 110.67,
+      "vram_peak_mb": 7393.0,
+      "rss_peak_mb": 6894.6,
+      "repetition_loop": false,
+      "spec_draft_tokens": 0,
+      "spec_accepted_tokens": 0,
+      "spec_acceptance_rate": 0.0,
+      "preview_head": "# 3-Tier MoE Inference Runtime for Consumer Laptops — Full Design\n\n## Executive: The Core Idea\n\nWe implement a **Synthesized Sparse Attention (SSA)** approach where experts are pre-allocated across the three memory tiers, and the system mai",
+      "preview_tail": "r input) {\n    torch::Tensor input_flat = torch::flatten(input);\n    if (input.is_cuda()) {\n        // ... (rest of the code from the source)\n    } else if (input.is_cpu()) {\n        // ... (rest of the code from the \n```\n\n**Full comment:**"
+    },
+    {
+      "label": "phase2_balanced_hyper_tool_json",
+      "load_sec": 6.22,
+      "ctx_size": 65536,
+      "threads": 8,
+      "boost_level": 2,
+      "temp": 0.0,
+      "mtp": "off",
+      "extra_args": [
+        "--aexp-path",
+        "models\\qwen3.8-gsq-rco-iq3_xxs\\Qwen3.8-Flash-Next-opt2a.aexp",
+        "--atlas-car",
+        "--atlas-car-ratio",
+        "2.0"
+      ],
+      "prompt_tokens": 106,
+      "completion_tokens": 61,
+      "finish_reason": "stop",
+      "ttft_ms": 3918.57,
+      "decode_tps": 11.93,
+      "ms_per_tok": 83.82,
+      "total_sec": 8.95,
+      "vram_peak_mb": 7365.0,
+      "rss_peak_mb": 6969.2,
+      "repetition_loop": false,
+      "spec_draft_tokens": 0,
+      "spec_accepted_tokens": 0,
+      "spec_acceptance_rate": 0.0,
+      "preview_head": "```json\n{\n  \"run_benchmark\": {\n    \"model\": \"qwen3.8\",\n    \"ctx_size\": 65536,\n    \"boost_level\": 2,\n    \"threads\": 8\n  }\n}\n```",
+      "preview_tail": "```json\n{\n  \"run_benchmark\": {\n    \"model\": \"qwen3.8\",\n    \"ctx_size\": 65536,\n    \"boost_level\": 2,\n    \"threads\": 8\n  }\n}\n```",
+      "tool_json_check": {
+        "valid_json": true,
+        "parsed": {
+          "run_benchmark": {
+            "model": "qwen3.8",
+            "ctx_size": 65536,
+            "boost_level": 2,
+            "threads": 8
+          }
+        }
+      }
+    }
+  ]
+}

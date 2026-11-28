@@ -1,6 +1,6 @@
 [package]
 name = "tendou-studio"
-version = "0.16.3"
+version = "0.17.1"
 description = "Tendou Studio — Hybrid MoE Inference Engine Desktop Control Plane"
 authors = ["hzTendou"]
 edition = "2021"

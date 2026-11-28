@@ -1,17 +1,20 @@
 # llama.cpp integration patch
 
-The native runtime depends on a local llama.cpp fork. The checkout itself is not
-vendored in this repository. `llama.cpp.patch` contains the Tendou-specific delta
-against upstream commit `67a17c17caa95742186f8b1ecadd1b5abd6d5ebb`.
+The native runtime (`tendou-engine` v0.17.1-stable) depends on a local `llama.cpp` checkout patched with Tendou's CUDA/CPU MoE kernels, FP8 E4M3 KV/FlashAttention, `qwen4exp`, Neural MTP, and continuous-batching (`--atlas-parallel`) changes. `llama.cpp.patch` contains the full LF-normalized delta against the local base commit `a58dd6c6e`.
 
-Apply it to a clean checkout:
+Apply it to a matching checkout:
 
-```powershell
+```bash
 git clone https://github.com/ggml-org/llama.cpp.git llama.cpp
-git -C llama.cpp checkout 67a17c17caa95742186f8b1ecadd1b5abd6d5ebb
-git -C llama.cpp apply ..\patches\llama.cpp.patch
+git -C llama.cpp checkout a58dd6c6e
+git -C llama.cpp apply ../patches/llama.cpp.patch
 ```
 
-The patch is generated from the active local fork, including its current working
-tree changes. Regenerate it only after reviewing the nested checkout and rerunning
-the native and Python test suites.
+Verify reversibility after regenerating:
+
+```bash
+git -C llama.cpp diff HEAD --binary > patches/llama.cpp.patch
+git -C llama.cpp apply --reverse --check ../patches/llama.cpp.patch
+```
+
+Regenerate the patch only after ensuring `git -C llama.cpp status --short` has zero untracked (`??`) files (mark new files with `git -C llama.cpp add -N`) and rerunning the native (Gates 1–57) and Python test suites.

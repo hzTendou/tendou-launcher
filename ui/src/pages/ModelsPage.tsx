@@ -52,6 +52,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ ctxSize = 65536, onModel
     setError(null);
     setNotice(null);
     try {
+      const mtpMode = m.autotune.mtp_mode || 'off';
       await studioApi.restartEngine({
         model_path: m.path,
         settings: {
@@ -59,11 +60,13 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ ctxSize = 65536, onModel
           gpu_layers: null,
           vram_layer_cap: m.autotune.vram_layer_cap,
           boost_level: m.autotune.boost_level ?? 2,
-          mtp: 'off',
+          mtp: mtpMode,
+          mtp_loc: mtpMode === 'vram' ? 'vram' : null,
+          mtp_draft_n: m.autotune.mtp_draft_n ?? (mtpMode === 'vram' ? 2 : 0),
         },
         save_profile: true,
       });
-      setNotice(`Loaded ${m.name} with AutoTune (${m.autotune.gpu_layers} GPU layers @ ${ctxSize} ctx, Zero-Copy Hot-RAM active).`);
+      setNotice(`Loaded ${m.name} with AutoTune (${m.autotune.gpu_layers} GPU layers @ ${ctxSize} ctx, MTP ${mtpMode.toUpperCase()}).`);
       await loadModels();
       onModelLoaded();
     } catch (err) {
@@ -169,6 +172,14 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ ctxSize = 65536, onModel
                       style={{ background: 'var(--td-accent-soft)', color: 'var(--td-accent)' }}
                     >
                       MTP Draft
+                    </span>
+                  )}
+                  {!m.is_mtp_head && m.has_embedded_mtp && (
+                    <span
+                      className="px-2 py-0.5 rounded-full text-[10px] font-medium"
+                      style={{ background: 'var(--td-blue-soft)', color: 'var(--td-blue)' }}
+                    >
+                      Embedded MTP
                     </span>
                   )}
                 </div>

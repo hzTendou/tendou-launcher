@@ -24,21 +24,28 @@ INCLUDES=(
     -I"$ROOT_DIR/llama.cpp/ggml/src"
     -I"$ROOT_DIR/llama.cpp/ggml/src/ggml-cpu"
     -I"$ROOT_DIR/llama.cpp/ggml/src/ggml-cpu/arch/x86"
+    -I/usr/local/cuda-13.2/include
+    -I/usr/local/cuda/include
 )
 
 LIBS=(
     -L"$BIN_DIR"
+    -L/usr/local/cuda-13.2/lib64
+    -L/usr/local/cuda/lib64
     -Wl,-rpath,"\$ORIGIN"
+    -Wl,-rpath,/usr/local/cuda-13.2/lib64
+    -Wl,-rpath,/usr/local/cuda/lib64
     -lllama-common -lllama -lggml -lggml-cpu -lggml-cuda -lggml-base
+    -lcuda -lcudart
     -lpthread -ldl
 )
 
-"$CXX" -std=c++17 -O2 -march=native "${INCLUDES[@]}" \
+"$CXX" -std=c++17 -O2 -march=native -DGGML_USE_CUDA "${INCLUDES[@]}" \
     "$ROOT_DIR/tests/native/test_async_prefetch.cpp" \
     "${LIBS[@]}" \
     -o "$BIN_DIR/atlas-native-tests"
 
-"$CXX" -std=c++17 -O2 -march=native "${INCLUDES[@]}" \
+"$CXX" -std=c++17 -O2 -march=native -DGGML_USE_CUDA "${INCLUDES[@]}" \
     "$ROOT_DIR/tests/native/test_expert_partition.cpp" \
     "${LIBS[@]}" \
     -o "$BIN_DIR/atlas-partition-tests"

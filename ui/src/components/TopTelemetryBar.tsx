@@ -76,20 +76,22 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
   const tps = telemetry?.tps;
   const isGen = Boolean(tps?.is_generating);
   const displayTps = isGen
-    ? (tps?.live_decode_tps ?? 0)
-    : (tps?.last_turn_decode_tps || tps?.ema_decode_tps || 0);
+    ? (tps?.aggregate_decode_tps ?? tps?.live_decode_tps ?? 0)
+    : (tps?.last_turn_decode_tps ?? 0);
 
   const ttftMs = tps?.last_ttft_ms ?? 0;
   const vramUsedGb = (telemetry?.gpu.used_mb ?? 0) / 1024;
-  const vramTotalGb = (telemetry?.gpu.total_mb ?? studio?.hardware.vram_total_mb ?? 8151) / 1024;
+  const vramTotalGb = (telemetry?.gpu.total_mb || studio?.hardware.vram_total_mb || 0) / 1024;
   const vramPct = vramTotalGb > 0 ? Math.min(100, (vramUsedGb / vramTotalGb) * 100) : 0;
 
   const sys = telemetry?.system;
   const hotRamGb = (sys?.hot_ram_mb ?? 0) / 1024;
-  const ramTotalGb = sys?.ram_total_gb ?? studio?.hardware.ram_total_gb ?? 16;
-  const ramDisplayGb = hotRamGb > 0.1 ? hotRamGb : (sys?.ram_used_gb ?? 0);
+  const engineRssGb = (sys?.engine_rss_mb ?? 0) / 1024;
+  const ramTotalGb = sys?.ram_total_gb || studio?.hardware.ram_total_gb || 0;
+  const ramDisplayGb = sys?.ram_used_gb ?? 0;
   const ramPct = ramTotalGb > 0 ? Math.min(100, (ramDisplayGb / ramTotalGb) * 100) : 0;
-  const cpuDisplayPct = (sys?.engine_cpu_pct ?? 0) > 0.5 ? (sys?.engine_cpu_pct ?? 0) : (sys?.cpu_util_pct ?? 0);
+  const cpuDisplayPct = sys?.cpu_util_pct ?? 0;
+  const engineCpuPct = sys?.engine_cpu_pct ?? 0;
 
   return (
     <header
@@ -152,11 +154,12 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
             </div>
           </div>
 
-          <div className="w-36">
+          <div
+            className="w-36"
+            title={`System RAM: ${ramDisplayGb.toFixed(2)}/${ramTotalGb.toFixed(1)} GiB · Engine RSS: ${engineRssGb.toFixed(2)} GiB${hotRamGb > 0.05 ? ` · Hot/Arena: ${hotRamGb.toFixed(2)} GiB` : ''} · System CPU: ${cpuDisplayPct.toFixed(0)}%${engineCpuPct > 0.1 ? ` · Engine CPU: ${engineCpuPct.toFixed(0)}%` : ''}`}
+          >
             <div className="flex justify-between text-[10.5px] font-mono-num mb-1">
-              <span style={{ color: 'var(--td-ink-3)' }}>
-                {hotRamGb > 0.1 ? 'Hot RAM' : 'RAM'}
-              </span>
+              <span style={{ color: 'var(--td-ink-3)' }}>RAM</span>
               <span style={{ color: 'var(--td-ink-2)' }}>
                 {ramDisplayGb.toFixed(1)}/{ramTotalGb.toFixed(0)}G · {cpuDisplayPct.toFixed(0)}%
               </span>

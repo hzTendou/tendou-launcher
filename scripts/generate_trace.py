@@ -1,3 +1,4 @@
+from pathlib import Path
 import os
 import asyncio
 import sys
@@ -10,7 +11,7 @@ from src.atlas.server import AtlasSubprocessBackend
 
 async def test_trace():
     backend = AtlasSubprocessBackend(
-        model_path=r"C:\Users\Ali\.cache\huggingface\hub\models--orcarouter--Qwen3.8-Flash-Next-Uncensored-GGUF\snapshots\06756566a4b4a29d0dee62ccb405914a15fdf80d\Qwen3.8-Flash-Next-Uncensored-Q5_K_S-00001-of-00003.gguf",
+        model_path=str(Path.home() / ".cache/huggingface/hub" / "models--orcarouter--Qwen3.8-Flash-Next-Uncensored-GGUF/snapshots/06756566a4b4a29d0dee62ccb405914a15fdf80d/Qwen3.8-Flash-Next-Uncensored-Q5_K_S-00001-of-00003.gguf"),
         threads=8,
         boost_level=2
     )

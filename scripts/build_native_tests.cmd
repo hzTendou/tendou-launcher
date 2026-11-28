@@ -3,21 +3,18 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0.."
 
 set "VCVARS="
+if exist "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+if not defined VCVARS if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+if not defined VCVARS if exist "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+if not defined VCVARS goto :nt_vswhere
+goto :nt_vcvars_done
+:nt_vswhere
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
-if exist "%VSWHERE%" (
-    for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do (
-        if exist "%%i\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%%i\VC\Auxiliary\Build\vcvars64.bat"
-    )
+if not exist "%VSWHERE%" goto :nt_vcvars_done
+for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do (
+    if exist "%%i\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%%i\VC\Auxiliary\Build\vcvars64.bat"
 )
-if not defined VCVARS (
-    for %%p in (
-        "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-        "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
-        "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-    ) do (
-        if exist %%~p if not defined VCVARS set "VCVARS=%%~p"
-    )
-)
+:nt_vcvars_done
 if not defined VCVARS (
     echo [ERROR] vcvars64.bat not found.
     exit /b 1
@@ -53,13 +50,13 @@ cl /nologo /O2 /MD /EHsc /std:c++17 /arch:AVX2 /utf-8 %TEST_DEFS% %TEST_INC% ^
     tests/native/test_async_prefetch.cpp ^
     /Fo:"!BUILD_DIR!\atlas-native-tests.obj" ^
     /Fe:"llama.cpp\build\bin\Release\atlas-native-tests.exe" ^
-    /link "!L_COMMON!" !L_COMMON_BASE! "!L_LLAMA!" "!L_GGML!" "!L_CPU!" "!L_BASE!" "!L_CUDA!" kernel32.lib user32.lib advapi32.lib ws2_32.lib || exit /b 1
+    /link /STACK:16777216 "!L_COMMON!" !L_COMMON_BASE! "!L_LLAMA!" "!L_GGML!" "!L_CPU!" "!L_BASE!" "!L_CUDA!" kernel32.lib user32.lib advapi32.lib ws2_32.lib || exit /b 1
 
 cl /nologo /O2 /MD /EHsc /std:c++17 /arch:AVX2 /utf-8 %TEST_DEFS% %TEST_INC% ^
     tests/native/test_expert_partition.cpp ^
     /Fo:"!BUILD_DIR!\atlas-partition-tests.obj" ^
     /Fe:"llama.cpp\build\bin\Release\atlas-partition-tests.exe" ^
-    /link "!L_COMMON!" !L_COMMON_BASE! "!L_LLAMA!" "!L_GGML!" "!L_CPU!" "!L_BASE!" "!L_CUDA!" kernel32.lib user32.lib advapi32.lib ws2_32.lib || exit /b 1
+    /link /STACK:16777216 "!L_COMMON!" !L_COMMON_BASE! "!L_LLAMA!" "!L_GGML!" "!L_CPU!" "!L_BASE!" "!L_CUDA!" kernel32.lib user32.lib advapi32.lib ws2_32.lib || exit /b 1
 
-echo [BUILD_NATIVE_TESTS] Success: Windows atlas-native-tests.exe (Gates 1-46) and atlas-partition-tests.exe built.
+echo [BUILD_NATIVE_TESTS] Success: Windows atlas-native-tests.exe (Gates 1-58) and atlas-partition-tests.exe built.
 exit /b 0

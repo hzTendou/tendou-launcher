@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { API_BASE, studioApi } from '../api/client';
+import { getApiBase, getUiToken, studioApi } from '../api/client';
 import type {
   ChatContextPoint,
   ChatConversation,
@@ -193,12 +193,38 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
   const loadingChatIdsRef = useRef<Set<string>>(new Set());
   const patchTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const pendingPatchRef = useRef<Map<string, { params?: ChatParams; system_prompt?: string }>>(new Map());
+  const persistChainRef = useRef<Map<string, Promise<void>>>(new Map());
 
   const bumpChatEpoch = useCallback((chatId: string): number => {
     const next = (chatEpochRef.current.get(chatId) ?? 0) + 1;
     chatEpochRef.current.set(chatId, next);
     return next;
   }, []);
+
+  const enqueueChatWrite = useCallback(
+    (chatId: string, expectedEpoch: number | null, task: () => Promise<unknown>): Promise<void> => {
+      const prev = persistChainRef.current.get(chatId) ?? Promise.resolve();
+      const next = prev
+        .catch(() => {})
+        .then(async () => {
+          if (expectedEpoch !== null) {
+            if (deletedChatIdsRef.current.has(chatId) || chatEpochRef.current.get(chatId) !== expectedEpoch) {
+              return;
+            }
+          }
+          await task();
+        })
+        .catch(() => {});
+      persistChainRef.current.set(chatId, next);
+      void next.finally(() => {
+        if (persistChainRef.current.get(chatId) === next) {
+          persistChainRef.current.delete(chatId);
+        }
+      });
+      return next;
+    },
+    [],
+  );
 
   const scheduleMetadataPatch = useCallback(
     (chatId: string, patch: { params?: ChatParams; system_prompt?: string }) => {
@@ -211,11 +237,14 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
         const payload = pendingPatchRef.current.get(chatId);
         pendingPatchRef.current.delete(chatId);
         if (!payload || deletedChatIdsRef.current.has(chatId)) return;
-        void studioApi.updateChat(chatId, payload).catch(() => {});
+        void enqueueChatWrite(chatId, null, async () => {
+          if (deletedChatIdsRef.current.has(chatId)) return;
+          await studioApi.updateChat(chatId, payload);
+        });
       }, 250);
       patchTimersRef.current.set(chatId, timer);
     },
-    [],
+    [enqueueChatWrite],
   );
 
   useEffect(() => {
@@ -246,17 +275,19 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
     }
   }, [activeChatId]);
 
-  const upsertLocalConversation = useCallback((conv: ChatConversation) => {
+  const upsertLocalConversation = useCallback((conv: ChatConversation, skipSummarySort = false) => {
     setConversations((prev) => {
       const next = { ...prev, [conv.id]: conv };
       conversationsRef.current = next;
       return next;
     });
-    const sum = toSummary(conv);
-    setSummaries((prev) => {
-      const filtered = prev.filter((item) => item.id !== conv.id);
-      return sortSummaries([sum, ...filtered]);
-    });
+    if (!skipSummarySort) {
+      const sum = toSummary(conv);
+      setSummaries((prev) => {
+        const filtered = prev.filter((item) => item.id !== conv.id);
+        return sortSummaries([sum, ...filtered]);
+      });
+    }
   }, []);
 
   const selectChat = useCallback(async (chatId: string) => {
@@ -462,16 +493,34 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
     [summaries, upsertLocalConversation],
   );
 
-  const stopGeneration = useCallback((chatId?: string) => {
-    const target = chatId ?? activeChatId;
-    if (!target) return;
-    const ctrl = controllersRef.current.get(target);
-    if (ctrl) {
+  const stopGeneration = useCallback(
+    (chatId?: string) => {
+      const target = chatId ?? activeChatId;
+      if (!target) return;
+      const ctrl = controllersRef.current.get(target);
+      if (!ctrl) return;
+      const stopEpoch = bumpChatEpoch(target);
       ctrl.abort();
       controllersRef.current.delete(target);
       setStreamingIds(Array.from(controllersRef.current.keys()));
-    }
-  }, [activeChatId]);
+
+      // Synchronously finalize any active streaming assistant message so subsequent
+      // clear/send calls cannot race with an async AbortError handler.
+      const cur = conversationsRef.current[target];
+      if (!cur || deletedChatIdsRef.current.has(target)) return;
+      const streamingTarget = cur.messages.find((m) => m.streaming);
+      if (!streamingTarget) return;
+      const finalized: ChatMessageRecord = { ...streamingTarget, streaming: false, stopped: true };
+      const nextMsgs = cur.messages.map((m) => (m.id === streamingTarget.id ? finalized : m));
+      upsertLocalConversation({
+        ...cur,
+        messages: nextMsgs,
+        updated_at: Date.now() / 1000,
+      });
+      void enqueueChatWrite(target, stopEpoch, () => studioApi.upsertChatMessage(target, finalized));
+    },
+    [activeChatId, bumpChatEpoch, enqueueChatWrite, upsertLocalConversation],
+  );
 
   const deleteChat = useCallback(
     async (chatId: string) => {
@@ -484,7 +533,12 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
       pendingPatchRef.current.delete(chatId);
       pendingSendChatIdsRef.current.delete(chatId);
       bumpChatEpoch(chatId);
-      stopGeneration(chatId);
+      const ctrl = controllersRef.current.get(chatId);
+      if (ctrl) {
+        ctrl.abort();
+        controllersRef.current.delete(chatId);
+        setStreamingIds(Array.from(controllersRef.current.keys()));
+      }
       setSummaries((prev) => prev.filter((s) => s.id !== chatId));
       setConversations((prev) => {
         const next = { ...prev };
@@ -493,13 +547,9 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
         return next;
       });
       setActiveChatId((cur) => (cur === chatId ? null : cur));
-      try {
-        await studioApi.deleteChat(chatId);
-      } catch {
-        // ignore
-      }
+      await enqueueChatWrite(chatId, null, () => studioApi.deleteChat(chatId));
     },
-    [bumpChatEpoch, stopGeneration],
+    [bumpChatEpoch, enqueueChatWrite],
   );
 
   const clearActiveChat = useCallback(async () => {
@@ -507,9 +557,15 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
       setDraftInput('');
       return;
     }
-    bumpChatEpoch(activeChatId);
-    stopGeneration(activeChatId);
-    const cur = conversationsRef.current[activeChatId];
+    const targetId = activeChatId;
+    const clearEpoch = bumpChatEpoch(targetId);
+    const ctrl = controllersRef.current.get(targetId);
+    if (ctrl) {
+      ctrl.abort();
+      controllersRef.current.delete(targetId);
+      setStreamingIds(Array.from(controllersRef.current.keys()));
+    }
+    const cur = conversationsRef.current[targetId];
     if (!cur) return;
     const cleared: ChatConversation = {
       ...cur,
@@ -518,12 +574,10 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
       updated_at: Date.now() / 1000,
     };
     upsertLocalConversation(cleared);
-    try {
-      await studioApi.updateChat(activeChatId, { messages: [], title: 'New Chat' });
-    } catch {
-      // ignore
-    }
-  }, [activeChatId, bumpChatEpoch, stopGeneration, upsertLocalConversation]);
+    await enqueueChatWrite(targetId, clearEpoch, () =>
+      studioApi.updateChat(targetId, { messages: [], title: 'New Chat' }),
+    );
+  }, [activeChatId, bumpChatEpoch, enqueueChatWrite, upsertLocalConversation]);
 
   const runCompletionForChat = useCallback(
     async (conv: ChatConversation, historyUpToUser: ChatMessageRecord[]) => {
@@ -590,7 +644,10 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
       let usageCachedTokens = 0;
       let serverTtftMs: number | null = null;
       let serverDecodeTps: number | null = null;
+      let serverLiveTps: number | null = null;
       let serverPrefillTps: number | null = null;
+      let serverSpecEffTps: number | null = null;
+      let serverSpecAccRate: number | null = null;
       let serverForkKind: string | null = null;
       let finishReason: string | null = null;
       let rawContent = '';
@@ -626,13 +683,17 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
               ? finalPromptToks / (ttftMs / 1000)
               : null;
 
-        const cutoff = now - 500;
+        const cutoff = now - 1000;
         while (windowTicks.length > 1 && windowTicks[0].t < cutoff) windowTicks.shift();
-        let liveTps = avgTps;
-        if (!isNonStream && windowTicks.length >= 2) {
+        let liveTps = serverLiveTps !== null && serverLiveTps > 0 ? serverLiveTps : avgTps;
+        if (
+          (serverLiveTps === null || serverLiveTps <= 0) &&
+          !isNonStream &&
+          windowTicks.length >= 2
+        ) {
           const spanS = (now - windowTicks[0].t) / 1000;
-          if (spanS >= 0.03) {
-            const cnt = windowTicks.reduce((acc, x) => acc + x.n, 0) - windowTicks[0].n;
+          const cnt = windowTicks.reduce((acc, x) => acc + x.n, 0) - windowTicks[0].n;
+          if (spanS >= 0.35 && cnt >= 4) {
             liveTps = cnt / spanS;
           }
         }
@@ -667,8 +728,21 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
             prefix_fork_kind: resolvedForkKind,
             finish_reason: finishReason,
             live_tps: Number((done ? avgTps : liveTps).toFixed(2)),
+            spec_effective_tps: serverSpecEffTps !== null ? Number(serverSpecEffTps.toFixed(2)) : null,
+            spec_acceptance_rate: serverSpecAccRate !== null ? Number(serverSpecAccRate.toFixed(4)) : null,
           },
         };
+      };
+
+      let rafId: number | null = null;
+      let pendingRafFlush = false;
+
+      const cancelPendingRaf = () => {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        pendingRafFlush = false;
       };
 
       const applyAssistantToState = (done: boolean, isNonStream: boolean, forcePersist = false) => {
@@ -678,17 +752,31 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
         const curConv = conversationsRef.current[chatId];
         if (!curConv) return;
         const nextMsgs = curConv.messages.map((m) => (m.id === asstId ? updatedMsg : m));
-        upsertLocalConversation({
-          ...curConv,
-          messages: nextMsgs,
-          updated_at: Date.now() / 1000,
-        });
+        // Skip re-sorting the sidebar summaries list on every streaming frame; update summary on start & completion
+        upsertLocalConversation(
+          {
+            ...curConv,
+            messages: nextMsgs,
+            updated_at: Date.now() / 1000,
+          },
+          !done,
+        );
         const now = performance.now();
         if (forcePersist || done || now - lastPersistAt >= 2500) {
           lastPersistAt = now;
           const persistable: ChatMessageRecord = { ...updatedMsg, streaming: false };
-          void studioApi.upsertChatMessage(chatId, persistable).catch(() => {});
+          void enqueueChatWrite(chatId, myEpoch, () => studioApi.upsertChatMessage(chatId, persistable));
         }
+      };
+
+      const scheduleStreamingUpdate = () => {
+        if (pendingRafFlush || isStale()) return;
+        pendingRafFlush = true;
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          pendingRafFlush = false;
+          applyAssistantToState(false, false, false);
+        });
       };
 
       const ingestTimingsAndUsage = (obj: Record<string, unknown>) => {
@@ -709,11 +797,20 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
                 : 0;
           if (cached > 0) usageCachedTokens = cached;
         }
+        if (typeof obj.live_tps === 'number' && obj.live_tps > 0) {
+          serverLiveTps = obj.live_tps;
+        }
         const timings = obj.timings as Record<string, unknown> | undefined;
         if (timings) {
           if (typeof timings.ttft_ms === 'number' && timings.ttft_ms > 0) serverTtftMs = timings.ttft_ms;
           if (typeof timings.decode_tps === 'number' && timings.decode_tps > 0) serverDecodeTps = timings.decode_tps;
           if (typeof timings.prefill_tps === 'number' && timings.prefill_tps > 0) serverPrefillTps = timings.prefill_tps;
+          if (typeof timings.spec_effective_tps === 'number' && timings.spec_effective_tps > 0) {
+            serverSpecEffTps = timings.spec_effective_tps;
+          }
+          if (typeof timings.spec_acceptance_rate === 'number' && timings.spec_acceptance_rate > 0) {
+            serverSpecAccRate = timings.spec_acceptance_rate;
+          }
           if (typeof timings.prefix_fork_kind === 'string' && timings.prefix_fork_kind) {
             serverForkKind = timings.prefix_fork_kind;
           }
@@ -724,12 +821,17 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
       };
 
       try {
-        const res = await fetch(`${API_BASE}/v1/chat/completions`, {
+        const reqHeaders: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'X-Tendou-Session-Id': `studio-${chatId}`,
+        };
+        const uiToken = getUiToken();
+        if (uiToken) {
+          reqHeaders['X-Tendou-Token'] = uiToken;
+        }
+        const res = await fetch(`${getApiBase()}/v1/chat/completions`, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Tendou-Session-Id': `studio-${chatId}`,
-          },
+          headers: reqHeaders,
           signal: controller.signal,
           body: JSON.stringify({
             model: activeModelId,
@@ -796,12 +898,17 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
             if (rPiece || cPiece) {
               const now = performance.now();
               if (firstTokenAt === null) firstTokenAt = now;
-              const chunkToks = Math.max(1, Math.round((rPiece.length + cPiece.length) / 4));
+              const chunkToks =
+                typeof parsed.n_tokens === 'number' && parsed.n_tokens >= 0
+                  ? parsed.n_tokens
+                  : Math.max(1, Math.round((rPiece.length + cPiece.length) / 4));
               tokCount += chunkToks;
-              windowTicks.push({ t: now, n: chunkToks });
+              if (chunkToks > 0) {
+                windowTicks.push({ t: now, n: chunkToks });
+              }
               if (rPiece) rawReasoning += rPiece;
               if (cPiece) rawContent += cPiece;
-              applyAssistantToState(false, false, false);
+              scheduleStreamingUpdate();
             }
           };
           if (reader) {
@@ -822,9 +929,11 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
               }
             }
           }
+          cancelPendingRaf();
           applyAssistantToState(true, false, true);
         }
       } catch (err) {
+        cancelPendingRaf();
         if ((err as Error).name === 'AbortError') {
           stoppedByUser = true;
         } else {
@@ -832,13 +941,14 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
         }
         applyAssistantToState(true, !conv.params.stream, true);
       } finally {
+        cancelPendingRaf();
         if (controllersRef.current.get(chatId) === controller) {
           controllersRef.current.delete(chatId);
         }
         setStreamingIds(Array.from(controllersRef.current.keys()));
       }
     },
-    [bumpChatEpoch, upsertLocalConversation],
+    [bumpChatEpoch, enqueueChatWrite, upsertLocalConversation],
   );
 
   const sendMessage = useCallback(
@@ -910,22 +1020,30 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
         messages: nextHistory,
         updated_at: Date.now() / 1000,
       };
+      const sendEpoch = bumpChatEpoch(conv.id);
       upsertLocalConversation(updatedConv);
       if (textOverride === undefined) setDraftInput('');
 
       try {
-        try {
-          await studioApi.upsertChatMessage(conv.id, userMsg);
-        } catch {
-          // continue inference even if disk persist transiently fails
+        await enqueueChatWrite(conv.id, sendEpoch, () => studioApi.upsertChatMessage(conv.id, userMsg));
+        if (deletedChatIdsRef.current.has(conv.id) || chatEpochRef.current.get(conv.id) !== sendEpoch) {
+          return;
         }
-        if (deletedChatIdsRef.current.has(conv.id)) return;
         void runCompletionForChat(updatedConv, nextHistory);
       } finally {
         pendingSendChatIdsRef.current.delete(conv.id);
       }
     },
-    [activeChatId, draftInput, draftParams, draftSystemPrompt, runCompletionForChat, upsertLocalConversation],
+    [
+      activeChatId,
+      bumpChatEpoch,
+      draftInput,
+      draftParams,
+      draftSystemPrompt,
+      enqueueChatWrite,
+      runCompletionForChat,
+      upsertLocalConversation,
+    ],
   );
 
   const regenerateLast = useCallback(async () => {
@@ -946,21 +1064,21 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
     if (cutIdx === 0) return;
     pendingSendChatIdsRef.current.add(conv.id);
     try {
-      bumpChatEpoch(conv.id);
+      const regenEpoch = bumpChatEpoch(conv.id);
       const trimmedHistory = conv.messages.slice(0, cutIdx);
       const updatedConv: ChatConversation = { ...conv, messages: trimmedHistory, updated_at: Date.now() / 1000 };
       upsertLocalConversation(updatedConv);
-      try {
-        await studioApi.updateChat(conv.id, { messages: trimmedHistory });
-      } catch {
-        // ignore
+      await enqueueChatWrite(conv.id, regenEpoch, () =>
+        studioApi.updateChat(conv.id, { messages: trimmedHistory }),
+      );
+      if (deletedChatIdsRef.current.has(conv.id) || chatEpochRef.current.get(conv.id) !== regenEpoch) {
+        return;
       }
-      if (deletedChatIdsRef.current.has(conv.id)) return;
       void runCompletionForChat(updatedConv, trimmedHistory);
     } finally {
       pendingSendChatIdsRef.current.delete(conv.id);
     }
-  }, [activeChatId, bumpChatEpoch, runCompletionForChat, upsertLocalConversation]);
+  }, [activeChatId, bumpChatEpoch, enqueueChatWrite, runCompletionForChat, upsertLocalConversation]);
 
   const editAndResend = useCallback(
     async (messageId: string, newContent: string) => {
@@ -979,7 +1097,7 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
       if (idx < 0) return;
       pendingSendChatIdsRef.current.add(conv.id);
       try {
-        bumpChatEpoch(conv.id);
+        const editEpoch = bumpChatEpoch(conv.id);
         const updatedUser: ChatMessageRecord = {
           ...conv.messages[idx],
           content: trimmed,
@@ -993,18 +1111,18 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
           updated_at: Date.now() / 1000,
         };
         upsertLocalConversation(updatedConv);
-        try {
-          await studioApi.updateChat(conv.id, { messages: truncated, title: updatedConv.title });
-        } catch {
-          // ignore
+        await enqueueChatWrite(conv.id, editEpoch, () =>
+          studioApi.updateChat(conv.id, { messages: truncated, title: updatedConv.title }),
+        );
+        if (deletedChatIdsRef.current.has(conv.id) || chatEpochRef.current.get(conv.id) !== editEpoch) {
+          return;
         }
-        if (deletedChatIdsRef.current.has(conv.id)) return;
         void runCompletionForChat(updatedConv, truncated);
       } finally {
         pendingSendChatIdsRef.current.delete(conv.id);
       }
     },
-    [activeChatId, bumpChatEpoch, runCompletionForChat, upsertLocalConversation],
+    [activeChatId, bumpChatEpoch, enqueueChatWrite, runCompletionForChat, upsertLocalConversation],
   );
 
   const exportActiveChat = useCallback(async (): Promise<string | null> => {
@@ -1017,35 +1135,63 @@ export const ChatProvider: React.FC<{ studio: StudioState | null; children: Reac
     }
   }, [activeChatId]);
 
-  const value: ChatContextValue = {
-    summaries,
-    activeChatId,
-    activeChat,
-    activeContextCurve,
-    streamingChatIds: streamingIds,
-    isActiveStreaming: Boolean(activeChatId && streamingIds.includes(activeChatId)),
-    loadingList,
-    loadingChat,
-    draftInput,
-    setDraftInput,
-    draftParams: activeChat ? activeChat.params : draftParams,
-    draftSystemPrompt: activeChat ? activeChat.system_prompt : draftSystemPrompt,
-    setDraftSystemPrompt,
-    updateActiveParams,
-    updateActiveSystemPrompt,
-    refreshChatList,
-    selectChat,
-    startNewChat,
-    renameChat,
-    togglePinChat,
-    deleteChat,
-    clearActiveChat,
-    sendMessage,
-    regenerateLast,
-    editAndResend,
-    stopGeneration,
-    exportActiveChat,
-  };
+  const value = useMemo<ChatContextValue>(
+    () => ({
+      summaries,
+      activeChatId,
+      activeChat,
+      activeContextCurve,
+      streamingChatIds: streamingIds,
+      isActiveStreaming: Boolean(activeChatId && streamingIds.includes(activeChatId)),
+      loadingList,
+      loadingChat,
+      draftInput,
+      setDraftInput,
+      draftParams: activeChat ? activeChat.params : draftParams,
+      draftSystemPrompt: activeChat ? activeChat.system_prompt : draftSystemPrompt,
+      setDraftSystemPrompt,
+      updateActiveParams,
+      updateActiveSystemPrompt,
+      refreshChatList,
+      selectChat,
+      startNewChat,
+      renameChat,
+      togglePinChat,
+      deleteChat,
+      clearActiveChat,
+      sendMessage,
+      regenerateLast,
+      editAndResend,
+      stopGeneration,
+      exportActiveChat,
+    }),
+    [
+      summaries,
+      activeChatId,
+      activeChat,
+      activeContextCurve,
+      streamingIds,
+      loadingList,
+      loadingChat,
+      draftInput,
+      draftParams,
+      draftSystemPrompt,
+      updateActiveParams,
+      updateActiveSystemPrompt,
+      refreshChatList,
+      selectChat,
+      startNewChat,
+      renameChat,
+      togglePinChat,
+      deleteChat,
+      clearActiveChat,
+      sendMessage,
+      regenerateLast,
+      editAndResend,
+      stopGeneration,
+      exportActiveChat,
+    ],
+  );
 
   return <ChatContext.Provider value={value}>{children}</ChatContext.Provider>;
 };

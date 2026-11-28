@@ -4,8 +4,13 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+INSTALL_DEB=0
+if [ "${1:-}" = "--install" ]; then
+    INSTALL_DEB=1
+fi
+
 echo "============================================================================"
-echo "  TENDOU STUDIO v0.16.3 — LINUX TAURI v2 DESKTOP BUILD"
+echo "  TENDOU STUDIO v0.17.1 — LINUX TAURI v2 DESKTOP BUILD"
 echo "============================================================================"
 
 # 1. Verify GTK / WebKit2GTK / AppIndicator system libraries
@@ -35,5 +40,31 @@ else
 fi
 
 echo "[3/3] Build complete!"
-ls -lh desktop/src-tauri/target/release/tendou-studio 2>/dev/null || true
-ls -lh desktop/src-tauri/target/release/bundle/deb/*.deb 2>/dev/null || true
+if [ -f desktop/src-tauri/target/release/tendou-studio ]; then
+    ls -lh desktop/src-tauri/target/release/tendou-studio
+fi
+if compgen -G "desktop/src-tauri/target/release/bundle/deb/*.deb" >/dev/null; then
+    ls -lh desktop/src-tauri/target/release/bundle/deb/*.deb
+fi
+
+if [ "$INSTALL_DEB" -eq 1 ]; then
+    DEB_PKG=""
+    if compgen -G "desktop/src-tauri/target/release/bundle/deb/*_0.17.1_*.deb" >/dev/null; then
+        DEB_PKG="$(ls -t desktop/src-tauri/target/release/bundle/deb/*_0.17.1_*.deb | head -n 1)"
+    elif compgen -G "desktop/src-tauri/target/release/bundle/deb/*.deb" >/dev/null; then
+        DEB_PKG="$(ls -t desktop/src-tauri/target/release/bundle/deb/*.deb | head -n 1)"
+    fi
+    if [ -n "$DEB_PKG" ] && [ -f "$DEB_PKG" ]; then
+        echo "[4/4] Installing $DEB_PKG and refreshing icon cache..."
+        sudo dpkg -i "$DEB_PKG"
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            sudo gtk-update-icon-cache -f -t /usr/share/icons/hicolor || true
+        fi
+        rm -f "$HOME/.cache/icon-cache.kcache"
+        if command -v kbuildsycoca6 >/dev/null 2>&1; then
+            kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+        fi
+    else
+        echo "[WARN] Could not find v0.17.1 .deb package to install."
+    fi
+fi

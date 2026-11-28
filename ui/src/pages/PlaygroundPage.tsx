@@ -192,13 +192,14 @@ function ReasoningAccordion({ thinking, streaming }: { thinking: string; streami
       </button>
       {open && (
         <div
-          className="mt-2 pl-3.5 py-2 text-[12.5px] leading-relaxed whitespace-pre-wrap break-words"
+          className="mt-2 pl-3.5 py-2 max-h-72 overflow-y-auto td-markdown-muted rounded-r-xl"
           style={{
             borderLeft: '2px solid var(--td-border-strong)',
-            color: 'var(--td-ink-2)',
+            background: 'var(--td-surface-2)',
+            paddingRight: '0.75rem',
           }}
         >
-          {thinking}
+          <MarkdownRenderer content={thinking} streaming={streaming} muted />
         </div>
       )}
     </div>
@@ -810,7 +811,7 @@ export const PlaygroundPage: React.FC<PlaygroundPageProps> = ({ studio }) => {
                           color: 'var(--td-ink)',
                         }}
                       >
-                        <TendouMark className="w-6 h-6" />
+                        <TendouMark className="w-6 h-6" decorative />
                       </div>
 
                       <div className="flex-1 min-w-0">
@@ -849,6 +850,12 @@ export const PlaygroundPage: React.FC<PlaygroundPageProps> = ({ studio }) => {
                                 <span>·</span>
                                 <span>
                                   <strong style={{ color: 'var(--td-accent)' }}>{msg.metrics.decode_tps.toFixed(1)}</strong> tok/s
+                                  {typeof msg.metrics.spec_effective_tps === 'number' &&
+                                    msg.metrics.spec_effective_tps > msg.metrics.decode_tps + 0.5 && (
+                                      <span className="ml-1" style={{ color: 'var(--td-green)' }}>
+                                        ({msg.metrics.spec_effective_tps.toFixed(1)} spec)
+                                      </span>
+                                    )}
                                 </span>
                                 <span>·</span>
                                 <span>

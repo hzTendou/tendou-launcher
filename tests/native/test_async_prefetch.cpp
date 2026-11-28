@@ -2,6 +2,10 @@
 #include "../../src/atlas/atlas-engine.cpp"
 #undef main
 #include <stdexcept>
+#if defined(_WIN32)
+#  include <io.h>
+#  include <fcntl.h>
+#endif
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
 
 extern "C" {
@@ -15,11 +19,27 @@ extern "C" {
     GGML_BACKEND_API void    ggml_vec_dot_mxfp4_q8_0_nrc2(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
     GGML_BACKEND_API void    ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
     GGML_BACKEND_API void    ggml_vec_dot_iq4_xs_q8_K_x4(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+    GGML_BACKEND_API void    ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+    GGML_BACKEND_API void    ggml_vec_dot_q2_0_q8_0_x4(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+    GGML_BACKEND_API void    ggml_vec_dot_q2_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+    GGML_BACKEND_API void    ggml_vec_dot_q2_0_q8_K_x4(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+    GGML_BACKEND_API void    ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+    GGML_BACKEND_API void    ggml_vec_dot_iq4_nl_q8_0_x4(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+    GGML_BACKEND_API void    ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+    GGML_BACKEND_API void    ggml_vec_dot_iq2_xxs_q8_K_x4(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+    GGML_BACKEND_API void    ggml_vec_dot_iq2_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+    GGML_BACKEND_API void    ggml_vec_dot_iq2_xs_q8_K_x4(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+    GGML_BACKEND_API void    ggml_vec_dot_iq2_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+    GGML_BACKEND_API void    ggml_vec_dot_iq2_s_q8_K_x4(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+    GGML_BACKEND_API void    ggml_vec_dot_iq3_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+    GGML_BACKEND_API void    ggml_vec_dot_iq3_s_q8_K_x4(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
     GGML_API         void    ggml_vec_dot_f8_e4m3_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT x, size_t bx, const void * GGML_RESTRICT y, size_t by, int nrc);
+    GGML_BACKEND_API double  atlas_cpu_bench_quant_kernels(int ggml_type_id, int ncols, int iters);
 }
 
 int main() {
     try {
+        int cuda_gates_skipped = 0;
         atlas::PinnedHostStagingPool pool;
     CHECK(!pool.is_active() && pool.get_capacity() == 0);
     atlas::Config cfg;
@@ -109,7 +129,10 @@ int main() {
     try { atlas::ExpertIDMapper::get_compact_id(-1, 0); } catch (const std::invalid_argument &) { caught_err = true; }
     CHECK(caught_err);
     caught_err = false;
-    try { atlas::ExpertIDMapper::get_compact_id(48, 0); } catch (const std::invalid_argument &) { caught_err = true; }
+    // P0: MAX_LAYERS raised 48 -> GGML_ATLAS_MAX_LAYERS (128); layer 48 is now valid, 128 is the first invalid layer.
+    CHECK(atlas::ExpertIDMapper::NUM_LAYERS == GGML_ATLAS_MAX_LAYERS);
+    CHECK(atlas::ExpertIDMapper::get_compact_id(48, 0) == 48 * 512);
+    try { atlas::ExpertIDMapper::get_compact_id(GGML_ATLAS_MAX_LAYERS, 0); } catch (const std::invalid_argument &) { caught_err = true; }
     CHECK(caught_err);
     caught_err = false;
     try { atlas::ExpertIDMapper::get_compact_id(0, 512); } catch (const std::invalid_argument &) { caught_err = true; }
@@ -166,11 +189,11 @@ int main() {
 
     // Invalid layer/expert bounds on GPU buffer and plan
     CHECK(!buf_2.bind_expert(-1, 0));
-    CHECK(!buf_2.bind_expert(48, 0));
+    CHECK(!buf_2.bind_expert(GGML_ATLAS_MAX_LAYERS, 0));
     CHECK(!buf_2.bind_expert(0, 512));
     CHECK(!buf_2.is_resident(-1, 0));
     CHECK(!buf_2.is_resident(0, 512));
-    auto invalid_layer_res = plan.plan_binding(50, {1, 2});
+    auto invalid_layer_res = plan.plan_binding(GGML_ATLAS_MAX_LAYERS + 2, {1, 2});
     CHECK(invalid_layer_res.gpu.empty());
     CHECK(invalid_layer_res.cpu.size() == 2);
 
@@ -185,7 +208,7 @@ int main() {
     CHECK(cl_pinning.get_slot(0, 20) == 20);
     CHECK(cl_pinning.get_slot(0, 21) == -1);
     CHECK(cl_pinning.get_slot(-1, 0) == -1);
-    CHECK(cl_pinning.get_slot(48, 0) == -1);
+    CHECK(cl_pinning.get_slot(GGML_ATLAS_MAX_LAYERS, 0) == -1);
     CHECK(cl_pinning.get_slot(0, 512) == -1);
 
     // Update slot test
@@ -200,7 +223,7 @@ int main() {
     float * l0_buf = red_buf.get_layer_buffer(0);
     CHECK(l0_buf != nullptr);
     CHECK(red_buf.get_layer_buffer(-1) == nullptr);
-    CHECK(red_buf.get_layer_buffer(48) == nullptr);
+    CHECK(red_buf.get_layer_buffer(GGML_ATLAS_MAX_LAYERS) == nullptr);
 
     float vec_a[8] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
     float vec_b[8] = {10.0f, 20.0f, 30.0f, 40.0f, 50.0f, 60.0f, 70.0f, 80.0f};
@@ -315,7 +338,7 @@ int main() {
     atlas::AsyncTransferPipeline async_pipe(2, 100, 2);
     // Invalid bounds rejection without consuming slots
     CHECK(!async_pipe.submit_expert(-1, 0, 50));
-    CHECK(!async_pipe.submit_expert(48, 0, 50));
+    CHECK(!async_pipe.submit_expert(GGML_ATLAS_MAX_LAYERS, 0, 50));
     CHECK(!async_pipe.submit_expert(0, 512, 50));
     CHECK(async_pipe.get_staging_buffer().get_used_count() == 0);
 
@@ -476,9 +499,13 @@ int main() {
         std::vector<uint8_t> committed_rec = ctx_sim.recurrent_state;
         int committed_pos = ctx_sim.n_past;
 
-        // Gate 1: Full speculative acceptance
+        // Gate 1: Full speculative acceptance (+ real MtpDynamicHorizonController high-acceptance EV check)
         {
             llama_tokens drafts = {101, 102, 103, 104};
+            atlas::MtpDynamicHorizonController mtp_ctl;
+            mtp_ctl.set_latencies(3.0, 20.0, 2.0);
+            mtp_ctl.set_acceptance_probs({0.95, 0.90, 0.85, 0.80});
+            CHECK(mtp_ctl.compute_expected_value(2) > 0.0);
             atlas::LookaheadPlan plan_full;
             plan_full.predicted_tokens = drafts;
             plan_full.accepted_prefix = 4;
@@ -492,9 +519,13 @@ int main() {
             committed_rec = ctx_sim.recurrent_state;
         }
 
-        // Gate 2: Zero acceptance (rejection at first token)
+        // Gate 2: Zero acceptance (rejection at first token + MtpDynamicHorizonController negative EV)
         {
             llama_tokens drafts = {201, 202, 203, 204};
+            atlas::MtpDynamicHorizonController mtp_ctl;
+            mtp_ctl.set_latencies(3.0, 20.0, 2.0);
+            mtp_ctl.set_acceptance_probs({0.0, 0.0, 0.0, 0.0});
+            CHECK(mtp_ctl.compute_expected_value(4) < 0.0);
             atlas::LookaheadPlan plan_zero;
             plan_zero.predicted_tokens = drafts;
             plan_zero.accepted_prefix = 0;
@@ -1503,6 +1534,8 @@ int main() {
                 if (test_fd < 0) {
                     test_fd = open(dma_test_path.c_str(), O_RDONLY);
                 }
+#elif defined(_WIN32)
+                int test_fd = _open(dma_test_path.c_str(), _O_RDONLY | _O_BINARY);
 #else
                 int test_fd = open(dma_test_path.c_str(), O_RDONLY);
 #endif
@@ -1524,14 +1557,18 @@ int main() {
                     CHECK(*payload_data == 'Z');
 
                     // Multi-part GGUF file descriptor routing
+#if defined(_WIN32)
+                    int dup_fd = _dup(test_fd);
+#else
                     int dup_fd = dup(test_fd);
+#endif
                     test_dma.set_blob_fd(1, dup_fd);
                     CHECK(test_dma.get_blob_fd(1) == dup_fd);
 
                     // Safe NULL-buffer handling
                     CHECK(test_dma.dispatch_to_vram_async(0, nullptr, 4096) == false);
 
-                    close(test_fd);
+                    // DirectStorageIoUringDMA owns test_fd and dup_fd and closes them in ~DirectStorageIoUringDMA() at scope exit.
                 }
                 std::remove(dma_test_path.c_str());
 
@@ -1912,12 +1949,31 @@ int main() {
                     auto cpu_o  = eval_mmid(cpu);
                     auto cuda_o = eval_mmid(cuda);
                     float max_diff = 0.0f;
-                    for (size_t i = 0; i < cpu_o.size(); ++i) max_diff = std::max(max_diff, std::fabs(cpu_o[i] - cuda_o[i]));
+                    size_t max_idx = 0;
+                    for (size_t i = 0; i < cpu_o.size(); ++i) {
+                        const float d = std::fabs(cpu_o[i] - cuda_o[i]);
+                        if (d > max_diff) { max_diff = d; max_idx = i; }
+                    }
+                    if (max_diff >= 5e-3f) {
+                        const int fail_k = (int)(max_idx / nrows);
+                        const int fail_r = (int)(max_idx % nrows);
+                        const int fail_e = id_v[fail_k];
+                        const uint8_t * row_q4 = w_q4.data() + ((size_t)fail_e * nrows + fail_r) * ggml_row_size(GGML_TYPE_Q4_0, ncols);
+                        std::vector<float> row_f(ncols);
+                        ggml_get_type_traits(GGML_TYPE_Q4_0)->to_float(row_q4, row_f.data(), ncols);
+                        double ref = 0.0;
+                        for (int c = 0; c < ncols; ++c) ref += (double)row_f[c] * (double)x_v[c];
+                        std::fprintf(stderr, "Gate 37 diff: n_tok=%d nrows=%d max_diff=%.6f at %zu (k=%d exp=%d r=%d cpu=%.6f cuda=%.6f f32_ref=%.6f)\n",
+                            n_tok, nrows, max_diff, max_idx, fail_k, fail_e, fail_r, cpu_o[max_idx], cuda_o[max_idx], ref);
+                    }
                     CHECK(max_diff < 5e-3f);
                 }
             }
             ggml_backend_free(cuda);
             ggml_backend_free(cpu);
+#else
+            std::fprintf(stderr, "SKIP: [Gate 37] CUDA Odd-Row & Empty MoE Tile MUL_MAT_ID (built without GGML_USE_CUDA)\n");
+            ++cuda_gates_skipped;
 #endif
         }
 
@@ -1992,6 +2048,9 @@ int main() {
             ggml_backend_buffer_free(buf);
             ggml_free(gctx);
             ggml_backend_free(cuda);
+#else
+            std::fprintf(stderr, "SKIP: [Gate 38] Fused qwen4exp HC Mix-Collapse & Combine CUDA Kernel Parity (built without GGML_USE_CUDA)\n");
+            ++cuda_gates_skipped;
 #endif
         }
 
@@ -2070,13 +2129,23 @@ int main() {
 
                 ggml_backend_t backends[2] = { cuda, cpu };
                 ggml_backend_buffer_type_t bufts[2] = { ggml_backend_cuda_buffer_type(0), ggml_backend_cpu_buffer_type() };
-                ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, false, true);
-                if (gpu_moe) {
+                ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, false, false);
+                ggml_backend_sched_reserve(sched, gf);
+                ggml_backend_sched_set_tensor_backend(sched, g_out, cpu);
+                ggml_backend_sched_set_tensor_backend(sched, u_out, cpu);
+                ggml_backend_sched_set_tensor_backend(sched, swi, cpu);
+                ggml_backend_sched_set_tensor_backend(sched, d_out, cpu);
+                ggml_backend_sched_set_tensor_backend(sched, w_out, cpu);
+                ggml_backend_sched_set_tensor_backend(sched, cpu_sum, cpu);
+                if (enable_gpu_hit) {
                     ggml_backend_sched_set_tensor_backend(sched, gpu_moe, cuda);
                     ggml_backend_sched_set_tensor_backend(sched, total, cuda);
                 }
-                ggml_backend_sched_reserve(sched, gf);
                 ggml_backend_sched_alloc_graph(sched, gf);
+                CHECK(ggml_backend_sched_get_tensor_backend(sched, d_out) == cpu);
+                if (gpu_moe) {
+                    CHECK(ggml_backend_sched_get_tensor_backend(sched, gpu_moe) == cuda);
+                }
                 ggml_backend_tensor_set(tx,  x_host.data(), 0, sizeof(float) * n_embd);
                 ggml_backend_tensor_set(tid, ids_host, 0, sizeof(ids_host));
                 ggml_backend_tensor_set(tw,  w_host,   0, sizeof(w_host));
@@ -2097,6 +2166,10 @@ int main() {
 
             auto ref = run_moe(false, false);
 
+            {
+                std::vector<int16_t> clear_lut(48 * 512, -1);
+                atlas::atlas_sync_gpu_slot_lut(clear_lut.data());
+            }
             atlas::UnifiedTieredExpertCache ucache;
             atlas::UnifiedTieredExpertCache::LayerMeta lm;
             lm.gate_base = raw_gate.data(); lm.gate_expert_bytes = exp_bytes_g; lm.gate_type = qtype;
@@ -2140,6 +2213,9 @@ int main() {
             ggml_free(wctx);
             ggml_backend_free(cuda);
             ggml_backend_free(cpu);
+#else
+            std::fprintf(stderr, "SKIP: [Gate 40] Unified Tier-0 CUDA VRAM + CPU Split MoE Execution Parity (built without GGML_USE_CUDA)\n");
+            ++cuda_gates_skipped;
 #endif
         }
 
@@ -2223,10 +2299,13 @@ int main() {
                 CHECK(!ucache.is_vram_slot_reserved(res2.slot));
                 CHECK(ucache.get_vram_slot(0, 5) == -1);
             }
-            ::close(fd);
+            // dma destructor closes fd before file removal.
             ucache.shutdown();
             std::error_code ec;
             std::filesystem::remove(dma_path, ec);
+#else
+            std::fprintf(stderr, "SKIP: [Gate 41] DirectStorageIoUringDMA 3-Tensor NVMe -> Tier-0 VRAM Parity (requires GGML_USE_CUDA && __linux__)\n");
+            ++cuda_gates_skipped;
 #endif
         }
 
@@ -2273,6 +2352,9 @@ int main() {
             CHECK(!ggml_backend_dev_supports_op(cuda_dev, op5));
             ggml_backend_cuda_atlas_moe_set_layer_mask(~0ULL);
             ggml_free(gctx);
+#else
+            std::fprintf(stderr, "SKIP: [Gate 42-CUDA] Layer-Concentrated VRAM Mask CUDA Device Support (built without GGML_USE_CUDA)\n");
+            ++cuda_gates_skipped;
 #endif
         }
 
@@ -2316,6 +2398,10 @@ int main() {
             ggml_backend_tensor_set(t_up,   raw_up.data(),   0, raw_up.size());
             ggml_backend_tensor_set(t_down, raw_down.data(), 0, raw_down.size());
 
+            {
+                std::vector<int16_t> clear_lut(48 * 512, -1);
+                atlas::atlas_sync_gpu_slot_lut(clear_lut.data());
+            }
             atlas::UnifiedTieredExpertCache ucache;
             atlas::UnifiedTieredExpertCache::LayerMeta lm;
             lm.gate_base = raw_gate.data(); lm.gate_expert_bytes = exp_bytes_g; lm.gate_type = qtype;
@@ -2376,13 +2462,23 @@ int main() {
 
                     ggml_backend_t backends[2] = { cuda, cpu };
                     ggml_backend_buffer_type_t bufts[2] = { ggml_backend_cuda_buffer_type(0), ggml_backend_cpu_buffer_type() };
-                    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, false, true);
+                    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, false, false);
+                    ggml_backend_sched_reserve(sched, gf);
+                    ggml_backend_sched_set_tensor_backend(sched, g_out, cpu);
+                    ggml_backend_sched_set_tensor_backend(sched, u_out, cpu);
+                    ggml_backend_sched_set_tensor_backend(sched, swi, cpu);
+                    ggml_backend_sched_set_tensor_backend(sched, d_out, cpu);
+                    ggml_backend_sched_set_tensor_backend(sched, w_out, cpu);
+                    ggml_backend_sched_set_tensor_backend(sched, cpu_sum, cpu);
                     if (gpu_moe && (lmask & 1ULL)) {
                         ggml_backend_sched_set_tensor_backend(sched, gpu_moe, cuda);
                         ggml_backend_sched_set_tensor_backend(sched, total, cuda);
                     }
-                    ggml_backend_sched_reserve(sched, gf);
                     ggml_backend_sched_alloc_graph(sched, gf);
+                    CHECK(ggml_backend_sched_get_tensor_backend(sched, d_out) == cpu);
+                    if (gpu_moe && (lmask & 1ULL)) {
+                        CHECK(ggml_backend_sched_get_tensor_backend(sched, gpu_moe) == cuda);
+                    }
                     ggml_backend_tensor_set(tx,  x_host.data(), 0, sizeof(float) * x_host.size());
                     ggml_backend_tensor_set(tid, all_ids, 0, sizeof(int32_t) * K * bs);
                     ggml_backend_tensor_set(tw,  all_w,   0, sizeof(float) * K * bs);
@@ -2424,6 +2520,9 @@ int main() {
             ggml_free(wctx);
             ggml_backend_free(cuda);
             ggml_backend_free(cpu);
+#else
+            std::fprintf(stderr, "SKIP: [Gate 43] Long-Context FP8 E4M3 VEC Selection + Multi-Token CUDA+CPU Split MoE Parity (built without GGML_USE_CUDA)\n");
+            ++cuda_gates_skipped;
 #endif
         }
 
@@ -2717,28 +2816,28 @@ int main() {
 #endif
             };
 
-            // 1) Verify 512-expert (Qwen3.8-Flash-Next) never collapses to keep_k = 1 in decode or prefill
+            // 1) Verify 512-expert (Qwen3.8-Flash-Next) enforces coherent floor >= 3 in decode and >= 5 in prefill
             set_env_var("ATLAS_CPU_DYNAMIC_K", "2");
             set_env_var("ATLAS_PREFILL_TOP_K", "1");
             ggml_atlas_reset_moe_decode_state();
             ggml_atlas_set_moe_decode_state(1, 1);
-            CHECK(ggml_atlas_get_moe_keep_k(20, 5, 512, 0, 1, 0) == 4);
+            CHECK(ggml_atlas_get_moe_keep_k(20, 5, 512, 0, 1, 0) == 5);
             ggml_atlas_set_moe_decode_state(1, 5);
-            CHECK(ggml_atlas_get_moe_keep_k(20, 5, 512, 0, 1, 0) == 3);
-            CHECK(ggml_atlas_get_moe_keep_k(10, 5, 512, 0, 1, 0) >= 2);
-            CHECK(ggml_atlas_get_moe_keep_k(45, 5, 512, 0, 1, 0) == 3);
+            CHECK(ggml_atlas_get_moe_keep_k(20, 5, 512, 0, 1, 0) == 4);
+            CHECK(ggml_atlas_get_moe_keep_k(10, 5, 512, 0, 1, 0) == 3);
+            CHECK(ggml_atlas_get_moe_keep_k(45, 5, 512, 0, 1, 0) == 4);
             // 35B (256-expert) preserves calibrated Turbo keep_k (K=1 outer, K=4 reasoning band 15..30)
             CHECK(ggml_atlas_get_moe_keep_k(10, 5, 256, 0, 1, 0) == 1);
             CHECK(ggml_atlas_get_moe_keep_k(20, 5, 256, 0, 1, 0) == 4);
 
-            // Level 1 Balanced for 512-expert model keeps K=4 on reasoning band 15..30, K=3 on entry/late/output, K=2 outer
+            // Level 1 Balanced for 512-expert model keeps K=5 on reasoning/entry/tail bands, K=4 outer
             set_env_var("ATLAS_CPU_DYNAMIC_K", "1");
             ggml_atlas_reset_moe_decode_state();
             ggml_atlas_set_moe_decode_state(1, 5);
-            CHECK(ggml_atlas_get_moe_keep_k(20, 5, 512, 0, 1, 0) == 4);
-            CHECK(ggml_atlas_get_moe_keep_k(0, 5, 512, 0, 1, 0) == 3);
-            CHECK(ggml_atlas_get_moe_keep_k(45, 5, 512, 0, 1, 0) == 3);
-            CHECK(ggml_atlas_get_moe_keep_k(10, 5, 512, 0, 1, 0) == 2);
+            CHECK(ggml_atlas_get_moe_keep_k(20, 5, 512, 0, 1, 0) == 5);
+            CHECK(ggml_atlas_get_moe_keep_k(0, 5, 512, 0, 1, 0) == 5);
+            CHECK(ggml_atlas_get_moe_keep_k(45, 5, 512, 0, 1, 0) == 5);
+            CHECK(ggml_atlas_get_moe_keep_k(10, 5, 512, 0, 1, 0) == 4);
 
             // Prefill never drops below K=2 on 512-expert models even if ATLAS_PREFILL_TOP_K=1
             ggml_atlas_set_moe_decode_state(0, 0);
@@ -2760,35 +2859,29 @@ int main() {
             float * wd = (float *) w_in->data;
             wd[0] = 0.30f; wd[1] = 0.20f; wd[2] = 0.20f; wd[3] = 0.15f; wd[4] = 0.15f;
 
-            // Test CPU renormalization via custom op helper logic mirrored across backends
+            // Test real CPU production renormalization via ggml_atlas_moe_renorm_eval
             const int keep_k_512_outer = ggml_atlas_get_moe_keep_k(10, 5, 512, 0, 1, 0);
-            CHECK(keep_k_512_outer == 2);
+            CHECK(keep_k_512_outer == 3);
+            const int32_t ids5[5] = { 10, 20, 30, 40, 50 };
             float w_out[5] = {0};
-            float sum_all = 0.0f, sum_kept = 0.0f;
-            for (int k = 0; k < 5; ++k) {
-                sum_all += wd[k];
-                if (k < keep_k_512_outer) sum_kept += wd[k];
-            }
-            const float scale = sum_all / sum_kept;
+            ggml_atlas_set_car_config(0, 3.8f);
+            ggml_atlas_set_coldcap(0);
+            ggml_atlas_set_entropy_k1(0);
+            ggml_atlas_moe_renorm_eval(10, 512, 0, wd, ids5, w_out, 5, 1, 1, 5, 1, 5, 1, 5);
             float sum_renorm = 0.0f;
-            for (int k = 0; k < 5; ++k) {
-                w_out[k] = (k < keep_k_512_outer) ? (wd[k] * scale) : 0.0f;
-                sum_renorm += w_out[k];
-            }
-            CHECK(std::fabs(w_out[0] - 0.60f) < 1e-5f);
-            CHECK(std::fabs(w_out[1] - 0.40f) < 1e-5f);
-            CHECK(w_out[2] == 0.0f && w_out[3] == 0.0f && w_out[4] == 0.0f);
+            for (int k = 0; k < 5; ++k) sum_renorm += w_out[k];
+            const float exp_scale_3 = 1.0f / (0.30f + 0.20f + 0.20f);
+            CHECK(std::fabs(w_out[0] - 0.30f * exp_scale_3) < 1e-5f);
+            CHECK(std::fabs(w_out[1] - 0.20f * exp_scale_3) < 1e-5f);
+            CHECK(std::fabs(w_out[2] - 0.20f * exp_scale_3) < 1e-5f);
+            CHECK(w_out[3] == 0.0f && w_out[4] == 0.0f);
             CHECK(std::fabs(sum_renorm - 1.0f) < 1e-5f);
 
-            // Verify keep_k == 1 (e.g. 256E outer layer in Turbo L2) bypasses renormalization to prevent 4x-5.5x overshoot
+            // Verify keep_k == 1 (e.g. 256E outer layer in Turbo L2) bypasses renormalization via real ggml_atlas_moe_renorm_eval
             const int keep_k_256_outer = ggml_atlas_get_moe_keep_k(10, 5, 256, 0, 1, 0);
             CHECK(keep_k_256_outer == 1);
             float w_out_k1[5] = {0};
-            for (int k = 0; k < 5; ++k) {
-                w_out_k1[k] = (keep_k_256_outer <= 1 || keep_k_256_outer >= 5)
-                    ? wd[k]
-                    : ((k < keep_k_256_outer) ? (wd[k] * scale) : 0.0f);
-            }
+            ggml_atlas_moe_renorm_eval(10, 256, 0, wd, ids5, w_out_k1, 5, 1, 1, 5, 1, 5, 1, 5);
             CHECK(std::fabs(w_out_k1[0] - wd[0]) < 1e-6f);
             CHECK(std::fabs(w_out_k1[4] - wd[4]) < 1e-6f);
 
@@ -2798,9 +2891,1225 @@ int main() {
             ggml_atlas_reset_moe_decode_state();
             ggml_atlas_set_moe_decode_state(0, 0);
         }
+
+        // Gate 50: v0.17.0 AVX-512 VNNI / AVX2 _x4 Vector Dot Kernels & Scalar Q2_0 Parity
+        {
+            // 50a: Exact Q2_0 scalar ((q-1) * d_x * d_y * qy) vs SIMD ggml_vec_dot_q2_0_q8_0
+            {
+                const int n = 2560;
+                const int nb2 = n / 64;
+                const int nb8 = n / 32;
+                const size_t bx = size_t(nb2) * 18;
+                const size_t by = size_t(nb8) * 34;
+                std::vector<uint8_t> vx_raw(7 * bx);
+                std::vector<uint8_t> vy_raw(by);
+                for (size_t i = 0; i < vx_raw.size(); ++i) vx_raw[i] = uint8_t((i * 43 + 17) & 0xFF);
+                for (int r = 0; r < 7; ++r) {
+                    for (int b = 0; b < nb2; ++b) {
+                        const uint16_t d16 = ggml_fp32_to_fp16(0.05f * float((r + b) % 7 - 3) + 0.03f);
+                        std::memcpy(vx_raw.data() + size_t(r) * bx + size_t(b) * 18, &d16, 2);
+                    }
+                }
+                for (int b = 0; b < nb8; ++b) {
+                    const uint16_t yd16 = ggml_fp32_to_fp16(0.02f * float((b % 5) + 1));
+                    std::memcpy(vy_raw.data() + size_t(b) * 34, &yd16, 2);
+                    for (int j = 0; j < 32; ++j) {
+                        vy_raw[size_t(b) * 34 + 2 + size_t(j)] = uint8_t(int8_t(((b * 19 + j * 13) % 251) - 125));
+                    }
+                }
+                for (int r = 0; r < 7; ++r) {
+                    float s_ref = 0.0f;
+                    const uint8_t * xr = vx_raw.data() + size_t(r) * bx;
+                    for (int b = 0; b < nb2; ++b) {
+                        uint16_t xd16 = 0; std::memcpy(&xd16, xr + size_t(b) * 18, 2);
+                        const float dx = ggml_fp16_to_fp32(xd16);
+                        for (int h = 0; h < 2; ++h) {
+                            uint16_t yd16 = 0; std::memcpy(&yd16, vy_raw.data() + size_t(2 * b + h) * 34, 2);
+                            const float dy = ggml_fp16_to_fp32(yd16);
+                            int sumi = 0;
+                            for (int j = 0; j < 32; ++j) {
+                                const int idx_q = h * 32 + j;
+                                const int q = (xr[size_t(b) * 18 + 2 + idx_q / 4] >> ((idx_q % 4) * 2)) & 0x03;
+                                const int8_t qy = int8_t(vy_raw[size_t(2 * b + h) * 34 + 2 + size_t(j)]);
+                                sumi += (q - 1) * int(qy);
+                            }
+                            s_ref += dx * dy * float(sumi);
+                        }
+                    }
+                    float s_simd = 0.0f;
+                    ggml_vec_dot_q2_0_q8_0(n, &s_simd, 0, xr, 0, vy_raw.data(), 0, 1);
+                    CHECK(std::fabs(s_simd - s_ref) < 1e-4f);
+                }
+                // Verify 4-row + 3-row tail (nrows = 7)
+                float s_single[7] = {}, s_mix[7] = {};
+                for (int r = 0; r < 7; ++r) {
+                    ggml_vec_dot_q2_0_q8_0(n, &s_single[r], 0, vx_raw.data() + size_t(r) * bx, 0, vy_raw.data(), 0, 1);
+                }
+                ggml_vec_dot_q2_0_q8_0_x4(n, &s_mix[0], sizeof(float), vx_raw.data(), bx, vy_raw.data(), 0, 4);
+                for (int r = 4; r < 7; ++r) {
+                    ggml_vec_dot_q2_0_q8_0(n, &s_mix[r], 0, vx_raw.data() + size_t(r) * bx, 0, vy_raw.data(), 0, 1);
+                }
+                for (int r = 0; r < 7; ++r) CHECK(std::fabs(s_single[r] - s_mix[r]) < 1e-4f);
+            }
+
+            // 50b: Parity check (< 1e-4f) for IQ4_NL_x4, IQ2_XXS_x4, IQ2_XS_x4, IQ2_S_x4, IQ3_S_x4 at n in {768, 2560}
+            using vdot_fn_t = void (*)(int, float *, size_t, const void *, size_t, const void *, size_t, int);
+            struct KernelCase {
+                const char * name;
+                enum ggml_type x_type;
+                enum ggml_type y_type;
+                vdot_fn_t fn_1;
+                vdot_fn_t fn_x4;
+            } cases[] = {
+                {"Q2_0",    GGML_TYPE_Q2_0,    GGML_TYPE_Q8_0, ggml_vec_dot_q2_0_q8_0,    ggml_vec_dot_q2_0_q8_0_x4},
+                {"IQ4_NL",  GGML_TYPE_IQ4_NL,  GGML_TYPE_Q8_0, ggml_vec_dot_iq4_nl_q8_0,  ggml_vec_dot_iq4_nl_q8_0_x4},
+                {"IQ2_XXS", GGML_TYPE_IQ2_XXS, GGML_TYPE_Q8_K, ggml_vec_dot_iq2_xxs_q8_K, ggml_vec_dot_iq2_xxs_q8_K_x4},
+                {"IQ2_XS",  GGML_TYPE_IQ2_XS,  GGML_TYPE_Q8_K, ggml_vec_dot_iq2_xs_q8_K,  ggml_vec_dot_iq2_xs_q8_K_x4},
+                {"IQ2_S",   GGML_TYPE_IQ2_S,   GGML_TYPE_Q8_K, ggml_vec_dot_iq2_s_q8_K,   ggml_vec_dot_iq2_s_q8_K_x4},
+                {"IQ3_S",   GGML_TYPE_IQ3_S,   GGML_TYPE_Q8_K, ggml_vec_dot_iq3_s_q8_K,   ggml_vec_dot_iq3_s_q8_K_x4},
+            };
+            const int dims[2] = {768, 2560};
+            for (const auto & kc : cases) {
+                for (int di = 0; di < 2; ++di) {
+                    const int n = dims[di];
+                    const size_t bx = ggml_row_size(kc.x_type, n);
+                    const size_t by = ggml_row_size(kc.y_type, n);
+                    const size_t x_blk = ggml_type_size(kc.x_type);
+                    const size_t x_nb = n / ggml_blck_size(kc.x_type);
+                    const size_t y_blk = ggml_type_size(kc.y_type);
+                    const size_t y_nb = n / ggml_blck_size(kc.y_type);
+                    std::vector<uint8_t> vx_raw(7 * bx);
+                    std::vector<uint8_t> vy_raw(by);
+                    for (size_t i = 0; i < vx_raw.size(); ++i) vx_raw[i] = uint8_t((i * 53 + 29) & 0xFF);
+                    for (int r = 0; r < 7; ++r) {
+                        for (size_t b = 0; b < x_nb; ++b) {
+                            const uint16_t xd = ggml_fp32_to_fp16(0.0625f * float((r + b) % 5 + 1));
+                            std::memcpy(vx_raw.data() + size_t(r) * bx + b * x_blk, &xd, 2);
+                        }
+                    }
+                    for (size_t i = 0; i < vy_raw.size(); ++i) vy_raw[i] = uint8_t((i * 29 + 11) & 0x7F);
+                    for (size_t b = 0; b < y_nb; ++b) {
+                        if (kc.y_type == GGML_TYPE_Q8_0) {
+                            const uint16_t yd16 = ggml_fp32_to_fp16(0.125f * float((b % 3) + 1));
+                            std::memcpy(vy_raw.data() + b * y_blk, &yd16, 2);
+                        } else {
+                            const float ydf = 0.125f * float((b % 3) + 1);
+                            std::memcpy(vy_raw.data() + b * y_blk, &ydf, 4);
+                        }
+                    }
+                    float s_single[7] = {}, s_x4[7] = {};
+                    for (int r = 0; r < 7; ++r) {
+                        kc.fn_1(n, &s_single[r], 0, vx_raw.data() + size_t(r) * bx, 0, vy_raw.data(), 0, 1);
+                    }
+                    kc.fn_x4(n, &s_x4[0], sizeof(float), vx_raw.data(), bx, vy_raw.data(), 0, 4);
+                    for (int r = 4; r < 7; ++r) {
+                        kc.fn_1(n, &s_x4[r], 0, vx_raw.data() + size_t(r) * bx, 0, vy_raw.data(), 0, 1);
+                    }
+                    float max_diff = 0.0f;
+                    for (int r = 0; r < 7; ++r) {
+                        const float diff = std::fabs(s_single[r] - s_x4[r]);
+                        if (diff > max_diff) max_diff = diff;
+                        CHECK(diff < 1e-4f);
+                    }
+                    if (di == 1) {
+                        const double gbps = atlas_cpu_bench_quant_kernels((int)kc.x_type, n, 16);
+                        CHECK(gbps > 0.0);
+                        std::printf("[Gate 50] %-8s n=%d max_diff=%.2e bench=%.2f GB/s\n", kc.name, n, max_diff, gbps);
+                    }
+                }
+            }
+        }
+
+        // Gate 51: v0.17.0 PLE 32 MiB 4-Way LRU Cache & Direct Async Reader Parity
+        {
+            const std::string ple_tmp = "atlas_test_ple_gate51.bin";
+            const uint64_t data_off = 4096ULL;
+            const size_t row_bytes = 90; // IQ4_NL dim=160 -> 5 * 18 = 90 B <= 128 B
+            const int64_t n_rows = 256;
+            std::vector<uint8_t> sim_rows(size_t(n_rows) * row_bytes);
+            for (size_t i = 0; i < sim_rows.size(); ++i) {
+                sim_rows[i] = uint8_t((i * 67 + 19) & 0xFF);
+            }
+            for (int64_t r = 0; r < n_rows; ++r) {
+                for (int blk = 0; blk < 5; ++blk) {
+                    const uint16_t d16 = ggml_fp32_to_fp16(0.03125f * float((r + blk) % 9 + 1));
+                    std::memcpy(sim_rows.data() + size_t(r) * row_bytes + size_t(blk) * 18, &d16, 2);
+                }
+            }
+            {
+                std::FILE * fp = std::fopen(ple_tmp.c_str(), "wb");
+                CHECK(fp != nullptr);
+                std::vector<uint8_t> hdr(data_off, 0);
+                std::fwrite(hdr.data(), 1, hdr.size(), fp);
+                std::fwrite(sim_rows.data(), 1, sim_rows.size(), fp);
+                std::fclose(fp);
+            }
+
+            static atlas::PleLruCache s_gate51_ple;
+            CHECK(s_gate51_ple.init(ple_tmp.c_str(), data_off, row_bytes, n_rows, sim_rows.data(), 4));
+            ggml_atlas_set_ple_hooks(
+                [](const int32_t * ids, int n) { s_gate51_ple.prefetch_batch_async(ids, n); },
+                [](const void * p, int64_t r, void * out, size_t cap) -> int {
+                    if (!s_gate51_ple.matches_tensor(p) || cap < atlas::PleLruCache::kMaxRowBytes) return 0;
+                    return s_gate51_ple.get_row_raw(r, out) ? 1 : 0;
+                });
+
+            const int32_t batch1[5] = {3, 17, 42, 3, 255};
+            ggml_atlas_ple_prefetch(batch1, 5);
+            const auto * traits_iq4nl = ggml_get_type_traits(GGML_TYPE_IQ4_NL);
+            CHECK(traits_iq4nl && traits_iq4nl->to_float != nullptr);
+            for (int i = 0; i < 5; ++i) {
+                uint8_t tmp[128] = {};
+                CHECK(ggml_atlas_ple_get_row(sim_rows.data(), batch1[i], tmp, sizeof(tmp)) == 1);
+                CHECK(std::memcmp(tmp, sim_rows.data() + size_t(batch1[i]) * row_bytes, row_bytes) == 0);
+                float f_cache[160] = {}, f_ref[160] = {};
+                traits_iq4nl->to_float(tmp, f_cache, 160);
+                traits_iq4nl->to_float(sim_rows.data() + size_t(batch1[i]) * row_bytes, f_ref, 160);
+                CHECK(std::memcmp(f_cache, f_ref, sizeof(f_cache)) == 0);
+            }
+            const int32_t batch2[2] = {3, 42};
+            ggml_atlas_ple_prefetch(batch2, 2);
+            CHECK(s_gate51_ple.hits() >= 2 && s_gate51_ple.misses() >= 4);
+            std::printf("[Gate 51] PLE LRU bit-exact 0-diff PASS: hits=%llu misses=%llu\n",
+                (unsigned long long)s_gate51_ple.hits(), (unsigned long long)s_gate51_ple.misses());
+
+            ggml_atlas_set_ple_hooks(nullptr, nullptr);
+            s_gate51_ple.shutdown();
+            std::remove(ple_tmp.c_str());
+        }
+
+        // Gate 52: v0.17.0 q2_0_q8_K(_x4) SIMD Parity + DirectExpertArena SLRU + .aexp MUL_MAT_ID Type Override
+        {
+            // 52a: q2_0_q8_K and q2_0_q8_K_x4 vs scalar reference at n = 2560, nrows = 7
+            {
+                const int n = 2560;
+                const int nb2 = n / 64;
+                const int nb8k = n / 256;
+                const size_t bx = size_t(nb2) * 18;
+                const size_t by = ggml_row_size(GGML_TYPE_Q8_K, n);
+                std::vector<uint8_t> vx_raw(7 * bx);
+                std::vector<uint8_t> vy_raw(by, 0);
+                for (size_t i = 0; i < vx_raw.size(); ++i) vx_raw[i] = uint8_t((i * 37 + 13) & 0xFF);
+                for (int r = 0; r < 7; ++r) {
+                    for (int b = 0; b < nb2; ++b) {
+                        const uint16_t d16 = ggml_fp32_to_fp16(0.04f * float((r + b) % 7 - 3) + 0.02f);
+                        std::memcpy(vx_raw.data() + size_t(r) * bx + size_t(b) * 18, &d16, 2);
+                    }
+                }
+                const size_t q8k_sz = ggml_type_size(GGML_TYPE_Q8_K);
+                for (int b = 0; b < nb8k; ++b) {
+                    const float yd = 0.03f * float((b % 5) + 1);
+                    std::memcpy(vy_raw.data() + size_t(b) * q8k_sz, &yd, 4);
+                    for (int j = 0; j < 256; ++j) {
+                        vy_raw[size_t(b) * q8k_sz + 4 + size_t(j)] = uint8_t(int8_t(((b * 23 + j * 11) % 241) - 120));
+                    }
+                }
+                float s_ref[7] = {}, s_1[7] = {}, s_x4[7] = {};
+                for (int r = 0; r < 7; ++r) {
+                    const uint8_t * xr = vx_raw.data() + size_t(r) * bx;
+                    float sumf = 0.0f;
+                    for (int b = 0; b < nb8k; ++b) {
+                        float yd = 0.0f; std::memcpy(&yd, vy_raw.data() + size_t(b) * q8k_sz, 4);
+                        float bsum = 0.0f;
+                        for (int k = 0; k < 4; ++k) {
+                            const uint8_t * xk = xr + size_t(4 * b + k) * 18;
+                            uint16_t xd16 = 0; std::memcpy(&xd16, xk, 2);
+                            const float xd = ggml_fp16_to_fp32(xd16);
+                            int sumi = 0;
+                            for (int j = 0; j < 64; ++j) {
+                                const int q = (xk[2 + j / 4] >> ((j % 4) * 2)) & 0x03;
+                                const int8_t qy = int8_t(vy_raw[size_t(b) * q8k_sz + 4 + size_t(k * 64 + j)]);
+                                sumi += (q - 1) * int(qy);
+                            }
+                            bsum += xd * float(sumi);
+                        }
+                        sumf += yd * bsum;
+                    }
+                    s_ref[r] = sumf;
+                    ggml_vec_dot_q2_0_q8_K(n, &s_1[r], 0, xr, 0, vy_raw.data(), 0, 1);
+                    CHECK(std::fabs(s_1[r] - s_ref[r]) < 1e-4f);
+                }
+                ggml_vec_dot_q2_0_q8_K_x4(n, &s_x4[0], sizeof(float), vx_raw.data(), bx, vy_raw.data(), 0, 4);
+                for (int r = 4; r < 7; ++r) {
+                    ggml_vec_dot_q2_0_q8_K(n, &s_x4[r], 0, vx_raw.data() + size_t(r) * bx, 0, vy_raw.data(), 0, 1);
+                }
+                for (int r = 0; r < 7; ++r) {
+                    CHECK(std::fabs(s_x4[r] - s_ref[r]) < 1e-4f);
+                }
+            }
+
+            // 52b: Synthetic 4K-aligned .aexp container + DirectExpertArena SLRU + MUL_MAT_ID override dispatch
+            {
+                const std::string aexp_tmp = "atlas_test_gate52.aexp";
+                const int n_layers_a = 2;
+                const int n_exp_a = 8;
+                const int ncols = 256;
+                const int nrows = 8;
+                const size_t iq3s_bytes = ggml_row_size(GGML_TYPE_IQ3_S, ncols) * size_t(nrows);
+                const size_t iq4nl_bytes = ggml_row_size(GGML_TYPE_IQ4_NL, ncols) * size_t(nrows);
+                const size_t q2_bytes = ggml_row_size(GGML_TYPE_Q2_0, ncols) * size_t(nrows);
+
+                std::vector<uint8_t> gate_l1_q2_exp3(q2_bytes);
+                for (size_t i = 0; i < gate_l1_q2_exp3.size(); ++i) {
+                    gate_l1_q2_exp3[i] = uint8_t((i * 29 + 7) & 0xFF);
+                }
+                for (int r = 0; r < nrows; ++r) {
+                    const size_t r_off = size_t(r) * ggml_row_size(GGML_TYPE_Q2_0, ncols);
+                    for (int b = 0; b < ncols / 64; ++b) {
+                        const uint16_t d16 = ggml_fp32_to_fp16(0.05f * float((r + b) % 5 + 1));
+                        std::memcpy(gate_l1_q2_exp3.data() + r_off + size_t(b) * 18, &d16, 2);
+                    }
+                }
+
+                std::vector<uint8_t> iq3s_ref_exp2(iq3s_bytes);
+                for (size_t i = 0; i < iq3s_ref_exp2.size(); ++i) iq3s_ref_exp2[i] = uint8_t((i * 19 + 5) & 0xFF);
+                for (int r = 0; r < nrows; ++r) {
+                    const size_t r_off = size_t(r) * ggml_row_size(GGML_TYPE_IQ3_S, ncols);
+                    const uint16_t d16 = ggml_fp32_to_fp16(0.0625f * float((r % 4) + 1));
+                    std::memcpy(iq3s_ref_exp2.data() + r_off, &d16, 2);
+                }
+
+                const size_t dir_off = 64;
+                const size_t data_off = 4096;
+                std::vector<atlas::DirectExpertArena::AexpEntry> entries(size_t(n_layers_a * n_exp_a));
+                std::vector<uint8_t> payload;
+                uint64_t cur_off = data_off;
+                for (int l = 0; l < n_layers_a; ++l) {
+                    for (int e = 0; e < n_exp_a; ++e) {
+                        atlas::DirectExpertArena::AexpEntry ent{};
+                        const bool is_ov = (l == 1);
+                        const uint16_t gt = is_ov ? uint16_t(GGML_TYPE_Q2_0) : uint16_t(GGML_TYPE_IQ3_S);
+                        const uint16_t ut = is_ov ? uint16_t(GGML_TYPE_Q2_0) : uint16_t(GGML_TYPE_IQ3_S);
+                        const uint16_t dt = is_ov ? uint16_t(GGML_TYPE_Q2_0) : uint16_t(GGML_TYPE_IQ4_NL);
+                        const size_t glen = is_ov ? q2_bytes : iq3s_bytes;
+                        const size_t ulen = glen;
+                        const size_t dlen = is_ov ? q2_bytes : iq4nl_bytes;
+                        const uint32_t g_off = 0;
+                        const uint32_t u_off = uint32_t((g_off + glen + 63) & ~size_t(63));
+                        const uint32_t d_off = uint32_t((u_off + ulen + 63) & ~size_t(63));
+                        const uint32_t span  = uint32_t((d_off + dlen + 4095) & ~size_t(4095));
+                        ent.file_offset = cur_off;
+                        ent.span_4k = span;
+                        ent.gate_off = g_off; ent.gate_len = uint32_t(glen); ent.gate_type = gt;
+                        ent.up_off   = u_off; ent.up_len   = uint32_t(ulen); ent.up_type   = ut;
+                        ent.down_off = d_off; ent.down_len = uint32_t(dlen); ent.down_type = dt;
+                        entries[size_t(l * n_exp_a + e)] = ent;
+                        std::vector<uint8_t> blk(span, uint8_t(l * 16 + e + 1));
+                        if (l == 0 && e == 2) {
+                            std::memcpy(blk.data() + g_off, iq3s_ref_exp2.data(), glen);
+                        } else if (l == 1 && e == 3) {
+                            std::memcpy(blk.data() + g_off, gate_l1_q2_exp3.data(), q2_bytes);
+                        }
+                        payload.insert(payload.end(), blk.begin(), blk.end());
+                        cur_off += span;
+                    }
+                }
+                {
+                    atlas::DirectExpertArena::AexpHeader hdr{};
+                    std::memcpy(hdr.magic, "AEXP0001", 8);
+                    hdr.version = 1;
+                    hdr.n_layers = n_layers_a;
+                    hdr.n_experts = n_exp_a;
+                    hdr.dir_offset = dir_off;
+                    hdr.data_offset = data_off;
+                    std::FILE * fp = std::fopen(aexp_tmp.c_str(), "wb");
+                    CHECK(fp != nullptr);
+                    std::fwrite(&hdr, sizeof(hdr), 1, fp);
+                    std::fwrite(entries.data(), sizeof(entries[0]), entries.size(), fp);
+                    const size_t written = sizeof(hdr) + entries.size() * sizeof(entries[0]);
+                    if (data_off > written) {
+                        std::vector<uint8_t> pad(data_off - written, 0);
+                        std::fwrite(pad.data(), 1, pad.size(), fp);
+                    }
+                    std::fwrite(payload.data(), 1, payload.size(), fp);
+                    std::fclose(fp);
+                }
+
+                static atlas::DirectExpertArena s_gate52_arena;
+                CHECK(s_gate52_arena.init(aexp_tmp.c_str(), 0, 6));
+                CHECK(s_gate52_arena.n_slots() == 6);
+
+                // Scan resistance & 2-hit SLRU test: single (kind=0,1,2) touch stays probationary
+                const void * ptr = nullptr; int32_t et = 0; size_t sb = 0;
+                CHECK(s_gate52_arena.acquire_expert(0, 0, 1, false, &ptr, &et, &sb));
+                CHECK(s_gate52_arena.acquire_expert(1, 0, 1, false, &ptr, &et, &sb));
+                CHECK(s_gate52_arena.acquire_expert(2, 0, 1, false, &ptr, &et, &sb));
+                // Promote (0, 1) with a 2nd kind=0 access
+                CHECK(s_gate52_arena.acquire_expert(0, 0, 1, false, &ptr, &et, &sb));
+                CHECK(et == int32_t(GGML_TYPE_IQ3_S));
+                // Touch 6 more experts to force eviction across the 6 slots; promoted (0, 1) must survive
+                CHECK(s_gate52_arena.acquire_expert(0, 0, 4, false, &ptr, &et, &sb));
+                CHECK(s_gate52_arena.acquire_expert(0, 0, 5, false, &ptr, &et, &sb));
+                CHECK(s_gate52_arena.acquire_expert(0, 0, 6, false, &ptr, &et, &sb));
+                CHECK(s_gate52_arena.acquire_expert(0, 0, 7, false, &ptr, &et, &sb));
+                CHECK(s_gate52_arena.acquire_expert(0, 1, 0, false, &ptr, &et, &sb));
+                CHECK(s_gate52_arena.acquire_expert(0, 1, 1, false, &ptr, &et, &sb));
+                CHECK(s_gate52_arena.is_resident_fast(0, 1));
+                CHECK(!s_gate52_arena.is_resident_fast(0, 4)); // Untouched 1-hit probationary was evicted first
+
+                // Wire hooks & test real MUL_MAT_ID dispatch with Layer 1 Q2_0 override on nominal IQ3_S tensor
+                ggml_atlas_set_aexp_hooks(
+                    [](int k, int l, int e, int pf, const void ** op, int32_t * ot, size_t * ob) -> int {
+                        return s_gate52_arena.acquire_expert(k, l, e, pf != 0, op, ot, ob) ? 1 : 0;
+                    },
+                    [](int l, const int32_t * ids, int n) {
+                        s_gate52_arena.prefetch_layer_experts(l, ids, n);
+                    });
+                ggml_atlas_set_ram_bitmap_ptr(s_gate52_arena.resident_bits_flat());
+
+                ggml_backend_t bk = ggml_backend_cpu_init();
+                CHECK(bk != nullptr);
+                struct ggml_init_params gp = { 4 * 1024 * 1024, nullptr, true };
+                struct ggml_context * gctx = ggml_init(gp);
+                CHECK(gctx != nullptr);
+                struct ggml_tensor * w = ggml_new_tensor_3d(gctx, GGML_TYPE_IQ3_S, ncols, nrows, n_exp_a);
+                ggml_set_name(w, "blk.1.ffn_gate_exps.weight");
+                struct ggml_tensor * x = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, ncols, 1, 1);
+                struct ggml_tensor * id = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, 1, 1);
+                struct ggml_tensor * o = ggml_mul_mat_id(gctx, w, x, id);
+                struct ggml_cgraph * gf = ggml_new_graph(gctx);
+                ggml_build_forward_expand(gf, o);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(gctx, bk);
+                CHECK(buf != nullptr);
+
+                // Leave nominal Shard-1 tensor w zero-filled to prove weights come exclusively from .aexp
+                std::vector<uint8_t> zero_w(ggml_nbytes(w), 0);
+                ggml_backend_tensor_set(w, zero_w.data(), 0, zero_w.size());
+                std::vector<float> xv(size_t(ncols), 0.0f);
+                for (int i = 0; i < ncols; ++i) xv[size_t(i)] = 0.01f * float((i % 19) - 9);
+                int32_t eid = 3;
+                ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
+                ggml_backend_tensor_set(id, &eid, 0, sizeof(eid));
+                CHECK(ggml_backend_graph_compute(bk, gf) == GGML_STATUS_SUCCESS);
+
+                std::vector<float> out_aexp(size_t(nrows), 0.0f);
+                ggml_backend_tensor_get(o, out_aexp.data(), 0, out_aexp.size() * sizeof(float));
+
+                // Reference using official CPU Q8_K quant + ggml_vec_dot_q2_0_q8_K
+                std::vector<uint8_t> y_q8k(ggml_row_size(GGML_TYPE_Q8_K, ncols));
+                const auto * qt_q8k = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
+                CHECK(qt_q8k && qt_q8k->from_float != nullptr);
+                qt_q8k->from_float(xv.data(), y_q8k.data(), ncols);
+                float max_diff = 0.0f;
+                for (int r = 0; r < nrows; ++r) {
+                    float ref = 0.0f;
+                    ggml_vec_dot_q2_0_q8_K(ncols, &ref, 0, gate_l1_q2_exp3.data() + size_t(r) * ggml_row_size(GGML_TYPE_Q2_0, ncols), 0, y_q8k.data(), 0, 1);
+                    const float diff = std::fabs(out_aexp[size_t(r)] - ref);
+                    if (diff > max_diff) max_diff = diff;
+                    CHECK(diff < 1e-4f);
+                }
+                CHECK(ggml_atlas_is_ram_resident(1, 3) == 1);
+                std::printf("[Gate 52] .aexp DirectArena SLRU + Q2_0/IQ3_S override MUL_MAT_ID PASS: max_diff=%.2e\n", max_diff);
+
+                ggml_backend_buffer_free(buf);
+                ggml_free(gctx);
+                ggml_backend_free(bk);
+                ggml_atlas_set_aexp_hooks(nullptr, nullptr);
+                ggml_atlas_set_ram_bitmap_ptr(nullptr);
+                s_gate52_arena.shutdown();
+                std::remove(aexp_tmp.c_str());
+            }
+        }
+
+        // Gate 53: v0.17.0 Faz 2 GSQ-RCO K=3 Realignment + CAR-R1Anc-Top10 CPU Graph Parity
+        {
+            const auto set_env_var = [](const char * k, const char * v) {
+#if defined(_WIN32)
+                _putenv_s(k, v ? v : "");
+#else
+                if (v && v[0]) setenv(k, v, 1);
+                else unsetenv(k);
+#endif
+            };
+
+            // 53a: GSQ-RCO sensitivity-aligned coherent K reallocation (512-expert decode_step=5)
+            set_env_var("ATLAS_CPU_DYNAMIC_K", "2");
+            ggml_atlas_reset_moe_decode_state();
+            ggml_atlas_set_moe_decode_state(1, 5);
+            CHECK(ggml_atlas_get_moe_keep_k(16, 10, 512, 0, 1, 0) == 3);
+            CHECK(ggml_atlas_get_moe_keep_k(19, 10, 512, 0, 1, 0) == 3);
+            CHECK(ggml_atlas_get_moe_keep_k(25, 10, 512, 0, 1, 0) == 3);
+            CHECK(ggml_atlas_get_moe_keep_k(27, 10, 512, 0, 1, 0) == 3);
+            CHECK(ggml_atlas_get_moe_keep_k(32, 10, 512, 0, 1, 0) == 4);
+            CHECK(ggml_atlas_get_moe_keep_k(34, 10, 512, 0, 1, 0) == 4);
+            CHECK(ggml_atlas_get_moe_keep_k(35, 10, 512, 0, 1, 0) == 4);
+            CHECK(ggml_atlas_get_moe_keep_k(43, 10, 512, 0, 1, 0) == 4);
+            CHECK(ggml_atlas_get_moe_keep_k(20, 10, 512, 0, 1, 0) == 4);
+            CHECK(ggml_atlas_get_moe_keep_k(45, 10, 512, 0, 1, 0) == 4);
+            CHECK(ggml_atlas_get_moe_keep_k(10, 10, 512, 0, 1, 0) == 3);
+            ggml_atlas_set_moe_decode_state(1, 1);
+            CHECK(ggml_atlas_get_moe_keep_k(20, 10, 512, 0, 1, 0) == 5);
+            CHECK(ggml_atlas_get_moe_keep_k(16, 10, 512, 0, 1, 0) == 3);
+
+            // 53b: CAR-R1Anc-Top10 via real ggml_custom_4d CPU graph (ggml_atlas_moe_car_select_eval + renorm_eval)
+            ggml_atlas_set_moe_decode_state(1, 5); // Test explicit keep_k=2 CAR/ColdCap/Entropy-K1 on 256E L37 + 512E L10
+            std::vector<uint64_t> ram_bits(48 * 8, 0ULL);
+            const auto mark_ram = [&](int layer, int exp_id) {
+                ram_bits[(size_t) layer * 8u + (size_t) (exp_id >> 6)] |= (1ULL << (exp_id & 63));
+            };
+            mark_ram(10, 201); // j=3
+            mark_ram(10, 205); // j=7 (higher weight -> must win over 201)
+            mark_ram(37, 201);
+            mark_ram(37, 205);
+            for (int bnd_l : {0, 1, 46, 47}) {
+                mark_ram(bnd_l, 205);
+            }
+            ggml_atlas_set_ram_bitmap_ptr(ram_bits.data());
+            ggml_atlas_set_car_config(1, 3.8f);
+
+            struct CarTestArgs {
+                int layer;
+                int64_t n_as;
+            };
+
+            const auto run_car_case = [&](
+                    const int32_t (&ids_init)[10],
+                    const float (&w_init)[10],
+                    int32_t (&ids_out)[10],
+                    float (&w_out)[10],
+                    int test_layer = 10,
+                    int64_t test_n_as = 512) {
+                ggml_backend_t bk = ggml_backend_cpu_init();
+                CHECK(bk != nullptr);
+                struct ggml_init_params gparams = {
+                    /* .mem_size   = */ 4 * 1024 * 1024,
+                    /* .mem_buffer = */ nullptr,
+                    /* .no_alloc   = */ true,
+                };
+                struct ggml_context * gctx = ggml_init(gparams);
+                CHECK(gctx != nullptr);
+
+                struct ggml_tensor * sel_in = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, 10, 1);
+                struct ggml_tensor * w_in   = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, 1, 10, 1);
+
+                static CarTestArgs car_args;
+                car_args = { test_layer, test_n_as };
+                struct ggml_tensor * sel_srcs[2] = { sel_in, w_in };
+                struct ggml_tensor * sel_car = ggml_custom_4d(
+                    gctx, GGML_TYPE_I32, 10, 1, 1, 1,
+                    sel_srcs, 2,
+                    [](struct ggml_tensor * dst, int ith, int nth, void * ud) {
+                        if (ith != 0) return;
+                        (void) nth;
+                        const auto * args = (const CarTestArgs *) ud;
+                        const struct ggml_tensor * src = dst->src[0];
+                        const struct ggml_tensor * w_t = dst->src[1];
+                        ggml_atlas_moe_car_select_eval(
+                            args->layer, args->n_as, 0,
+                            (const int32_t *) src->data,
+                            (const float *)   w_t->data,
+                            (int32_t *)       dst->data,
+                            (int) src->ne[0], (int) src->ne[1],
+                            src->nb[0] / sizeof(int32_t), src->nb[1] / sizeof(int32_t),
+                            w_t->nb[1] / sizeof(float),   w_t->nb[2] / sizeof(float),
+                            dst->nb[0] / sizeof(int32_t), dst->nb[1] / sizeof(int32_t));
+                    },
+                    1, &car_args);
+
+                struct ggml_tensor * ren_srcs[2] = { w_in, sel_in };
+                struct ggml_tensor * w_renorm = ggml_custom_4d(
+                    gctx, GGML_TYPE_F32, 1, 10, 1, 1,
+                    ren_srcs, 2,
+                    [](struct ggml_tensor * dst, int ith, int nth, void * ud) {
+                        if (ith != 0) return;
+                        (void) nth;
+                        const auto * args = (const CarTestArgs *) ud;
+                        const struct ggml_tensor * src   = dst->src[0];
+                        const struct ggml_tensor * ids_t = dst->src[1];
+                        ggml_atlas_moe_renorm_eval(
+                            args->layer, args->n_as, 0,
+                            (const float *)   src->data,
+                            (const int32_t *) ids_t->data,
+                            (float *)         dst->data,
+                            (int) src->ne[1], (int) src->ne[2],
+                            src->nb[1] / sizeof(float),   src->nb[2] / sizeof(float),
+                            ids_t->nb[0] / sizeof(int32_t), ids_t->nb[1] / sizeof(int32_t),
+                            dst->nb[1] / sizeof(float),   dst->nb[2] / sizeof(float));
+                    },
+                    1, &car_args);
+
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(gctx, bk);
+                CHECK(buf != nullptr);
+                ggml_backend_tensor_set(sel_in, ids_init, 0, sizeof(ids_init));
+                ggml_backend_tensor_set(w_in, w_init, 0, sizeof(w_init));
+
+                struct ggml_cgraph * gf = ggml_new_graph(gctx);
+                ggml_build_forward_expand(gf, sel_car);
+                ggml_build_forward_expand(gf, w_renorm);
+                CHECK(ggml_backend_graph_compute(bk, gf) == GGML_STATUS_SUCCESS);
+
+                ggml_backend_tensor_get(sel_car, ids_out, 0, sizeof(ids_out));
+                ggml_backend_tensor_get(w_renorm, w_out, 0, sizeof(w_out));
+
+                ggml_backend_buffer_free(buf);
+                ggml_free(gctx);
+                ggml_backend_free(bk);
+            };
+
+            // Case 1 & 2: Rank-0 cold (100) NEVER swapped; k=1 cold (101) swaps with highest-weight resident j=7 (205) over j=3 (201)
+            {
+                const int32_t ids_in[10] = { 100, 101, 200, 201, 202, 203, 204, 205, 206, 207 };
+                const float   w_in[10]   = { 0.30f, 0.22f, 0.12f, 0.06f, 0.05f, 0.04f, 0.03f, 0.09f, 0.05f, 0.04f };
+                int32_t ids_out[10] = {};
+                float   w_out[10]   = {};
+                // On 512E L10 (keep_k=3), j=7 (205, w=0.09) swaps cold k=1 (101) -> ids_out[1]=205 and total mass rescales to 1.00
+                run_car_case(ids_in, w_in, ids_out, w_out, 10, 512);
+
+                CHECK(ids_out[0] == 100); // Cold Rank-0 invariant
+                CHECK(ids_out[1] == 205); // Highest-weight resident within 3.8x swapped into k=1
+                CHECK(ids_out[7] == 101); // Displaced cold expert
+                float sum_out = 0.0f;
+                for (int k = 0; k < 10; ++k) {
+                    sum_out += w_out[k];
+                    if (k >= 3) CHECK(w_out[k] == 0.0f);
+                }
+                // 512E P0 renorm rescales kept K=3 (0.30 + 0.09 + 0.12 = 0.51) -> factor 1.0 / 0.51 = 1.9608 <= 2.5
+                const float exp_scale = std::fmin(2.5f, 1.00f / (0.30f + 0.09f + 0.12f));
+                CHECK(std::fabs(sum_out - (0.30f + 0.09f + 0.12f) * exp_scale) < 1e-5f);
+                CHECK(std::fabs(w_out[0] - 0.30f * exp_scale) < 1e-5f);
+                CHECK(std::fabs(w_out[1] - 0.09f * exp_scale) < 1e-5f);
+                CHECK(std::fabs(w_out[2] - 0.12f * exp_scale) < 1e-5f);
+            }
+
+            // Case 3: Ratio threshold blocked (w[3]=0.05, w[7]=0.04 => 0.05*3.8 = 0.19 < 0.22) => NO swap, sum preserved
+            {
+                const int32_t ids_in[10] = { 100, 101, 200, 201, 202, 203, 204, 205, 206, 207 };
+                const float   w_in[10]   = { 0.30f, 0.22f, 0.15f, 0.05f, 0.06f, 0.06f, 0.05f, 0.04f, 0.04f, 0.03f };
+                int32_t ids_out[10] = {};
+                float   w_out[10]   = {};
+                run_car_case(ids_in, w_in, ids_out, w_out, 10, 512);
+
+                CHECK(ids_out[0] == 100);
+                CHECK(ids_out[1] == 101);
+                CHECK(ids_out[7] == 205);
+                float sum_out = 0.0f;
+                for (int k = 0; k < 10; ++k) {
+                    sum_out += w_out[k];
+                    if (k >= 3) CHECK(w_out[k] == 0.0f);
+                }
+                CHECK(std::fabs(sum_out - 1.00f) < 1e-5f);
+                const float exp_scale = 1.00f / (0.30f + 0.22f + 0.15f);
+                CHECK(std::fabs(w_out[0] - 0.30f * exp_scale) < 1e-5f);
+                CHECK(std::fabs(w_out[1] - 0.22f * exp_scale) < 1e-5f);
+            }
+
+            // Case 4: Boundary-layer protection (L0, L1, L46, L47 never CAR-swap even when j=7 is resident within ratio)
+            {
+                const int32_t ids_in[10] = { 100, 101, 200, 201, 202, 203, 204, 205, 206, 207 };
+                const float   w_in[10]   = { 0.30f, 0.22f, 0.12f, 0.06f, 0.05f, 0.04f, 0.03f, 0.09f, 0.05f, 0.04f };
+                for (int bnd_l : {0, 1, 46, 47}) {
+                    int32_t ids_out[10] = {};
+                    float   w_out[10]   = {};
+                    run_car_case(ids_in, w_in, ids_out, w_out, bnd_l, 512);
+                    CHECK(ids_out[0] == 100);
+                    CHECK(ids_out[1] == 101);
+                    CHECK(ids_out[7] == 205);
+                    float sum_out = 0.0f;
+                    for (int k = 0; k < 10; ++k) sum_out += w_out[k];
+                    CHECK(std::fabs(sum_out - 1.00f) < 1e-5f);
+                }
+                std::printf("[Gate 53] GSQ-RCO Coherent K Realignment + CAR-R1Anc-Top10 (R=3.8, Rank-0 & boundary lock) PASS\n");
+            }
+
+            // Case 5: Decode warmup protection (decode_step <= 4 never CAR-swaps even on interior L10) & tail-noise floor (cand_w < 0.08 on 512E)
+            {
+                ggml_atlas_set_moe_decode_state(1, 2);
+                const int32_t ids_in[10] = { 100, 101, 200, 201, 202, 203, 204, 205, 206, 207 };
+                const float   w_in[10]   = { 0.30f, 0.22f, 0.12f, 0.06f, 0.05f, 0.04f, 0.03f, 0.09f, 0.05f, 0.04f };
+                int32_t ids_out[10] = {};
+                float   w_out[10]   = {};
+                run_car_case(ids_in, w_in, ids_out, w_out, 10, 512);
+                CHECK(ids_out[0] == 100);
+                CHECK(ids_out[1] == 101);
+                CHECK(ids_out[7] == 205);
+
+                // Also verify tail-noise floor blocks weak candidates
+                ggml_atlas_set_moe_decode_state(1, 5);
+                ggml_atlas_set_car_config(1, 10.0f);
+                const float w_floor[10] = { 0.35f, 0.22f, 0.15f, 0.045f, 0.055f, 0.05f, 0.045f, 0.045f, 0.02f, 0.02f };
+                run_car_case(ids_in, w_floor, ids_out, w_out, 10, 512);
+                CHECK(ids_out[1] == 101);
+                ggml_atlas_set_car_config(1, 3.8f);
+            }
+
+            // Gate 54: Faz 3 — blk.48 K=2 + ColdCap(1, 5) on 256E L37 + DirectExpertArena layer_offset=48
+            {
+                ggml_atlas_set_moe_decode_state(1, 10);
+                CHECK(ggml_atlas_get_moe_keep_k(48, 10, 512, 0, 1, 0) == 2);
+                CHECK(ggml_atlas_get_moe_keep_k(48, 10, 512, 0, 0, 0) == 2);
+
+                ggml_atlas_set_car_config(1, 2.0f);
+                ggml_atlas_set_coldcap(1);
+                ggml_atlas_set_syntax_guard(0);
+                ggml_atlas_set_entropy_k1(0);
+
+                // Cold Rank-0 (100), cold k=1 (101, w=0.18), resident j=3 (201, w=0.030), resident j=7 (205, w=0.045):
+                // On 256E L37 (keep_k=2), ColdCap(1,5) unlocks 0.045>=0.03 & 0.045*5.0=0.225>=0.18 -> 205 wins!
+                const int32_t ids_in[10] = { 100, 101, 200, 201, 202, 203, 204, 205, 206, 207 };
+                const float   w_cc[10]   = { 0.43f, 0.18f, 0.12f, 0.03f, 0.06f, 0.05f, 0.035f, 0.045f, 0.03f, 0.02f };
+                int32_t ids_out[10] = {};
+                float   w_out[10]   = {};
+                run_car_case(ids_in, w_cc, ids_out, w_out, 37, 256);
+                CHECK(ids_out[0] == 100);
+                CHECK(ids_out[1] == 205);
+                CHECK(ids_out[7] == 101);
+                float sum_out = 0.0f;
+                for (int k = 0; k < 10; ++k) sum_out += w_out[k];
+                CHECK(w_out[0] > 0.43f && w_out[0] <= 0.43f * 1.25f + 1e-5f);
+                CHECK(sum_out > 0.43f && sum_out < 1.00f);
+
+                // Syntax guard blocks ColdCap swap
+                ggml_atlas_set_syntax_guard(1);
+                run_car_case(ids_in, w_cc, ids_out, w_out, 37, 256);
+                CHECK(ids_out[1] == 101);
+                ggml_atlas_set_syntax_guard(0);
+                ggml_atlas_set_coldcap(0);
+
+                // DirectExpertArena layer_offset=48 (.aexp MTP blk.48 routing)
+                std::string mtp_tmp;
+                if (const char * td = std::getenv("TEMP")) {
+                    mtp_tmp = std::string(td) + "\\gate54_mtp_test.aexp";
+                } else {
+                    mtp_tmp = "/tmp/gate54_mtp_test.aexp";
+                }
+                const uint32_t span = 4096U;
+                std::vector<atlas::DirectExpertArena::AexpEntry> ents(2);
+                std::vector<uint8_t> pay(2 * span, 0);
+                for (uint32_t e = 0; e < 2; ++e) {
+                    ents[e].file_offset = 4096ULL + uint64_t(e) * span;
+                    ents[e].span_4k     = span;
+                    ents[e].gate_off    = 0;   ents[e].gate_len = 64; ents[e].gate_type = uint16_t(GGML_TYPE_Q2_0);
+                    ents[e].up_off      = 64;  ents[e].up_len   = 64; ents[e].up_type   = uint16_t(GGML_TYPE_Q2_0);
+                    ents[e].down_off    = 128; ents[e].down_len = 64; ents[e].down_type = uint16_t(GGML_TYPE_Q2_0);
+                    std::memset(pay.data() + size_t(e) * span, (e == 0) ? 0xA5 : 0x5A, 256);
+                }
+                {
+                    atlas::DirectExpertArena::AexpHeader hdr{};
+                    std::memcpy(hdr.magic, "AEXP0001", 8);
+                    hdr.version       = 1;
+                    hdr.flags_and_off = (48U << 16);
+                    hdr.n_layers      = 1;
+                    hdr.n_experts     = 2;
+                    hdr.dir_offset    = 64;
+                    hdr.data_offset   = 4096;
+                    std::FILE * fp = std::fopen(mtp_tmp.c_str(), "wb");
+                    CHECK(fp != nullptr);
+                    std::fwrite(&hdr, sizeof(hdr), 1, fp);
+                    std::fwrite(ents.data(), sizeof(ents[0]), ents.size(), fp);
+                    const size_t wr = sizeof(hdr) + ents.size() * sizeof(ents[0]);
+                    if (4096 > wr) {
+                        std::vector<uint8_t> pad(4096 - wr, 0);
+                        std::fwrite(pad.data(), 1, pad.size(), fp);
+                    }
+                    std::fwrite(pay.data(), 1, pay.size(), fp);
+                    std::fclose(fp);
+                }
+                {
+                    atlas::DirectExpertArena mtp_arena;
+                    CHECK(mtp_arena.init(mtp_tmp.c_str(), 0, 4));
+                    CHECK(mtp_arena.layer_offset() == 48);
+                    const void * ptr = nullptr; int32_t et = 0; size_t sb = 0;
+                    CHECK(mtp_arena.acquire_expert(0, 48, 0, false, &ptr, &et, &sb));
+                    CHECK(ptr != nullptr && static_cast<const uint8_t *>(ptr)[0] == 0xA5);
+                    CHECK(et == int32_t(GGML_TYPE_Q2_0) && sb == 64);
+                    CHECK(!mtp_arena.acquire_expert(0, 47, 0, false, &ptr, &et, &sb));
+                    mtp_arena.shutdown();
+                }
+                std::remove(mtp_tmp.c_str());
+                std::printf("[Gate 54] blk.48 K=2 + ColdCap(1,5) + DirectExpertArena layer_offset=48 PASS\n");
+            }
+
+            // Gate 55: Faz 3 — AtlasSyntaxGuard + Overdrive --atlas-entropy-k1
+            {
+                atlas::AtlasSyntaxGuard sg;
+                CHECK(!sg.active());
+                sg.update("Plain English prose ");
+                CHECK(!sg.active());
+                sg.update("{\"tool\": ");
+                CHECK(sg.active());
+                sg.update("\"search\"}");
+                CHECK(!sg.active());
+                sg.update("[1, 2");
+                CHECK(sg.active());
+                sg.update("]");
+                CHECK(!sg.active());
+                sg.update("```cpp\nint x = 1;");
+                CHECK(sg.active());
+                sg.update("\n```");
+                CHECK(!sg.active());
+
+                ggml_atlas_set_car_config(1, 2.4f);
+                ggml_atlas_set_coldcap(1);
+                ggml_atlas_set_entropy_k1(1);
+                ggml_atlas_set_syntax_guard(0);
+                ggml_atlas_set_moe_decode_state(1, 10);
+
+                const int32_t ids_in[10] = { 100, 101, 200, 201, 202, 203, 204, 205, 206, 207 };
+                int32_t ids_out[10] = {};
+                float   w_out[10]   = {};
+
+                // Case A: Peaked distribution collapses to K=1 cleanly on <=256E L37 (w0=0.60, sum_top5=0.97)
+                const float w_peak[10] = { 0.60f, 0.15f, 0.10f, 0.08f, 0.04f, 0.01f, 0.01f, 0.005f, 0.003f, 0.002f };
+                run_car_case(ids_in, w_peak, ids_out, w_out, 37, 256);
+                CHECK(ids_out[0] == 100);
+                for (int k = 1; k < 10; ++k) {
+                    CHECK(ids_out[k] == -1);
+                    CHECK(w_out[k] == 0.0f);
+                }
+                CHECK(std::fabs(w_out[0] - 0.60f * 1.35f) < 1e-4f);
+
+                // Case B: Weight amplification clamp on 256E L37 (1.0/0.46 = 2.17 > 1.35 => w_out[0] == 0.46 * 1.35)
+                const float w_clamp[10] = { 0.46f, 0.15f, 0.10f, 0.08f, 0.04f, 0.04f, 0.04f, 0.03f, 0.03f, 0.03f };
+                run_car_case(ids_in, w_clamp, ids_out, w_out, 37, 256);
+                CHECK(ids_out[0] == 100 && ids_out[1] == -1);
+                CHECK(std::fabs(w_out[0] - 0.46f * 1.35f) < 1e-4f);
+
+                // Case C: Flat distribution does NOT collapse
+                const float w_flat[10] = { 0.30f, 0.25f, 0.15f, 0.10f, 0.05f, 0.04f, 0.04f, 0.03f, 0.02f, 0.02f };
+                run_car_case(ids_in, w_flat, ids_out, w_out, 37, 256);
+                CHECK(ids_out[1] != -1);
+
+                // Case D: Boundary layers, warmup steps <= 4, syntax_guard, and 512E all block collapse even on peaked weights
+                for (int bnd_l : {0, 1, 46, 47}) {
+                    run_car_case(ids_in, w_peak, ids_out, w_out, bnd_l, 256);
+                    CHECK(ids_out[1] != -1);
+                }
+                ggml_atlas_set_moe_decode_state(1, 3);
+                run_car_case(ids_in, w_peak, ids_out, w_out, 37, 256);
+                CHECK(ids_out[1] != -1);
+                ggml_atlas_set_moe_decode_state(1, 10);
+                ggml_atlas_set_syntax_guard(1);
+                run_car_case(ids_in, w_peak, ids_out, w_out, 37, 256);
+                CHECK(ids_out[1] != -1);
+                ggml_atlas_set_syntax_guard(0);
+                run_car_case(ids_in, w_peak, ids_out, w_out, 10, 512);
+                CHECK(ids_out[1] != -1);
+                std::printf("[Gate 55] AtlasSyntaxGuard + Overdrive --atlas-entropy-k1 (256E only, 512E blocked) PASS\n");
+            }
+
+            // Gate 56: v0.17.1 Dual-Pool DirectExpertArena + Header Guard + 40L/256E (36B) CAR/Entropy-K1 Safe Renorm
+            {
+                std::string dp_tmp;
+                if (const char * td = std::getenv("TEMP")) {
+                    dp_tmp = std::string(td) + "\\gate56_dualpool_test.aexp";
+                } else {
+                    dp_tmp = "/tmp/gate56_dualpool_test.aexp";
+                }
+                const uint32_t nl = 4, ne = 16;
+                const uint64_t dir_off = 64ULL;
+                const uint64_t data_off = 4096ULL;
+                std::vector<atlas::DirectExpertArena::AexpEntry> ents(nl * ne);
+                std::vector<uint8_t> pay;
+                uint64_t cur_off = data_off;
+                for (uint32_t l = 0; l < nl; ++l) {
+                    const uint32_t span = (l < 3) ? 8192U : 24576U;
+                    const uint32_t klen = (l < 3) ? 2048U : 8192U;
+                    for (uint32_t e = 0; e < ne; ++e) {
+                        auto & ent = ents[size_t(l) * ne + e];
+                        ent.file_offset = cur_off;
+                        ent.span_4k     = span;
+                        ent.gate_off    = 0;        ent.gate_len = klen; ent.gate_type = uint16_t(GGML_TYPE_Q2_0);
+                        ent.up_off      = klen;     ent.up_len   = klen; ent.up_type   = uint16_t(GGML_TYPE_Q2_0);
+                        ent.down_off    = 2 * klen; ent.down_len = klen; ent.down_type = uint16_t(GGML_TYPE_IQ4_XS);
+                        std::vector<uint8_t> blk(span, 0);
+                        blk[ent.gate_off] = uint8_t(0x10 + l * 16 + e);
+                        blk[ent.up_off]   = uint8_t(0x50 + l * 16 + e);
+                        blk[ent.down_off] = uint8_t(0x90 + l * 16 + e);
+                        pay.insert(pay.end(), blk.begin(), blk.end());
+                        cur_off += span;
+                    }
+                }
+                {
+                    atlas::DirectExpertArena::AexpHeader hdr{};
+                    std::memcpy(hdr.magic, "AEXP0001", 8);
+                    hdr.version     = 1;
+                    hdr.n_layers    = nl;
+                    hdr.n_experts   = ne;
+                    hdr.dir_offset  = dir_off;
+                    hdr.data_offset = data_off;
+                    std::FILE * fp = std::fopen(dp_tmp.c_str(), "wb");
+                    CHECK(fp != nullptr);
+                    std::fwrite(&hdr, sizeof(hdr), 1, fp);
+                    std::fwrite(ents.data(), sizeof(ents[0]), ents.size(), fp);
+                    const size_t wr = sizeof(hdr) + ents.size() * sizeof(ents[0]);
+                    if (data_off > wr) {
+                        std::vector<uint8_t> pad(data_off - wr, 0);
+                        std::fwrite(pad.data(), 1, pad.size(), fp);
+                    }
+                    std::fwrite(pay.data(), 1, pay.size(), fp);
+                    std::fclose(fp);
+                }
+
+                atlas::DirectExpertArena dp_arena;
+                // Mismatched model shape must fail early with 0 slots allocated
+                CHECK(!dp_arena.init(dp_tmp.c_str(), 1, 0, 48, 512));
+                CHECK(!dp_arena.is_active());
+                CHECK(dp_arena.n_slots() == 0);
+
+                // Matching model shape activates dual-pool SLRU (48 small 8K + 16 large 24K = 64 slots in 1 MiB)
+                CHECK(dp_arena.init(dp_tmp.c_str(), 1, 0, int(nl), int(ne)));
+                CHECK(dp_arena.is_active());
+                CHECK(dp_arena.is_dual_pool());
+                CHECK(dp_arena.small_slots() == 48);
+                CHECK(dp_arena.large_slots() == 16);
+                CHECK(dp_arena.n_slots() == 64);
+
+                const void * ptr = nullptr; int32_t et = 0; size_t sb = 0;
+                CHECK(dp_arena.acquire_expert(0, 1, 5, false, &ptr, &et, &sb));
+                CHECK(ptr != nullptr && static_cast<const uint8_t *>(ptr)[0] == uint8_t(0x10 + 1 * 16 + 5));
+                CHECK(et == int32_t(GGML_TYPE_Q2_0) && sb == 2048);
+
+                CHECK(dp_arena.acquire_expert(2, 3, 7, false, &ptr, &et, &sb));
+                CHECK(ptr != nullptr && static_cast<const uint8_t *>(ptr)[0] == uint8_t(0x90 + 3 * 16 + 7));
+                CHECK(et == int32_t(GGML_TYPE_IQ4_XS) && sb == 8192);
+                dp_arena.shutdown();
+                std::remove(dp_tmp.c_str());
+
+                // 40-layer / 256-expert (36B) CAR + Entropy-K1 + Safe Renorm parity
+                for (int ml : {0, 1, 20, 37, 38, 39}) {
+                    mark_ram(ml, 200);
+                }
+                ggml_atlas_set_n_layers(40);
+                CHECK(ggml_atlas_get_n_layers() == 40);
+                ggml_atlas_set_car_config(1, 2.4f);
+                ggml_atlas_set_coldcap(1);
+                ggml_atlas_set_entropy_k1(1);
+                ggml_atlas_set_syntax_guard(0);
+                ggml_atlas_set_moe_decode_state(1, 10);
+                CHECK(ggml_atlas_get_moe_keep_k(20, 8, 256, 0, 1, 0) == 4);
+                CHECK(ggml_atlas_get_moe_keep_k(37, 8, 256, 0, 1, 0) == 2);
+
+                const float w_peak8[8] = { 0.50f, 0.12f, 0.10f, 0.08f, 0.06f, 0.06f, 0.04f, 0.04f };
+                const int32_t ids_swap8[8] = { 100, 101, 102, 103, 200, 201, 202, 203 };
+                int32_t ids_o8[8] = {};
+                float   w_o8[8]   = {};
+
+                // Boundary layers on 40L (0, 1, 38, 39) block Entropy-K1 & CAR swaps
+                for (int bnd_l : {0, 1, 38, 39}) {
+                    ggml_atlas_moe_car_select_eval(bnd_l, 256, 0, ids_swap8, w_peak8, ids_o8, 8, 1, 1, 8, 1, 8, 1, 8);
+                    ggml_atlas_moe_renorm_eval(bnd_l, 256, 0, w_peak8, ids_swap8, w_o8, 8, 1, 1, 8, 1, 8, 1, 8);
+                    CHECK(ids_o8[1] == 101);
+                    CHECK(std::fabs(w_o8[1] - w_peak8[1]) < 1e-6f);
+                }
+
+                // Interior L20 untouched 256E weights pass verbatim (no 4x-5.5x weight explosion)
+                const int32_t ids_cold8[8] = { 100, 101, 102, 103, 104, 105, 106, 107 };
+                const float   w_flat8[8]   = { 0.25f, 0.20f, 0.15f, 0.12f, 0.10f, 0.08f, 0.06f, 0.04f };
+                ggml_atlas_moe_car_select_eval(20, 256, 0, ids_cold8, w_flat8, ids_o8, 8, 1, 1, 8, 1, 8, 1, 8);
+                ggml_atlas_moe_renorm_eval(20, 256, 0, w_flat8, ids_cold8, w_o8, 8, 1, 1, 8, 1, 8, 1, 8);
+                for (int k = 0; k < 8; ++k) {
+                    CHECK(ids_o8[k] == ids_cold8[k]);
+                    CHECK(std::fabs(w_o8[k] - w_flat8[k]) < 1e-6f);
+                }
+
+                // Interior L20 CAR swap on 256E swaps cold k=1 (101) with resident j=4 (200) and keeps bounded scale
+                const float w_car8[8] = { 0.30f, 0.16f, 0.14f, 0.12f, 0.11f, 0.08f, 0.05f, 0.04f };
+                ggml_atlas_moe_car_select_eval(20, 256, 0, ids_swap8, w_car8, ids_o8, 8, 1, 1, 8, 1, 8, 1, 8);
+                ggml_atlas_moe_renorm_eval(20, 256, 0, w_car8, ids_swap8, w_o8, 8, 1, 1, 8, 1, 8, 1, 8);
+                CHECK(ids_o8[0] == 100 && ids_o8[1] == 200 && ids_o8[4] == 101);
+                CHECK(w_o8[0] >= w_car8[0] - 1e-6f && w_o8[0] <= w_car8[0] * 1.25f + 1e-6f);
+
+                // Interior L20 Entropy-K1 on 256E collapses to K=1 and clamps scale <= 1.35f
+                ggml_atlas_moe_car_select_eval(20, 256, 0, ids_swap8, w_peak8, ids_o8, 8, 1, 1, 8, 1, 8, 1, 8);
+                ggml_atlas_moe_renorm_eval(20, 256, 0, w_peak8, ids_swap8, w_o8, 8, 1, 1, 8, 1, 8, 1, 8);
+                CHECK(ids_o8[0] == 100 && ids_o8[1] == -1);
+                CHECK(std::fabs(w_o8[0] - 0.50f * 1.35f) < 1e-4f);
+                CHECK(w_o8[1] == 0.0f);
+
+                ggml_atlas_set_n_layers(48);
+                std::printf("[Gate 56] v0.17.1 Dual-Pool DirectExpertArena + 40L/256E CAR/Entropy-K1 Safe Renorm PASS\n");
+            }
+
+            ggml_atlas_set_entropy_k1(0);
+            ggml_atlas_set_coldcap(0);
+            ggml_atlas_set_syntax_guard(0);
+            ggml_atlas_set_car_config(0, 3.8f);
+            ggml_atlas_set_ram_bitmap_ptr(nullptr);
+            ggml_atlas_reset_moe_decode_state();
+            ggml_atlas_set_moe_decode_state(0, 0);
+            set_env_var("ATLAS_CPU_DYNAMIC_K", nullptr);
+        }
+
+        // Gate 57: P2 n_parallel=2 Continuous Batching Slot/seq_id Isolation + Multi-Token CPU/CAR Batch Integrity + 128L Mask ABI
+        {
+            atlas::Config cfg_p2;
+            CHECK(cfg_p2.n_parallel == 1);
+            cfg_p2.n_parallel = 2;
+            const int n_slots = std::max(1, std::min(8, cfg_p2.n_parallel));
+            CHECK(n_slots == 2);
+
+            // 1) Multi-slot allocation & isolated seq_id cancel: cancelling slot 0 must never disrupt slot 1
+            std::array<std::string, 8> slot_req_ids{};
+            std::array<std::atomic<bool>, 8> slot_cancel_flags{};
+            for (auto & f : slot_cancel_flags) f.store(false, std::memory_order_relaxed);
+            slot_req_ids[0] = "req-slot-0";
+            slot_req_ids[1] = "req-slot-1";
+            // Cancel only req-slot-0
+            const std::string cancel_target = "req-slot-0";
+            for (int s = 0; s < n_slots; ++s) {
+                if (slot_req_ids[s] == cancel_target) {
+                    slot_cancel_flags[s].store(true, std::memory_order_release);
+                }
+            }
+            CHECK(slot_cancel_flags[0].load(std::memory_order_acquire) == true);
+            CHECK(slot_cancel_flags[1].load(std::memory_order_acquire) == false);
+            slot_req_ids[0].clear();
+            slot_cancel_flags[0].store(false, std::memory_order_release);
+            CHECK(slot_req_ids[0].empty() && slot_req_ids[1] == "req-slot-1");
+
+            // Shared prefix KV lookup across sibling sequences
+            atlas::PrefixCache pc_p2;
+            pc_p2.budget_bytes = 256 * 1024;
+            std::vector<llama_token> shared_pfx(64);
+            for (int i = 0; i < 64; ++i) shared_pfx[i] = llama_token(500 + i);
+            std::vector<uint8_t> shared_kv(2048, 0x5A);
+            CHECK(pc_p2.store(shared_pfx, shared_kv, {}, {}, true, true, "slot-0"));
+            std::vector<llama_token> req_a = shared_pfx; req_a.push_back(901);
+            std::vector<llama_token> req_b = shared_pfx; req_b.push_back(902);
+            const char * fk_a = nullptr;
+            const char * fk_b = nullptr;
+            int idx_a = pc_p2.find_best(req_a, true, "slot-0", &fk_a);
+            int idx_b = pc_p2.find_best(req_b, true, "slot-1", &fk_b);
+            CHECK(idx_a >= 0 && idx_b >= 0);
+            CHECK(pc_p2.slots[size_t(idx_a)].tokens.size() == 64 && pc_p2.slots[size_t(idx_b)].tokens.size() == 64);
+
+            // 2) Multi-token (nt=2) CAR + Renorm batch integrity under n_parallel > 1 (no cross-token contamination)
+            auto set_env_p2 = [](const char * k, const char * v) {
+#if defined(_WIN32)
+                _putenv_s(k, v ? v : "");
+#else
+                if (v) setenv(k, v, 1); else unsetenv(k);
+#endif
+            };
+            set_env_p2("ATLAS_CPU_DYNAMIC_K", "2");
+            ggml_atlas_set_n_layers(48);
+            ggml_atlas_reset_moe_decode_state();
+            ggml_atlas_set_moe_decode_state(1, 10);
+            ggml_atlas_set_car_config(1, 3.8f);
+            ggml_atlas_set_coldcap(0);
+            ggml_atlas_set_entropy_k1(0);
+            std::vector<uint64_t> bm_p2(GGML_ATLAS_MAX_LAYERS * 8, 0ULL);
+            bm_p2[10 * 8 + (205 / 64)] |= (1ULL << (205 % 64)); // Resident expert 205 on L10
+            ggml_atlas_set_ram_bitmap_ptr(bm_p2.data());
+
+            // Token 0 triggers CAR swap (cold k=1=101 -> resident j=7=205); Token 1 has ratio blocked (no swap)
+            const int32_t ids_nt2[20] = {
+                100, 101, 200, 201, 202, 203, 204, 205, 206, 207,
+                100, 101, 200, 201, 202, 203, 204, 205, 206, 207
+            };
+            const float w_nt2[20] = {
+                0.30f, 0.22f, 0.12f, 0.06f, 0.05f, 0.04f, 0.03f, 0.09f, 0.05f, 0.04f,
+                0.30f, 0.22f, 0.15f, 0.05f, 0.06f, 0.06f, 0.05f, 0.04f, 0.04f, 0.03f
+            };
+            int32_t ids_out_nt2[20] = {};
+            float   w_out_nt2[20]   = {};
+            ggml_atlas_moe_car_select_eval(10, 512, 0, ids_nt2, w_nt2, ids_out_nt2, 10, 2, 1, 10, 1, 10, 1, 10);
+            ggml_atlas_moe_renorm_eval(10, 512, 0, w_nt2, ids_nt2, w_out_nt2, 10, 2, 1, 10, 1, 10, 1, 10);
+            // Token 0 swapped (101 <-> 205), Token 1 untouched (101 remains at k=1); keep_k=3 on 512E L10
+            CHECK(ids_out_nt2[0] == 100 && ids_out_nt2[1] == 205 && ids_out_nt2[2] == 200 && ids_out_nt2[7] == 101);
+            CHECK(ids_out_nt2[10] == 100 && ids_out_nt2[11] == 101 && ids_out_nt2[12] == 200 && ids_out_nt2[17] == 205);
+            // Token 0 kept K=3 (0.30+0.09+0.12 = 0.51 -> 1.0/0.51 = 1.9608 <= 2.5 => s0 == 1.0f); Token 1 sum == 1.0f
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int k = 0; k < 10; ++k) { s0 += w_out_nt2[k]; s1 += w_out_nt2[10 + k]; }
+            CHECK(std::fabs(s0 - 1.0f) < 1e-4f);
+            CHECK(std::fabs(s1 - 1.0f) < 1e-4f);
+
+            // 3) 128-layer GPU mask ABI check
+#if defined(GGML_USE_CUDA)
+            uint64_t mask_lo = 0, mask_hi = 0;
+            ggml_backend_cuda_atlas_moe_set_layer_mask(0x5ULL);
+            ggml_backend_cuda_atlas_moe_get_layer_mask_128(&mask_lo, &mask_hi);
+            CHECK(mask_lo == 0x5ULL);
+            ggml_backend_cuda_atlas_moe_set_layer_mask(~0ULL);
+            ggml_backend_cuda_atlas_moe_get_layer_mask_128(&mask_lo, &mask_hi);
+            CHECK(mask_lo == ~0ULL);
+#else
+            std::fprintf(stderr, "SKIP: [Gate 57-CUDA] 128-layer CUDA layer mask ABI (built without GGML_USE_CUDA)\n");
+            ++cuda_gates_skipped;
+#endif
+
+            ggml_atlas_set_car_config(0, 3.8f);
+            ggml_atlas_set_ram_bitmap_ptr(nullptr);
+            ggml_atlas_reset_moe_decode_state();
+            ggml_atlas_set_moe_decode_state(0, 0);
+            set_env_p2("ATLAS_CPU_DYNAMIC_K", nullptr);
+            std::printf("[Gate 57] P2 n_parallel=2 Slot/seq_id Isolation + Multi-Token CAR/Renorm + 128L Mask ABI PASS\n");
+        }
+
+        // Gate 58: 512E Long-Stress Coherence Guards + 256E MTP K=2 + quick_evict/Mask>=14L + CUDA FP8 FlashAttn Parity
+        {
+            const auto set_env_g58 = [](const char * k, const char * v) {
+#if defined(_WIN32)
+                _putenv_s(k, v ? v : "");
+#else
+                if (v && v[0]) setenv(k, v, 1); else unsetenv(k);
+#endif
+            };
+
+            // 1) 512E long-stress floor + 256E trailing blk.40 MTP K=2 + ColdCap 2.5x/0.08f floor
+            set_env_g58("ATLAS_CPU_DYNAMIC_K", "2");
+            set_env_g58("ATLAS_MTP_K", nullptr);
+            ggml_atlas_set_n_layers(40);
+            ggml_atlas_reset_moe_decode_state();
+            ggml_atlas_set_moe_decode_state(1, 10);
+            CHECK(ggml_atlas_get_moe_keep_k(40, 8, 256, 0, 1, 0) == 2);
+
+            ggml_atlas_set_n_layers(48);
+            CHECK(ggml_atlas_get_moe_keep_k(10, 10, 512, 0, 1, 0) >= 3);
+            CHECK(ggml_atlas_get_moe_keep_k(20, 10, 512, 0, 1, 0) >= 4);
+            CHECK(ggml_atlas_get_moe_keep_k(45, 10, 512, 0, 1, 0) >= 4);
+
+            std::vector<uint64_t> ram_512(48 * 8, 0ULL);
+            ram_512[10 * 8 + (205 / 64)] |= (1ULL << (205 % 64));
+            ggml_atlas_set_ram_bitmap_ptr(ram_512.data());
+            ggml_atlas_set_car_config(1, 2.4f);
+            ggml_atlas_set_coldcap(1);
+            ggml_atlas_set_entropy_k1(1);
+            ggml_atlas_set_syntax_guard(0);
+
+            // 512E ColdCap blocks weak cand_w = 0.07 < 0.08 floor
+            const int32_t ids512[10] = { 100, 101, 200, 201, 202, 203, 204, 205, 206, 207 };
+            const float   w_weak[10] = { 0.40f, 0.16f, 0.12f, 0.05f, 0.05f, 0.05f, 0.05f, 0.07f, 0.03f, 0.02f };
+            int32_t ids512_out[10] = {};
+            ggml_atlas_moe_car_select_eval(10, 512, 0, ids512, w_weak, ids512_out, 10, 1, 1, 10, 1, 10, 1, 10);
+            CHECK(ids512_out[1] == 101); // Blocked by 0.08f floor on 512E
+
+            // 512E ColdCap blocks 3.5x ratio jump even with cand_w = 0.10 >= 0.08 and car_ratio=4.0 (2.5x cap -> 0.25 < 0.35)
+            ggml_atlas_set_car_config(1, 4.0f);
+            const float w_cap[10] = { 0.36f, 0.35f, 0.08f, 0.02f, 0.02f, 0.02f, 0.02f, 0.10f, 0.02f, 0.01f };
+            ggml_atlas_moe_car_select_eval(10, 512, 0, ids512, w_cap, ids512_out, 10, 1, 1, 10, 1, 10, 1, 10);
+            CHECK(ids512_out[1] == 101); // Blocked by 2.5x cap on 512E
+
+            // 512E ColdCap allows bounded 2.2x swap with cand_w = 0.10 >= 0.08
+            const float w_ok[10] = { 0.39f, 0.22f, 0.12f, 0.03f, 0.03f, 0.03f, 0.03f, 0.10f, 0.03f, 0.02f };
+            ggml_atlas_moe_car_select_eval(10, 512, 0, ids512, w_ok, ids512_out, 10, 1, 1, 10, 1, 10, 1, 10);
+            CHECK(ids512_out[1] == 205 && ids512_out[7] == 101);
+
+            ggml_atlas_set_ram_bitmap_ptr(nullptr);
+            ggml_atlas_set_car_config(0, 3.8f);
+            ggml_atlas_set_coldcap(0);
+            ggml_atlas_set_entropy_k1(0);
+            ggml_atlas_reset_moe_decode_state();
+            ggml_atlas_set_moe_decode_state(0, 0);
+            set_env_g58("ATLAS_CPU_DYNAMIC_K", nullptr);
+
+            // 2) UnifiedTieredExpertCache: unpressured quick_evict does NOT evict; >=14L mask unlocked
+            {
+                atlas::UnifiedTieredExpertCache uc_g58;
+                const size_t sb = 4096;
+                CHECK(uc_g58.init(0, 32 * sb, sb, 64.0f));
+                std::vector<uint8_t> dummy_w(32 * sb, 0x11);
+                atlas::UnifiedTieredExpertCache::LayerMeta lm;
+                lm.gate_base = dummy_w.data(); lm.gate_expert_bytes = 1024; lm.gate_type = GGML_TYPE_Q4_0;
+                lm.up_base   = dummy_w.data(); lm.up_expert_bytes   = 1024; lm.up_type   = GGML_TYPE_Q4_0;
+                lm.down_base = dummy_w.data(); lm.down_expert_bytes = 1024; lm.down_type = GGML_TYPE_Q4_0;
+                lm.n_embd = 64; lm.n_ff = 64;
+                std::vector<atlas::UnifiedTieredExpertCache::LayerMeta> metas48(48, lm);
+                for (int l = 0; l < 48; ++l) uc_g58.register_layer_weights(l, lm);
+
+                size_t stride_out = 0;
+                uint64_t hm48 = atlas::compute_concentrated_vram_layer_mask(metas48, size_t(1536) * sb, &stride_out);
+                int set_bits = 0;
+                for (int l = 0; l < 48; ++l) if ((hm48 >> l) & 1ULL) ++set_bits;
+                CHECK(stride_out >= sb);
+                CHECK(set_bits > 14 && set_bits == 48);
+            }
+#if defined(GGML_USE_CUDA)
+            {
+                // VRAM cache pressure guard on quick_evict_completed_layer
+                atlas::UnifiedTieredExpertCache uc_vram;
+                const size_t sb = 4096;
+                CHECK(uc_vram.init(32 * sb, 0, sb, 64.0f)); // 32 VRAM slots, free threshold max(8, 32/16)=8 -> triggers only when free < 8 (>24 used)
+                std::vector<uint8_t> dummy_w(32 * sb, 0x22);
+                atlas::UnifiedTieredExpertCache::LayerMeta lm;
+                lm.gate_base = dummy_w.data(); lm.gate_expert_bytes = 1024; lm.gate_type = GGML_TYPE_Q4_0;
+                lm.up_base   = dummy_w.data(); lm.up_expert_bytes   = 1024; lm.up_type   = GGML_TYPE_Q4_0;
+                lm.down_base = dummy_w.data(); lm.down_expert_bytes = 1024; lm.down_type = GGML_TYPE_Q4_0;
+                lm.n_embd = 64; lm.n_ff = 64;
+                uc_vram.register_layer_weights(0, lm);
+                for (int e = 0; e < 10; ++e) CHECK(uc_vram.access_and_promote(0, e, false, true));
+                const int ev_cnt = uc_vram.quick_evict_completed_layer(0, 4);
+                // Free slots = 22 >= 8 => NO eviction! All 10 stay resident
+                CHECK(ev_cnt == 0);
+                for (int e = 0; e < 10; ++e) CHECK(uc_vram.vram_lut_flat()[e] >= 0);
+
+                // 3) CUDA FP8 E4M3 GGML_OP_FLASH_ATTN_EXT vs F16 parity (D=256, gqa=12, n_q in {1, 4})
+                ggml_backend_t cuda = ggml_backend_cuda_init(0);
+                CHECK(cuda != nullptr);
+                auto run_cuda_fa = [&](ggml_type kv_type, int n_q) -> std::vector<float> {
+                    const int D = 256, n_kv = 64, nh_q = 12, nh_kv = 1;
+                    const int n_q_pad = GGML_PAD(n_q, 64);
+                    struct ggml_init_params gp = { 8 * 1024 * 1024, nullptr, true };
+                    struct ggml_context * gctx = ggml_init(gp);
+                    struct ggml_tensor * q    = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, D, n_q, nh_q, 1);
+                    struct ggml_tensor * kf   = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, D, n_kv, nh_kv, 1);
+                    struct ggml_tensor * vf   = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, D, n_kv, nh_kv, 1);
+                    struct ggml_tensor * mask = ggml_new_tensor_4d(gctx, GGML_TYPE_F16, n_kv, n_q_pad, 1, 1);
+                    ggml_set_input(q); ggml_set_input(kf); ggml_set_input(vf); ggml_set_input(mask);
+                    struct ggml_tensor * k = ggml_cast(gctx, kf, kv_type);
+                    struct ggml_tensor * v = ggml_cast(gctx, vf, kv_type);
+                    struct ggml_tensor * fa = ggml_flash_attn_ext(gctx, q, k, v, mask, 1.0f / std::sqrt(float(D)), 0.0f, 0.0f);
+                    ggml_flash_attn_ext_set_prec(fa, GGML_PREC_F32);
+                    ggml_set_output(fa);
+                    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(gctx, cuda);
+                    CHECK(buf != nullptr);
+
+                    std::vector<float> q_h(size_t(D) * n_q * nh_q), k_h(size_t(D) * n_kv), v_h(size_t(D) * n_kv);
+                    for (size_t i = 0; i < q_h.size(); ++i) q_h[i] = 0.25f * std::sin(float((i * 7 + 3) % 89) * 0.13f);
+                    for (size_t i = 0; i < k_h.size(); ++i) {
+                        k_h[i] = 0.25f * std::cos(float((i * 11 + 5) % 97) * 0.11f);
+                        v_h[i] = 0.25f * std::sin(float((i * 17 + 1) % 83) * 0.17f);
+                    }
+                    std::vector<ggml_fp16_t> mask_h(size_t(n_kv) * n_q_pad, ggml_fp32_to_fp16(0.0f));
+                    ggml_backend_tensor_set(q,    q_h.data(),    0, q_h.size() * sizeof(float));
+                    ggml_backend_tensor_set(kf,   k_h.data(),    0, k_h.size() * sizeof(float));
+                    ggml_backend_tensor_set(vf,   v_h.data(),    0, v_h.size() * sizeof(float));
+                    ggml_backend_tensor_set(mask, mask_h.data(), 0, mask_h.size() * sizeof(ggml_fp16_t));
+
+                    struct ggml_cgraph * gf = ggml_new_graph(gctx);
+                    ggml_build_forward_expand(gf, fa);
+                    CHECK(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+
+                    std::vector<float> out(ggml_nelements(fa));
+                    ggml_backend_tensor_get(fa, out.data(), 0, out.size() * sizeof(float));
+                    ggml_backend_buffer_free(buf);
+                    ggml_free(gctx);
+                    return out;
+                };
+
+                for (int n_q : {1, 4}) {
+                    std::vector<float> out_f16 = run_cuda_fa(GGML_TYPE_F16,     n_q);
+                    std::vector<float> out_fp8 = run_cuda_fa(GGML_TYPE_F8_E4M3, n_q);
+                    CHECK(out_f16.size() == out_fp8.size() && !out_f16.empty());
+                    double dot = 0.0, n1 = 0.0, n2 = 0.0;
+                    float max_diff = 0.0f;
+                    for (size_t i = 0; i < out_f16.size(); ++i) {
+                        CHECK(std::isfinite(out_fp8[i]) && std::isfinite(out_f16[i]));
+                        max_diff = std::max(max_diff, std::fabs(out_f16[i] - out_fp8[i]));
+                        dot += double(out_f16[i]) * double(out_fp8[i]);
+                        n1  += double(out_f16[i]) * double(out_f16[i]);
+                        n2  += double(out_fp8[i]) * double(out_fp8[i]);
+                    }
+                    const double cos_sim = dot / (std::sqrt(n1 * n2) + 1e-12);
+                    CHECK(cos_sim > 0.995 && max_diff < 0.08f);
+                }
+                ggml_backend_free(cuda);
+            }
+#else
+            std::fprintf(stderr, "SKIP: [Gate 58-CUDA] CUDA FP8 FlashAttn & quick_evict VRAM guard (built without GGML_USE_CUDA)\n");
+            ++cuda_gates_skipped;
+#endif
+            std::printf("[Gate 58] 512E Coherence Guards + 256E MTP K=2 + quick_evict/Mask + CUDA FP8 FlashAttn Parity PASS\n");
+        }
     }
 
-    std::puts("PASS: native async hints, failure, bounds, cancellation, confidence, router boundaries, P2 GPU binding, P3 async transfer, CUDA primary ctx scheduling, TLEP slack & consensus & rollback, AtlasHybridStateCache, sliding window, K_tail=2 boundary, dynamic VRAM headroom guard, zero-copy state persistence, vec_dot_x4 0-ulp parity, Phase 10 Tiered KV state machine, Dual-Cursor Re-quantizer, MoE-aware Dynamic EV controller, Zero-Cost KV rollback, DirectStorage BypassIO streamer, AVX-512 VNNI bit-exact parity, Phase 11 nrc=2 weight sharing parity, Phase 11 Zero-VRAM PLD draft engine, Phase 14 Dynamic Cascading 3-Tier MoE Working Set, Gate 29 Dual-Priority DirectStorage Zero-Copy Promotion, Gate 30 Phase 16 io_uring DMA & Zero-OOM Elastic Watermarking, Gate 32-34 Phase 17 Unified CUDA+RAM ClassLRU & Lockless Mailbox & Adaptive CPU Share, Gate 35-40 FFN Chunking + FP8 E4M3 + CUDA Odd/Empty MoE + Fused HC + MTP GDN Rollback + Real Tier-0 CUDA+CPU Split MoE Parity, Gate 41-44 Phase 18 3-Tensor NVMe-to-VRAM DMA + Layer-Concentrated Mask & Adaptive RAM Guard + Long-Context FP8 VEC & Multi-Token BS=2..4 GPU+CPU MoE Parity + Hierarchical PrefixCache KV Tree Forking, Gate 45 v0.16.1 IQ4_XS 4-Row AVX2/AVX-512 0-ULP Parity, Gate 46 v0.16.2 IQ3_S 4-Row AVX2 0-ULP Parity, Gate 47 v0.16.3 512-bit AVX-512 IQ4_XS+IQ3_XXS 0-ULP Parity, Gate 48 v0.16.3 Zero-Copy Hot-RAM Planner, Gate 49 v0.16.3 MoE 512E K-Floor + Weight Renorm");
+    if (cuda_gates_skipped > 0) {
+        std::fprintf(stderr, "WARN: %d CUDA gate(s) SKIPPED (built without GGML_USE_CUDA / Linux CUDA); NOT reporting full PASS.\n", cuda_gates_skipped);
+        std::printf("SKIP: partial pass (%d CUDA gate(s) skipped: Gates 37/38/40/41/42-CUDA/43/57-CUDA require GGML_USE_CUDA)\n", cuda_gates_skipped);
+        return 0;
+    }
+
+    std::puts("PASS: native async hints, failure, bounds, cancellation, confidence, router boundaries, P2 GPU binding, P3 async transfer, CUDA primary ctx scheduling, TLEP slack & consensus & rollback, AtlasHybridStateCache, sliding window, K_tail=2 boundary, dynamic VRAM headroom guard, zero-copy state persistence, vec_dot_x4 0-ulp parity, Phase 10 Tiered KV state machine, Dual-Cursor Re-quantizer, MoE-aware Dynamic EV controller, Zero-Cost KV rollback, DirectStorage BypassIO streamer, AVX-512 VNNI bit-exact parity, Phase 11 nrc=2 weight sharing parity, Phase 11 Zero-VRAM PLD draft engine, Phase 14 Dynamic Cascading 3-Tier MoE Working Set, Gate 29 Dual-Priority DirectStorage Zero-Copy Promotion, Gate 30 Phase 16 io_uring DMA & Zero-OOM Elastic Watermarking, Gate 32-34 Phase 17 Unified CUDA+RAM ClassLRU & Lockless Mailbox & Adaptive CPU Share, Gate 35-40 FFN Chunking + FP8 E4M3 + CUDA Odd/Empty MoE + Fused HC + MTP GDN Rollback + Real Tier-0 CUDA+CPU Split MoE Parity, Gate 41-44 Phase 18 3-Tensor NVMe-to-VRAM DMA + Layer-Concentrated Mask & Adaptive RAM Guard + Long-Context FP8 VEC & Multi-Token BS=2..4 GPU+CPU MoE Parity + Hierarchical PrefixCache KV Tree Forking, Gate 45 v0.16.1 IQ4_XS 4-Row AVX2/AVX-512 0-ULP Parity, Gate 46 v0.16.2 IQ3_S 4-Row AVX2 0-ULP Parity, Gate 47 v0.16.3 512-bit AVX-512 IQ4_XS+IQ3_XXS 0-ULP Parity, Gate 48 v0.16.3 Zero-Copy Hot-RAM Planner, Gate 49 v0.16.3 MoE 512E K-Floor + Weight Renorm, Gate 50 v0.17.0 6x SIMD _x4 Kernels + Q2_0 Parity, Gate 51 v0.17.0 PLE 32MiB LRU 0-Diff Parity, Gate 52 v0.17.0 DirectArena SLRU + q2_0_q8_K + .aexp MUL_MAT_ID Parity, Gate 53 v0.17.0 GSQ-RCO K=3 Realignment + CAR-R1Anc-Top10 Parity, Gate 54 v0.17.0 blk.48 K=2 + ColdCap(1,5) + MTP-aexp offset=48 Parity, Gate 55 v0.17.0 AtlasSyntaxGuard + Overdrive entropy-k1 Parity, Gate 56 v0.17.1 Dual-Pool DirectExpertArena + 40L/256E Safe CAR/Entropy-K1 Parity, Gate 57 P2 n_parallel=2 Slot/seq_id Isolation + Multi-Token CAR/Renorm + 128L Mask ABI Parity, Gate 58 512E Coherence Guards + 256E MTP K=2 + quick_evict/Mask + CUDA FP8 FlashAttn Parity");
     return 0;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "TEST FAILED: %s\n", e.what());

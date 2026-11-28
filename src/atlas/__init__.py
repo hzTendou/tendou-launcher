@@ -1,14 +1,4 @@
-"""Atlas Engine V1 package."""
-__version__ = "1.0.0"
+"""Tendou Launcher (Atlas) Python control plane package."""
+__version__ = "0.17.1-stable"
 
-from .spice_scheduler import ConfidenceTier, SpiceScheduler
-from .od_moe import ODMoEPrefetcher
-from .tutti_pipeline import TuttiPipeline, TuttiRequest
-
-__all__ = [
-    "ConfidenceTier",
-    "SpiceScheduler",
-    "ODMoEPrefetcher",
-    "TuttiPipeline",
-    "TuttiRequest",
-]
+__all__ = ["__version__"]

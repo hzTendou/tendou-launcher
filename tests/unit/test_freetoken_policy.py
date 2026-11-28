@@ -1,5 +1,5 @@
 import pytest
-from src.atlas.freetoken_policy import (
+from tests.simulators.freetoken_policy import (
     LRUExpertCache,
     BandwidthCeilingPolicy,
     DoubleBufferPrefillPlanner,

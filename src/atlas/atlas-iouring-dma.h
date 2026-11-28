@@ -13,7 +13,16 @@
 
 #if defined(_WIN32)
 #include <malloc.h>
+#include <io.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #elif defined(__linux__)
+#include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 #include <dlfcn.h>
@@ -71,6 +80,7 @@ struct AppIoUring {
     __u8 int_flags;
     __u8 pad[3];
     unsigned pad2;
+    uint64_t abi_tail_pad[32]; // Guard against larger struct io_uring in newer liburing.so.2 ABI
 };
 
 typedef int (*fn_io_uring_queue_init_params)(unsigned entries, struct AppIoUring * ring, struct io_uring_params * p);
@@ -92,6 +102,9 @@ struct DmaSlot {
     void    * dev_vram_ptr     = nullptr;
     size_t    size_bytes       = 0;
     size_t    payload_offset   = 0;
+    size_t    aligned_bytes    = 0;
+    uint64_t  aligned_offset   = 0;
+    int       active_fd        = -1;
     int       layer            = -1;
     int       expert_id        = -1;
     uint64_t  file_offset      = 0;
@@ -137,14 +150,26 @@ public:
     ~DirectStorageIoUringDMA() {
         shutdown_uring();
         free_pinned_ring();
-        for (int i = 0; i < 3; ++i) {
-            if (fds_[i] >= 0) {
-#if defined(__linux__)
-                close(fds_[i]);
-#endif
-                fds_[i] = -1;
+        // Close each unique owned fd at most once (avoid double-close when fd_ aliases fds_[0] or shards share fd)
+        int closed[4] = {-1, -1, -1, -1};
+        int n_closed = 0;
+        auto close_once = [&](int f) {
+            if (f < 0) return;
+            for (int k = 0; k < n_closed; ++k) {
+                if (closed[k] == f) return;
             }
+            closed[n_closed++] = f;
+#if defined(__linux__)
+            close(f);
+#elif defined(_WIN32)
+            _close(f);
+#endif
+        };
+        for (int i = 0; i < 3; ++i) {
+            close_once(fds_[i]);
+            fds_[i] = -1;
         }
+        close_once(fd_);
         fd_ = -1;
     }
 
@@ -154,6 +179,20 @@ public:
 
     void set_blob_fd(int blob_idx, int fd) {
         if (blob_idx >= 0 && blob_idx < 3) {
+            const int old_fd = fds_[blob_idx];
+            if (old_fd >= 0 && old_fd != fd) {
+                bool aliased = (blob_idx != 0 && old_fd == fd_);
+                for (int i = 0; i < 3; ++i) {
+                    if (i != blob_idx && fds_[i] == old_fd) aliased = true;
+                }
+                if (!aliased) {
+#if defined(__linux__)
+                    close(old_fd);
+#elif defined(_WIN32)
+                    _close(old_fd);
+#endif
+                }
+            }
             fds_[blob_idx] = fd;
             if (blob_idx == 0) fd_ = fd;
         }
@@ -217,6 +256,9 @@ public:
         s.expert_id = expert;
         s.file_offset = file_offset;
         s.payload_offset = offset_diff;
+        s.aligned_offset = aligned_offset;
+        s.aligned_bytes = aligned_bytes;
+        s.active_fd = active_fd;
         s.size_bytes = bytes;
         s.in_flight = true;
         s.is_completed = false;
@@ -233,21 +275,47 @@ public:
                 sqe->addr = (uint64_t)s.host_pinned_ptr;
                 sqe->len = aligned_bytes;
                 sqe->user_data = (uint64_t)&s;
-                int ret = fn_submit_(&ring_);
+                int ret = 0;
+                do {
+                    ret = fn_submit_(&ring_);
+                } while (ret == -EINTR);
                 if (ret >= 0) {
                     return true;
                 }
             }
         }
 
-        // Fallback: synchronous aligned pread (fast on kernel ntfs3)
-        ssize_t n = pread(active_fd, s.host_pinned_ptr, aligned_bytes, aligned_offset);
-        if (n >= 0) {
+        // Fallback: synchronous aligned pread with EINTR + short-read completion
+        if (pread_exact_linux(active_fd, s.host_pinned_ptr, aligned_bytes, aligned_offset, offset_diff + bytes)) {
             s.in_flight = false;
             s.is_completed = true;
             completed_requests_++;
             bytes_streamed_ += bytes;
             return true;
+        }
+#elif defined(_WIN32)
+        HANDLE hFile = (HANDLE)_get_osfhandle(active_fd);
+        if (hFile != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            ov.Offset = static_cast<DWORD>(aligned_offset & 0xFFFFFFFFULL);
+            ov.OffsetHigh = static_cast<DWORD>((aligned_offset >> 32) & 0xFFFFFFFFULL);
+            DWORD bytes_read = 0;
+            BOOL ok = ReadFile(hFile, s.host_pinned_ptr, static_cast<DWORD>(aligned_bytes), &bytes_read, &ov);
+            if (!ok) {
+                const DWORD err = GetLastError();
+                if (err == ERROR_IO_PENDING) {
+                    ok = GetOverlappedResult(hFile, &ov, &bytes_read, TRUE);
+                } else if (err == ERROR_HANDLE_EOF) {
+                    ok = TRUE;
+                }
+            }
+            if (ok) {
+                s.in_flight = false;
+                s.is_completed = true;
+                completed_requests_++;
+                bytes_streamed_ += bytes;
+                return true;
+            }
         }
 #endif
         s.in_flight = false;
@@ -270,8 +338,37 @@ public:
                 int ret = fn_wait_cqes_(&ring_, &cqe, 1, nullptr, nullptr);
                 if (ret == 0 && cqe) {
                     DmaSlot * completed_slot = (DmaSlot *)cqe->user_data;
-                    const bool ok = (cqe->res >= 0);
+                    const int res = cqe->res;
+                    if (ring_.cq.khead) {
+                        __atomic_store_n(ring_.cq.khead, *ring_.cq.khead + 1, __ATOMIC_RELEASE);
+                    }
                     if (completed_slot) {
+                        bool ok = false;
+                        const size_t min_needed = completed_slot->payload_offset + completed_slot->size_bytes;
+                        if (res >= 0) {
+                            const size_t got = size_t(res);
+                            if (got >= min_needed) {
+                                ok = true;
+                            } else if (completed_slot->active_fd >= 0 && completed_slot->host_pinned_ptr != nullptr &&
+                                       got < completed_slot->aligned_bytes) {
+                                // Handle short io_uring read by reading the remaining tail safely
+                                ok = pread_exact_linux(
+                                    completed_slot->active_fd,
+                                    completed_slot->host_pinned_ptr + got,
+                                    completed_slot->aligned_bytes - got,
+                                    completed_slot->aligned_offset + got,
+                                    min_needed - got);
+                            }
+                        } else if (res == -EINTR || res == -EAGAIN) {
+                            if (completed_slot->active_fd >= 0 && completed_slot->host_pinned_ptr != nullptr) {
+                                ok = pread_exact_linux(
+                                    completed_slot->active_fd,
+                                    completed_slot->host_pinned_ptr,
+                                    completed_slot->aligned_bytes,
+                                    completed_slot->aligned_offset,
+                                    min_needed);
+                            }
+                        }
                         completed_slot->in_flight = false;
                         completed_slot->is_completed = ok;
                         if (ok) {
@@ -279,11 +376,8 @@ public:
                             bytes_streamed_ += completed_slot->size_bytes;
                         }
                     }
-                    if (ring_.cq.khead) {
-                        __atomic_store_n(ring_.cq.khead, *ring_.cq.khead + 1, __ATOMIC_RELEASE);
-                    }
                 } else {
-                    if (ret == -4) { // -EINTR
+                    if (ret == -EINTR) {
                         continue;
                     }
                     s.in_flight = false;
@@ -319,7 +413,7 @@ public:
         }
         if (payload_off + bytes > SLOT_SIZE) return false;
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
         // High-priority asynchronous CUDA memory copy: host pinned staging -> device VRAM
         const CudaDmaApi & api = get_cuda_api();
         if (ensure_cuda_ctx(api) && api.fnMemcpyHtoD) {
@@ -562,8 +656,21 @@ private:
     std::atomic<uint64_t> dma_transfers_{0};
     std::atomic<uint64_t> bytes_streamed_{0};
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
     struct CudaDmaApi {
+#if defined(_WIN32)
+        using cuInit_t                   = int (__stdcall *)(unsigned int);
+        using cuCtxGetCurrent_t          = int (__stdcall *)(void **);
+        using cuDevicePrimaryCtxRetain_t = int (__stdcall *)(void **, int);
+        using cuCtxSetCurrent_t          = int (__stdcall *)(void *);
+        using cuMemcpyHtoDAsync_t        = int (__stdcall *)(void *, const void *, size_t, void *);
+        using cuStreamSync_t             = int (__stdcall *)(void *);
+        using cuEventCreate_t            = int (__stdcall *)(void **, unsigned int);
+        using cuEventDestroy_t           = int (__stdcall *)(void *);
+        using cuEventRecord_t            = int (__stdcall *)(void *, void *);
+        using cuEventQuery_t             = int (__stdcall *)(void *);
+        using cuEventSync_t              = int (__stdcall *)(void *);
+#else
         using cuInit_t                   = int (*)(unsigned int);
         using cuCtxGetCurrent_t          = int (*)(void **);
         using cuDevicePrimaryCtxRetain_t = int (*)(void **, int);
@@ -575,6 +682,7 @@ private:
         using cuEventRecord_t            = int (*)(void *, void *);
         using cuEventQuery_t             = int (*)(void *);
         using cuEventSync_t              = int (*)(void *);
+#endif
 
         bool                       loaded         = false;
         cuInit_t                   fnInit         = nullptr;
@@ -595,21 +703,32 @@ private:
         static CudaDmaApi s_api;
         std::lock_guard<std::mutex> lk(s_api_mtx);
         if (!s_api.loaded) {
+#if defined(_WIN32)
+            HMODULE hCuda = GetModuleHandleA("nvcuda.dll");
+            if (!hCuda) hCuda = LoadLibraryA("nvcuda.dll");
+            auto sym = [&](const char * name) -> void * {
+                return hCuda ? reinterpret_cast<void *>(GetProcAddress(hCuda, name)) : nullptr;
+            };
+#else
             void * hCuda = atlas_get_libcuda_handle();
+            auto sym = [&](const char * name) -> void * {
+                return hCuda ? dlsym(hCuda, name) : nullptr;
+            };
+#endif
             if (hCuda) {
-                s_api.fnInit       = (CudaDmaApi::cuInit_t)dlsym(hCuda, "cuInit");
-                s_api.fnGetCtx     = (CudaDmaApi::cuCtxGetCurrent_t)dlsym(hCuda, "cuCtxGetCurrent");
-                s_api.fnRetainCtx  = (CudaDmaApi::cuDevicePrimaryCtxRetain_t)dlsym(hCuda, "cuDevicePrimaryCtxRetain");
-                s_api.fnSetCtx     = (CudaDmaApi::cuCtxSetCurrent_t)dlsym(hCuda, "cuCtxSetCurrent");
-                s_api.fnMemcpyHtoD = (CudaDmaApi::cuMemcpyHtoDAsync_t)dlsym(hCuda, "cuMemcpyHtoDAsync_v2");
-                if (!s_api.fnMemcpyHtoD) s_api.fnMemcpyHtoD = (CudaDmaApi::cuMemcpyHtoDAsync_t)dlsym(hCuda, "cuMemcpyHtoDAsync");
-                s_api.fnStreamSync   = (CudaDmaApi::cuStreamSync_t)dlsym(hCuda, "cuStreamSynchronize");
-                s_api.fnEventCreate  = (CudaDmaApi::cuEventCreate_t)dlsym(hCuda, "cuEventCreate");
-                s_api.fnEventDestroy = (CudaDmaApi::cuEventDestroy_t)dlsym(hCuda, "cuEventDestroy_v2");
-                if (!s_api.fnEventDestroy) s_api.fnEventDestroy = (CudaDmaApi::cuEventDestroy_t)dlsym(hCuda, "cuEventDestroy");
-                s_api.fnEventRecord  = (CudaDmaApi::cuEventRecord_t)dlsym(hCuda, "cuEventRecord");
-                s_api.fnEventQuery   = (CudaDmaApi::cuEventQuery_t)dlsym(hCuda, "cuEventQuery");
-                s_api.fnEventSync    = (CudaDmaApi::cuEventSync_t)dlsym(hCuda, "cuEventSynchronize");
+                s_api.fnInit       = (CudaDmaApi::cuInit_t)sym("cuInit");
+                s_api.fnGetCtx     = (CudaDmaApi::cuCtxGetCurrent_t)sym("cuCtxGetCurrent");
+                s_api.fnRetainCtx  = (CudaDmaApi::cuDevicePrimaryCtxRetain_t)sym("cuDevicePrimaryCtxRetain");
+                s_api.fnSetCtx     = (CudaDmaApi::cuCtxSetCurrent_t)sym("cuCtxSetCurrent");
+                s_api.fnMemcpyHtoD = (CudaDmaApi::cuMemcpyHtoDAsync_t)sym("cuMemcpyHtoDAsync_v2");
+                if (!s_api.fnMemcpyHtoD) s_api.fnMemcpyHtoD = (CudaDmaApi::cuMemcpyHtoDAsync_t)sym("cuMemcpyHtoDAsync");
+                s_api.fnStreamSync   = (CudaDmaApi::cuStreamSync_t)sym("cuStreamSynchronize");
+                s_api.fnEventCreate  = (CudaDmaApi::cuEventCreate_t)sym("cuEventCreate");
+                s_api.fnEventDestroy = (CudaDmaApi::cuEventDestroy_t)sym("cuEventDestroy_v2");
+                if (!s_api.fnEventDestroy) s_api.fnEventDestroy = (CudaDmaApi::cuEventDestroy_t)sym("cuEventDestroy");
+                s_api.fnEventRecord  = (CudaDmaApi::cuEventRecord_t)sym("cuEventRecord");
+                s_api.fnEventQuery   = (CudaDmaApi::cuEventQuery_t)sym("cuEventQuery");
+                s_api.fnEventSync    = (CudaDmaApi::cuEventSync_t)sym("cuEventSynchronize");
                 s_api.loaded = true;
             }
         }
@@ -681,6 +800,7 @@ private:
         }
     }
 
+#if defined(__linux__)
     struct AppIoUring ring_{};
     void * liburing_handle_ = nullptr;
     fn_io_uring_queue_init_params fn_init_params_ = nullptr;
@@ -689,6 +809,7 @@ private:
     fn_io_uring_get_sqe           fn_get_sqe_ = nullptr;
     fn_io_uring_submit            fn_submit_ = nullptr;
     fn_io_uring_wait_cqes         fn_wait_cqes_ = nullptr;
+#endif
 #else
     void * cuda_create_and_record_event() const { return nullptr; }
     static bool cuda_query_event_complete(void *) { return true; }
@@ -746,8 +867,35 @@ private:
         }
     }
 
+#if defined(__linux__)
+    static bool pread_exact_linux(int fd, uint8_t * dst, size_t req_bytes, uint64_t offset, size_t min_needed) noexcept {
+        if (fd < 0 || !dst || req_bytes == 0) return false;
+        size_t total = 0;
+        while (total < req_bytes) {
+            ssize_t n = pread(fd, dst + total, req_bytes - total, static_cast<off_t>(offset + total));
+            if (n > 0) {
+                total += size_t(n);
+            } else if (n == 0) {
+                // EOF reached: succeed if full payload was read (trailing sector padding)
+                if (total >= min_needed) {
+                    if (total < req_bytes) {
+                        std::memset(dst + total, 0, req_bytes - total);
+                    }
+                    return true;
+                }
+                return false;
+            } else {
+                if (errno == EINTR) continue;
+                return false;
+            }
+        }
+        return total >= min_needed;
+    }
+#endif
+
     void init_uring() {
 #if defined(__linux__)
+        std::memset(&ring_, 0, sizeof(ring_));
         liburing_handle_ = dlopen("liburing.so.2", RTLD_NOW);
         if (!liburing_handle_) {
             liburing_handle_ = dlopen("liburing.so", RTLD_NOW);
@@ -760,7 +908,7 @@ private:
             fn_submit_      = (fn_io_uring_submit)dlsym(liburing_handle_, "io_uring_submit");
             fn_wait_cqes_   = (fn_io_uring_wait_cqes)dlsym(liburing_handle_, "io_uring_wait_cqes");
 
-            if (fn_init_params_ && fn_exit_ && fn_get_sqe_ && fn_submit_) {
+            if (fn_init_params_ && fn_exit_ && fn_get_sqe_ && fn_submit_ && fn_wait_cqes_) {
                 struct io_uring_params params{};
                 params.flags = IORING_SETUP_SQPOLL; // Kernel SQ polling thread
                 params.sq_thread_idle = 2000;
@@ -772,7 +920,7 @@ private:
                 }
             }
 
-            if (fn_init_ && fn_exit_ && fn_get_sqe_ && fn_submit_) {
+            if (fn_init_ && fn_exit_ && fn_get_sqe_ && fn_submit_ && fn_wait_cqes_) {
                 int ret = fn_init_(RING_ENTRIES, &ring_, 0);
                 if (ret == 0) {
                     ring_initialized_ = true;

@@ -7,8 +7,22 @@ import {
   Save,
   Terminal,
 } from 'lucide-react';
-import { studioApi } from '../api/client';
+import { clampParallelSlots, studioApi } from '../api/client';
 import type { ConfigPreset, ConfigResponse, SettingFieldSchema, SettingsSchemaResponse } from '../types/api';
+
+const PARALLEL_SLOTS_FALLBACK_FIELD: SettingFieldSchema = {
+  key: 'n_parallel',
+  label: 'Parallel Slots',
+  group: 'core',
+  type: 'number',
+  cli_flag: '--atlas-parallel',
+  description:
+    'Concurrent continuous-batching inference slots (1–8). Keep 1 for maximum single-stream Neural MTP speed; increase for multi-agent concurrency.',
+  min: 1,
+  max: 8,
+  step: 1,
+  quick_values: [1, 2, 4, 8],
+};
 
 interface SettingsPageProps {
   onApplied: () => void;
@@ -19,6 +33,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
   const [presets, setPresets] = useState<ConfigPreset[]>([]);
   const [configRes, setConfigRes] = useState<ConfigResponse | null>(null);
   const [draft, setDraft] = useState<Record<string, unknown>>({});
+  const [rawNumberInputs, setRawNumberInputs] = useState<Record<string, string>>({});
   const [activeGroup, setActiveGroup] = useState<string>('core');
   const [activePreset, setActivePreset] = useState<string>('custom');
   const [cliPlatform, setCliPlatform] = useState<'linux' | 'windows'>('linux');
@@ -38,6 +53,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
       setPresets(pr.presets);
       setConfigRes(cfg);
       setDraft(cfg.settings);
+      setRawNumberInputs({});
     } catch (err) {
       setToast({ kind: 'err', msg: err instanceof Error ? err.message : 'Failed to load settings' });
     }
@@ -47,6 +63,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
     void loadAll();
   }, [loadAll]);
 
+  const presetModelKey = String(draft.model_path ?? draft.model ?? '');
+  useEffect(() => {
+    if (!schema) return;
+    let cancelled = false;
+    studioApi
+      .getPresets(presetModelKey || undefined)
+      .then((pr) => {
+        if (!cancelled) setPresets(pr.presets);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [schema, presetModelKey]);
+
   const setField = (key: string, val: unknown) => {
     setActivePreset('custom');
     setDraft((prev) => ({ ...prev, [key]: val }));
@@ -55,6 +86,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
   const applyPreset = (p: ConfigPreset) => {
     setActivePreset(p.id);
     setDraft((prev) => ({ ...prev, ...p.overrides }));
+    setRawNumberInputs({});
     setToast({ kind: 'ok', msg: `Preset "${p.name}" staged. Save or Save & Restart to apply.` });
   };
 
@@ -77,6 +109,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
       draft.boost === false ? '--no-boost' : '--boost',
       '--boost-level', String(draft.boost_level ?? 2),
     );
+    const nParallel = clampParallelSlots(Number(draft.n_parallel ?? 1));
+    if (nParallel > 1) {
+      parts.push('--atlas-parallel', String(nParallel));
+    }
     if (draft.gpu === false) {
       parts.push('--cpu-only');
     } else {
@@ -148,6 +184,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
         '--tlep-bw', String(draft.tlep_bw ?? 128),
       );
     }
+    if (draft.aexp_path) parts.push('--aexp-path', String(draft.aexp_path));
+    if (draft.mtp_aexp_path) parts.push('--mtp-aexp-path', String(draft.mtp_aexp_path));
+    if (draft.atlas_car) parts.push('--atlas-car', '--atlas-car-ratio', String(draft.atlas_car_ratio ?? 2.0));
+    if (draft.atlas_coldcap) parts.push('--atlas-coldcap');
+    if (Number(draft.atlas_relax_alpha ?? 0) > 0) parts.push('--atlas-relax-alpha', String(draft.atlas_relax_alpha));
+    if (draft.atlas_entropy_k1) parts.push('--atlas-entropy-k1');
 
     const prefix = cliPlatform === 'windows' ? 'start_server.cmd ' : './start_server.sh ';
     const quoteArg = (p: string) =>
@@ -179,6 +221,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
       const updated = await studioApi.saveConfig(draft);
       setConfigRes(updated);
       setDraft(updated.settings);
+      setRawNumberInputs({});
       setToast({ kind: 'ok', msg: 'Profile saved to config/studio_profile.json.' });
       onApplied();
     } catch (err) {
@@ -357,11 +400,35 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
                 max={field.max}
                 step={field.step ?? 1}
                 placeholder={field.placeholder ?? ''}
-                value={val === null || val === undefined ? '' : String(val)}
+                value={
+                  rawNumberInputs[field.key] !== undefined
+                    ? rawNumberInputs[field.key]
+                    : val === null || val === undefined
+                      ? ''
+                      : String(val)
+                }
                 onChange={(e) => {
                   const s = e.target.value;
-                  if (s === '' && field.nullable) setField(field.key, null);
-                  else if (s !== '') setField(field.key, Number(s));
+                  setRawNumberInputs((prev) => ({ ...prev, [field.key]: s }));
+                  if (s === '') {
+                    if (field.nullable) setField(field.key, null);
+                  } else {
+                    const parsed = Number(s);
+                    if (Number.isFinite(parsed)) {
+                      setField(
+                        field.key,
+                        field.key === 'n_parallel' ? clampParallelSlots(parsed) : parsed,
+                      );
+                    }
+                  }
+                }}
+                onBlur={() => {
+                  setRawNumberInputs((prev) => {
+                    if (prev[field.key] === undefined) return prev;
+                    const next = { ...prev };
+                    delete next[field.key];
+                    return next;
+                  });
                 }}
                 className="w-full rounded-xl px-3 py-1.5 text-xs font-mono-num focus:outline-none"
                 style={{
@@ -376,7 +443,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
                     <button
                       key={String(qv)}
                       type="button"
-                      onClick={() => setField(field.key, qv)}
+                      onClick={() => {
+                        setRawNumberInputs((prev) => {
+                          if (prev[field.key] === undefined) return prev;
+                          const next = { ...prev };
+                          delete next[field.key];
+                          return next;
+                        });
+                        setField(field.key, qv);
+                      }}
                       className="px-2.5 py-0.5 rounded-full text-[10.5px] font-mono-num cursor-pointer transition-colors"
                       style={{
                         background: val === qv ? 'var(--td-cta-bg)' : 'var(--td-surface-2)',
@@ -432,7 +507,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
     );
   };
 
-  const visibleFields = (schema?.fields ?? []).filter((f) => f.group === activeGroup);
+  const allFields = useMemo(() => {
+    const base = schema?.fields ?? [];
+    if (base.length === 0) return base;
+    if (base.some((f) => f.key === 'n_parallel')) return base;
+    return [...base, PARALLEL_SLOTS_FALLBACK_FIELD];
+  }, [schema]);
+
+  const visibleFields = useMemo(
+    () => allFields.filter((f) => f.group === activeGroup),
+    [allFields, activeGroup],
+  );
+  const effectiveTotalFlags = schema?.total_flags
+    ? Math.max(schema.total_flags, allFields.length)
+    : 60;
 
   return (
     <div className="h-full flex flex-col overflow-hidden">
@@ -443,7 +531,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
               Engine Configuration
             </h1>
             <p className="text-[13px] mt-0.5" style={{ color: 'var(--td-ink-3)' }}>
-              Complete {schema?.total_flags ?? 52}-flag parameter matrix with live CLI preview and zero-zombie Hot-Swap.
+              Complete {effectiveTotalFlags}-flag parameter matrix with live CLI preview and zero-zombie Hot-Swap.
             </p>
           </div>
           {stagedDiff.length > 0 && (
@@ -461,33 +549,58 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
         </div>
 
         {/* Presets */}
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
           {presets.map((p) => {
             const selected = activePreset === p.id;
+            const extreme = Boolean(p.is_extreme);
             return (
               <button
                 key={p.id}
                 type="button"
                 onClick={() => applyPreset(p)}
-                className="td-card p-4 text-left transition-all cursor-pointer"
+                className="td-card p-4 text-left transition-all cursor-pointer flex flex-col justify-between gap-2.5"
                 style={{
-                  borderColor: selected ? 'var(--td-accent)' : 'var(--td-border)',
+                  borderColor: selected
+                    ? 'var(--td-accent)'
+                    : extreme
+                      ? 'var(--td-amber)'
+                      : 'var(--td-border)',
+                  background: extreme ? 'var(--td-surface-2)' : undefined,
                 }}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[13px] font-semibold" style={{ color: 'var(--td-ink)' }}>
-                    {p.name}
-                  </span>
-                  <span
-                    className="text-[10px] font-mono-num px-2 py-0.5 rounded-full"
-                    style={{ background: 'var(--td-surface-2)', color: 'var(--td-accent)' }}
-                  >
-                    {p.badge}
-                  </span>
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[13px] font-semibold" style={{ color: 'var(--td-ink)' }}>
+                      {p.name}
+                    </span>
+                    <span
+                      className="text-[10px] font-mono-num px-2 py-0.5 rounded-full shrink-0"
+                      style={{
+                        background: extreme ? 'var(--td-amber-soft)' : 'var(--td-surface-2)',
+                        color: extreme ? 'var(--td-amber)' : 'var(--td-accent)',
+                      }}
+                    >
+                      {p.badge}
+                    </span>
+                  </div>
+                  <p className="text-[11.5px] mt-1.5 leading-snug" style={{ color: 'var(--td-ink-3)' }}>
+                    {p.description}
+                  </p>
                 </div>
-                <p className="text-[11.5px] mt-1.5 leading-snug" style={{ color: 'var(--td-ink-3)' }}>
-                  {p.description}
-                </p>
+                {(p.quality_note || p.hardware_note) && (
+                  <div className="flex flex-col gap-1 pt-1.5" style={{ borderTop: '1px solid var(--td-border)' }}>
+                    {p.quality_note && (
+                      <span className="text-[10.5px] font-mono-num" style={{ color: extreme ? 'var(--td-amber)' : 'var(--td-ink-2)' }}>
+                        Kalite: {p.quality_note}
+                      </span>
+                    )}
+                    {p.hardware_note && (
+                      <span className="text-[10.5px] font-mono-num" style={{ color: 'var(--td-ink-3)' }}>
+                        Donanım: {p.hardware_note}
+                      </span>
+                    )}
+                  </div>
+                )}
               </button>
             );
           })}

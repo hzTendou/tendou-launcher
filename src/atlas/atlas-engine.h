@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "ggml.h"
+#include "ggml-atlas.h"
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
 #include "atlas-moe-cache.h"
@@ -80,6 +81,12 @@ public:
     }
 
     void record(const TraceEvent& e) {
+        if (!events_) {
+            std::lock_guard<std::mutex> lk(alloc_mtx_);
+            if (!events_) {
+                events_.reset(new TraceEvent[MAX_EVENTS]);
+            }
+        }
         size_t idx = head_.fetch_add(1, std::memory_order_relaxed);
         if (idx < MAX_EVENTS) {
             events_[idx] = e;
@@ -91,6 +98,7 @@ public:
     }
     
     size_t size() const {
+        if (!events_) return 0;
         size_t h = head_.load(std::memory_order_relaxed);
         return h < MAX_EVENTS ? h : MAX_EVENTS;
     }
@@ -100,8 +108,9 @@ public:
     }
     
 private:
-    GlobalTracer() : events_(new TraceEvent[MAX_EVENTS]) {}
+    GlobalTracer() = default;
     ~GlobalTracer() = default;
+    std::mutex alloc_mtx_;
     
     std::atomic<size_t> head_{0};
     std::unique_ptr<TraceEvent[]> events_;
@@ -361,8 +370,63 @@ struct Config {
     // Phase 18: Layer-Concentrated VRAM Mask, Adaptive RAM Lock Policy & 3-Tensor Direct DMA
     int         vram_layer_cap      = 0;      // 0 = auto (~64 slots/layer); >0 = explicit active GPU MoE layer count; -1 = all layers
     std::string ram_lock_policy     = "auto"; // auto | on | off (prevents <=16 GiB RAM mlock page-cache starvation at K<=5)
+    size_t      ple_cache_mb        = 32;     // v0.17.0: 32 MiB 4-way PLE token embd LRU cache (0 = off)
+    std::string aexp_path           = "";     // v0.17.0: contiguous 4K-aligned .aexp expert container
+    size_t      aexp_ram_mib        = 0;      // 0 = auto fit inside available RAM minus 2.0 GiB OS floor
+    bool        car_enabled         = false;  // v0.17.0 Faz 2: CAR-R1Anc-Top10 cache-aware expert routing
+    float       car_ratio           = 3.8f;   // v0.17.0 Faz 2: resident swap weight threshold (w[j]*ratio >= w[k])
+    std::string mtp_aexp_path       = "";     // v0.17.0 Faz 3: Q2_0 .aexp container for blk.48 MTP draft head
+    bool        coldcap_enabled     = false;  // v0.17.0 Faz 3: ColdCap(1,5) max-1-cold-expert budget when Rank-0 cold
+    float       relax_alpha         = 0.0f;   // v0.17.0 Faz 3: syntax-guarded relaxed speculative verify alpha
+    bool        entropy_k1_enabled  = false;  // v0.17.0 Faz 3: Overdrive confidence-gated K=1 interior routing
+    int         n_parallel          = 1;      // P2: 1..8 concurrent continuous-batching IPC slots (--parallel / --atlas-parallel)
 };
 using AtlasEngineConfig = Config;
+
+// ---------------------------------------------------------------------------
+// v0.17.0 Faz 3: Syntax Guard for JSON / Code / Brace Delimiters
+// ---------------------------------------------------------------------------
+struct AtlasSyntaxGuard {
+    int brace_depth   = 0;
+    int bracket_depth = 0;
+    bool in_fence     = false;
+    bool in_json_kv   = false;
+    std::string tail;
+
+    void reset() {
+        brace_depth = 0;
+        bracket_depth = 0;
+        in_fence = false;
+        in_json_kv = false;
+        tail.clear();
+    }
+
+    void update(const std::string & piece) {
+        for (size_t i = 0; i < piece.size(); ++i) {
+            const char c = piece[i];
+            if (c == '{') ++brace_depth;
+            else if (c == '}') brace_depth = std::max(0, brace_depth - 1);
+            else if (c == '[') ++bracket_depth;
+            else if (c == ']') bracket_depth = std::max(0, bracket_depth - 1);
+            tail.push_back(c);
+            if (tail.size() > 16) tail.erase(0, tail.size() - 16);
+            if (tail.size() >= 3 && tail.compare(tail.size() - 3, 3, "```") == 0) {
+                in_fence = !in_fence;
+                tail.clear();
+            } else if (tail.size() >= 2 &&
+                       (tail.compare(tail.size() - 2, 2, "\":") == 0 || tail.compare(tail.size() - 2, 2, "':") == 0)) {
+                in_json_kv = true;
+            }
+        }
+        if (brace_depth == 0 && bracket_depth == 0 && !in_fence) {
+            in_json_kv = false;
+        }
+    }
+
+    bool active() const noexcept {
+        return brace_depth > 0 || bracket_depth > 0 || in_fence || in_json_kv;
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Phase 18: Hierarchical PrefixCache (Root System Anchor + Turn Boundary KV Tree Forking)
@@ -600,8 +664,8 @@ private:
 // ---------------------------------------------------------------------------
 class SelfLearningLocality {
 public:
-    static constexpr size_t NUM_LAYERS = 48;
-    static constexpr size_t MAX_TRACKED_EXPERTS = 512;  // Full expert range (was 64); 48x512x4 = 96KB, L2-resident
+    static constexpr size_t NUM_LAYERS = GGML_ATLAS_MAX_LAYERS;
+    static constexpr size_t MAX_TRACKED_EXPERTS = 512;
 
     uint32_t expert_cooccurrences[NUM_LAYERS][MAX_TRACKED_EXPERTS] = {};
 
@@ -638,7 +702,7 @@ public:
 // ---------------------------------------------------------------------------
 class ExpertIDMapper {
 public:
-    static constexpr int NUM_LAYERS = 48;
+    static constexpr int NUM_LAYERS = GGML_ATLAS_MAX_LAYERS;
     static constexpr int NUM_EXPERTS = 512;
     static constexpr int TOTAL_EXPERTS = NUM_LAYERS * NUM_EXPERTS;
 
@@ -828,7 +892,7 @@ private:
 // ---------------------------------------------------------------------------
 class CrossLayerGPUPinning {
 public:
-    static constexpr int NUM_LAYERS = 48;
+    static constexpr int NUM_LAYERS = GGML_ATLAS_MAX_LAYERS;
     static constexpr int EXPERTS_PER_LAYER = 512;
     static constexpr int SLOTS_PER_LAYER = 21;
     static constexpr int TOTAL_GPU_EXPERTS = NUM_LAYERS * SLOTS_PER_LAYER; // 1,008 experts
@@ -898,8 +962,8 @@ public:
 class PinnedReductionBuffer {
 public:
     static constexpr size_t LAYER_REDUCE_SIZE = 2560 * sizeof(float); // 10 KB
-    static constexpr size_t NUM_LAYERS = 48;
-    static constexpr size_t TOTAL_SIZE = NUM_LAYERS * LAYER_REDUCE_SIZE; // 480 KB
+    static constexpr size_t NUM_LAYERS = GGML_ATLAS_MAX_LAYERS;
+    static constexpr size_t TOTAL_SIZE = NUM_LAYERS * LAYER_REDUCE_SIZE;
 
     PinnedReductionBuffer() {
 #if defined(_WIN32)
@@ -965,7 +1029,7 @@ public:
 
     void init_cross_layer() {
         pinning_.reset();
-        for (int l = 0; l < 48; ++l) {
+        for (int l = 0; l < CrossLayerGPUPinning::NUM_LAYERS; ++l) {
             for (int s = 0; s < CrossLayerGPUPinning::SLOTS_PER_LAYER; ++s) {
                 buffer_.bind_expert(l, s);
             }
@@ -1096,7 +1160,7 @@ public:
         cache_hits_ = 0;
         cache_misses_ = 0;
         std::unordered_map<ExpertKey, uint32_t, KeyHash> decayed;
-        for (int l = 0; l < 48; ++l) {
+        for (int l = 0; l < CrossLayerGPUPinning::NUM_LAYERS; ++l) {
             for (int s = 0; s < pinning_.active_slots_per_layer; ++s) {
                 int exp = pinning_.slot_to_expert[l][s];
                 if (exp < 0) continue;
@@ -1115,7 +1179,7 @@ public:
         buffer_.clear();
         init_cross_layer();
         if (on_slot_update) {
-            for (int l = 0; l < 48; ++l) {
+            for (int l = 0; l < CrossLayerGPUPinning::NUM_LAYERS; ++l) {
                 for (int s = 0; s < pinning_.active_slots_per_layer; ++s) {
                     on_slot_update(l, -1, s, (int16_t)s);
                 }
@@ -1766,7 +1830,8 @@ inline bool atlas_cuda_host_register(void * ptr, size_t size) {
     auto fnGetCtx = (cuCtxGetCurrent_t)GetProcAddress(hCuda, "cuCtxGetCurrent");
     auto fnRetainCtx = (cuDevicePrimaryCtxRetain_t)GetProcAddress(hCuda, "cuDevicePrimaryCtxRetain");
     auto fnSetCtx = (cuCtxSetCurrent_t)GetProcAddress(hCuda, "cuCtxSetCurrent");
-    auto fnReg = (cuMemHostRegister_t)GetProcAddress(hCuda, "cuMemHostRegister");
+    auto fnReg = (cuMemHostRegister_t)GetProcAddress(hCuda, "cuMemHostRegister_v2");
+    if (!fnReg) fnReg = (cuMemHostRegister_t)GetProcAddress(hCuda, "cuMemHostRegister");
     if (!fnReg) return false;
     if (fnInit) fnInit(0);
     if (fnGetCtx && fnRetainCtx && fnSetCtx) {
@@ -1792,7 +1857,8 @@ inline bool atlas_cuda_host_register(void * ptr, size_t size) {
     auto fnGetCtx = (cuCtxGetCurrent_t)dlsym(hCuda, "cuCtxGetCurrent");
     auto fnRetainCtx = (cuDevicePrimaryCtxRetain_t)dlsym(hCuda, "cuDevicePrimaryCtxRetain");
     auto fnSetCtx = (cuCtxSetCurrent_t)dlsym(hCuda, "cuCtxSetCurrent");
-    auto fnReg = (cuMemHostRegister_t)dlsym(hCuda, "cuMemHostRegister");
+    auto fnReg = (cuMemHostRegister_t)dlsym(hCuda, "cuMemHostRegister_v2");
+    if (!fnReg) fnReg = (cuMemHostRegister_t)dlsym(hCuda, "cuMemHostRegister");
     if (!fnReg) return false;
     if (fnInit) fnInit(0);
     if (fnGetCtx && fnRetainCtx && fnSetCtx) {
@@ -1846,7 +1912,8 @@ inline bool atlas_cuda_mem_get_info(size_t * free_bytes, size_t * total_bytes) {
     auto fnInit = (cuInit_t)GetProcAddress(hCuda, "cuInit");
     auto fnRetain = (cuDevicePrimaryCtxRetain_t)GetProcAddress(hCuda, "cuDevicePrimaryCtxRetain");
     auto fnSet = (cuCtxSetCurrent_t)GetProcAddress(hCuda, "cuCtxSetCurrent");
-    auto fnInfo = (cuMemGetInfo_t)GetProcAddress(hCuda, "cuMemGetInfo");
+    auto fnInfo = (cuMemGetInfo_t)GetProcAddress(hCuda, "cuMemGetInfo_v2");
+    if (!fnInfo) fnInfo = (cuMemGetInfo_t)GetProcAddress(hCuda, "cuMemGetInfo");
     if (!fnInfo) return false;
     if (fnInit) fnInit(0);
     if (fnRetain && fnSet) {
@@ -2191,7 +2258,12 @@ public:
           async_h2d_enabled_(async_h2d) {}
 
     void dispatch_token_group(int layer, int token_idx, const int * experts, int k) {
-        size_t stream_idx = token_idx % num_streams_;
+        size_t stream_idx = size_t(std::max(0, token_idx)) % num_streams_;
+        // Prevent unbounded stream_tasks_ growth across long sessions
+        if (stream_tasks_[stream_idx].size() >= 64) {
+            completed_tasks_[stream_idx] += stream_tasks_[stream_idx].size();
+            stream_tasks_[stream_idx].clear();
+        }
         GroupedGemmTask task;
         task.layer = layer;
         task.token_idx = token_idx;
@@ -2199,7 +2271,7 @@ public:
         task.batch_size = size_t(k);
         task.launch_time = clock::now();
 
-        stream_tasks_[stream_idx].push_back(task);
+        stream_tasks_[stream_idx].push_back(std::move(task));
         invocations_++;
         active_groups_ += (k > 1 ? 1 : 0);
     }
@@ -2496,7 +2568,7 @@ private:
     size_t ram_used_bytes = 0;
     size_t ram_capacity_bytes = 0;
 
-    static constexpr size_t TOTAL_EXPERTS = 48 * 512;
+    static constexpr size_t TOTAL_EXPERTS = size_t(GGML_ATLAS_MAX_LAYERS) * 512;
     std::vector<PhysicalExpert> expert_flat;
     std::vector<MemoryTier> residency_flat;
     std::vector<uint8_t> pinned_flat;
@@ -3773,6 +3845,12 @@ public:
     bool is_bypass_io_supported() const { return bypass_status_.supported; }
     bool is_bypass_io_enabled() const { return bypass_status_.active; }
     uint32_t get_bypass_io_reason() const { return bypass_status_.reason_code; }
+    void sync_from_direct_arena(bool arena_unbuffered) {
+        std::lock_guard<std::mutex> lock(queue_mtx_);
+        bypass_status_.active = arena_unbuffered;
+        bypass_status_.supported = true;
+        bypass_status_.reason_code = arena_unbuffered ? 0U : 2U;
+    }
     size_t get_staging_capacity() const { return STAGING_SLOT_BYTES; }
     bool is_cuda_pinned() const { return cuda_pinned_; }
     int get_demand_slot_count() const { return DEMAND_SLOTS; }
@@ -3988,43 +4066,38 @@ private:
 #endif
     }
 
+    // Lightweight 4 KiB-aligned staging stubs (24 KiB total, 0 bytes mlock'd) instead of 48 MiB mlock waste
+    static constexpr size_t LIGHTWEIGHT_STUB_BYTES = SECTOR_ALIGNMENT;
+
     void allocate_pinned_buffers() {
 #if defined(_WIN32)
         for (int i = 0; i < DEMAND_SLOTS; ++i) {
-            demand_buffers_[i] = VirtualAlloc(nullptr, STAGING_SLOT_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            demand_buffers_[i] = _aligned_malloc(LIGHTWEIGHT_STUB_BYTES, SECTOR_ALIGNMENT);
             demand_slots_[i].destination_ptr = demand_buffers_[i];
             if (demand_buffers_[i]) {
-                register_cuda_host(demand_buffers_[i], STAGING_SLOT_BYTES);
+                register_cuda_host(demand_buffers_[i], LIGHTWEIGHT_STUB_BYTES);
             }
         }
         for (int i = 0; i < PREFETCH_SLOTS; ++i) {
-            prefetch_buffers_[i] = VirtualAlloc(nullptr, STAGING_SLOT_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            prefetch_buffers_[i] = _aligned_malloc(LIGHTWEIGHT_STUB_BYTES, SECTOR_ALIGNMENT);
             prefetch_slots_[i].destination_ptr = prefetch_buffers_[i];
             if (prefetch_buffers_[i]) {
-                register_cuda_host(prefetch_buffers_[i], STAGING_SLOT_BYTES);
+                register_cuda_host(prefetch_buffers_[i], LIGHTWEIGHT_STUB_BYTES);
             }
         }
 #else
         for (int i = 0; i < DEMAND_SLOTS; ++i) {
-            demand_buffers_[i] = std::aligned_alloc(SECTOR_ALIGNMENT, STAGING_SLOT_BYTES);
+            demand_buffers_[i] = std::aligned_alloc(SECTOR_ALIGNMENT, LIGHTWEIGHT_STUB_BYTES);
             demand_slots_[i].destination_ptr = demand_buffers_[i];
             if (demand_buffers_[i]) {
-#if defined(__linux__)
-                madvise(demand_buffers_[i], STAGING_SLOT_BYTES, MADV_HUGEPAGE);
-                mlock(demand_buffers_[i], STAGING_SLOT_BYTES);
-#endif
-                register_cuda_host(demand_buffers_[i], STAGING_SLOT_BYTES);
+                register_cuda_host(demand_buffers_[i], LIGHTWEIGHT_STUB_BYTES);
             }
         }
         for (int i = 0; i < PREFETCH_SLOTS; ++i) {
-            prefetch_buffers_[i] = std::aligned_alloc(SECTOR_ALIGNMENT, STAGING_SLOT_BYTES);
+            prefetch_buffers_[i] = std::aligned_alloc(SECTOR_ALIGNMENT, LIGHTWEIGHT_STUB_BYTES);
             prefetch_slots_[i].destination_ptr = prefetch_buffers_[i];
             if (prefetch_buffers_[i]) {
-#if defined(__linux__)
-                madvise(prefetch_buffers_[i], STAGING_SLOT_BYTES, MADV_HUGEPAGE);
-                mlock(prefetch_buffers_[i], STAGING_SLOT_BYTES);
-#endif
-                register_cuda_host(prefetch_buffers_[i], STAGING_SLOT_BYTES);
+                register_cuda_host(prefetch_buffers_[i], LIGHTWEIGHT_STUB_BYTES);
             }
         }
 #endif
@@ -4035,7 +4108,7 @@ private:
         for (int i = 0; i < DEMAND_SLOTS; ++i) {
             if (demand_buffers_[i]) {
                 unregister_cuda_host(demand_buffers_[i]);
-                VirtualFree(demand_buffers_[i], 0, MEM_RELEASE);
+                _aligned_free(demand_buffers_[i]);
                 demand_buffers_[i] = nullptr;
                 demand_slots_[i].destination_ptr = nullptr;
             }
@@ -4043,7 +4116,7 @@ private:
         for (int i = 0; i < PREFETCH_SLOTS; ++i) {
             if (prefetch_buffers_[i]) {
                 unregister_cuda_host(prefetch_buffers_[i]);
-                VirtualFree(prefetch_buffers_[i], 0, MEM_RELEASE);
+                _aligned_free(prefetch_buffers_[i]);
                 prefetch_buffers_[i] = nullptr;
                 prefetch_slots_[i].destination_ptr = nullptr;
             }
@@ -4052,9 +4125,6 @@ private:
         for (int i = 0; i < DEMAND_SLOTS; ++i) {
             if (demand_buffers_[i]) {
                 unregister_cuda_host(demand_buffers_[i]);
-#if defined(__linux__)
-                munlock(demand_buffers_[i], STAGING_SLOT_BYTES);
-#endif
                 std::free(demand_buffers_[i]);
                 demand_buffers_[i] = nullptr;
                 demand_slots_[i].destination_ptr = nullptr;
@@ -4063,9 +4133,6 @@ private:
         for (int i = 0; i < PREFETCH_SLOTS; ++i) {
             if (prefetch_buffers_[i]) {
                 unregister_cuda_host(prefetch_buffers_[i]);
-#if defined(__linux__)
-                munlock(prefetch_buffers_[i], STAGING_SLOT_BYTES);
-#endif
                 std::free(prefetch_buffers_[i]);
                 prefetch_buffers_[i] = nullptr;
                 prefetch_slots_[i].destination_ptr = nullptr;
@@ -4117,7 +4184,9 @@ struct Runtime {
     bool enable_wavefront_cooking = true;
     bool enable_layer_wise_prefill = true;
     size_t l_prefill_threshold = 64; // Set to 64 as per user request
-    void * d_global_routers[48] = {nullptr};
+    int n_model_layers = 48;
+    int n_cache_layers = 48;
+    void * d_global_routers[GGML_ATLAS_MAX_LAYERS] = {nullptr};
     float * h_lookahead_logits = nullptr;
     int last_preduction_layer = -1;
 
@@ -4133,8 +4202,8 @@ struct Runtime {
     // Phase 3: Sampled readback counter
     int tokens_decoded = 0;  // Monotonic count of decode tokens; drives readback sampling schedule
 
-    std::vector<int> last_layer_experts[48];
-    struct ggml_tensor * last_topk_tensor[48] = {};
+    std::vector<int> last_layer_experts[GGML_ATLAS_MAX_LAYERS];
+    struct ggml_tensor * last_topk_tensor[GGML_ATLAS_MAX_LAYERS] = {};
     std::vector<llama_token> current_batch_tokens;
     TokenTimeline current_timeline{};
     int64_t current_token_cpu_moe_us = 0;
@@ -4144,12 +4213,42 @@ struct Runtime {
     // Telemetry and tracing
     bool deep_telemetry_enabled = false;
     std::vector<std::string> telemetry_buffer;
-    uint64_t current_token_layer_page_bytes[48] = {0};
+    std::vector<uint64_t> current_token_layer_page_bytes = std::vector<uint64_t>(GGML_ATLAS_MAX_LAYERS, 0ULL);
 
-    // Adaptive policy tracking
+    void add_token_layer_page_bytes(int layer, uint64_t bytes) {
+        if (layer >= 0 && size_t(layer) < current_token_layer_page_bytes.size()) {
+            current_token_layer_page_bytes[size_t(layer)] += bytes;
+        }
+    }
+    void reset_token_layer_page_bytes() {
+        std::fill(current_token_layer_page_bytes.begin(), current_token_layer_page_bytes.end(), 0ULL);
+    }
+
+    // Adaptive policy tracking & dynamic MTP horizon controller
     int current_draft_n = 3;
     int streak_low_acceptance = 0;
     double rolling_acceptance = 0.50;
+    MtpDynamicHorizonController mtp_horizon_ctrl;
+
+    // Online layer-heat calibration (--atlas-vram-layer-cap auto) & OD-MoE quick-evict mask
+    uint64_t layer_heat_hits[GGML_ATLAS_MAX_LAYERS] = {};
+    uint64_t layer_heat_unique_bits[GGML_ATLAS_MAX_LAYERS][8] = {};
+    bool     vram_auto_calibrated = false;
+    bool     user_set_gpu_layer_mask_env = false;
+    int      vram_auto_warmup_tokens = 0;
+    uint64_t quick_evict_pending_lo = 0ULL;
+    uint64_t quick_evict_pending_hi = 0ULL;
+
+    void record_layer_heat(int layer, const int32_t * ids, int n_ids) noexcept {
+        if (layer < 0 || layer >= GGML_ATLAS_MAX_LAYERS || !ids || n_ids <= 0) return;
+        layer_heat_hits[layer] += uint64_t(n_ids);
+        for (int i = 0; i < n_ids; ++i) {
+            const int32_t e = ids[i];
+            if (e >= 0 && e < 512) {
+                layer_heat_unique_bits[layer][size_t(e >> 6)] |= (1ULL << (e & 63));
+            }
+        }
+    }
 
     // Quality & Self-Learning (Phases 10 & 11)
     QualityEstimator quality_estimator;
@@ -4223,7 +4322,11 @@ struct Runtime {
         std::vector<uint8_t> * stable_spec_state = nullptr,
         size_t max_cache_bytes = 0,
         const std::string & req_id = "",
-        const std::atomic<bool> * cancel_flag = nullptr);
+        const std::atomic<bool> * cancel_flag = nullptr,
+        size_t root_end = 0,
+        std::vector<llama_token> * root_prompt = nullptr,
+        std::vector<uint8_t> * root_state = nullptr,
+        std::vector<uint8_t> * root_spec_state = nullptr);
 };
 
 } // namespace atlas

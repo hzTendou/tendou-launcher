@@ -1,9 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { studioApi } from './api/client';
 import { Sidebar } from './components/Sidebar';
 import { TopTelemetryBar } from './components/TopTelemetryBar';
 import { ChatProvider, useChats } from './context/ChatContext';
-import { useTelemetry } from './hooks/useTelemetry';
+import { TelemetryProvider, useLiveTelemetry, useStudioState } from './context/TelemetryContext';
 import { AgentHubPage } from './pages/AgentHubPage';
 import { BenchmarksLogsPage } from './pages/BenchmarksLogsPage';
 import { DashboardPage } from './pages/DashboardPage';
@@ -14,34 +14,84 @@ import type { NavTab } from './types/api';
 
 const THEME_STORAGE_KEY = 'tendou_studio_theme';
 
+const ConnectedTopTelemetryBar: React.FC<{
+  busyAction: string | null;
+  onStart: () => void;
+  onRestart: () => void;
+  onStop: () => void;
+}> = React.memo(({ busyAction, onStart, onRestart, onStop }) => {
+  const { studio, connected } = useStudioState();
+  const telemetry = useLiveTelemetry();
+  return (
+    <TopTelemetryBar
+      studio={studio}
+      telemetry={telemetry}
+      connected={connected}
+      busyAction={busyAction}
+      onStart={onStart}
+      onRestart={onRestart}
+      onStop={onStop}
+    />
+  );
+});
+ConnectedTopTelemetryBar.displayName = 'ConnectedTopTelemetryBar';
+
+const ConnectedDashboardPage: React.FC = React.memo(() => {
+  const { studio } = useStudioState();
+  const telemetry = useLiveTelemetry();
+  return <DashboardPage studio={studio} telemetry={telemetry} />;
+});
+ConnectedDashboardPage.displayName = 'ConnectedDashboardPage';
+
+const ConnectedAgentHubPage: React.FC = React.memo(() => {
+  const telemetry = useLiveTelemetry();
+  return <AgentHubPage telemetry={telemetry} />;
+});
+ConnectedAgentHubPage.displayName = 'ConnectedAgentHubPage';
+
 const StudioShell: React.FC<{
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
-  studio: ReturnType<typeof useTelemetry>['studio'];
-  telemetry: ReturnType<typeof useTelemetry>['telemetry'];
-  connected: boolean;
-  error: string | null;
-  refreshState: () => Promise<void>;
-}> = ({ theme, onToggleTheme, studio, telemetry, connected, error, refreshState }) => {
+}> = ({ theme, onToggleTheme }) => {
+  const { studio, error, refreshState } = useStudioState();
   const [activeTab, setActiveTab] = useState<NavTab>('playground');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const { streamingChatIds } = useChats();
 
-  const runLifecycle = async (action: 'start' | 'restart' | 'stop') => {
-    setBusyAction(action);
-    setActionError(null);
-    try {
-      if (action === 'start') await studioApi.startEngine();
-      else if (action === 'restart') await studioApi.restartEngine();
-      else await studioApi.stopEngine();
-      await refreshState();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : `Engine ${action} failed`);
-    } finally {
-      setBusyAction(null);
-    }
-  };
+  const runLifecycle = useCallback(
+    async (action: 'start' | 'restart' | 'stop') => {
+      setBusyAction(action);
+      setActionError(null);
+      try {
+        if (action === 'start') await studioApi.startEngine();
+        else if (action === 'restart') await studioApi.restartEngine();
+        else await studioApi.stopEngine({ timeoutMs: 15000 });
+        await refreshState();
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : `Engine ${action} failed`);
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [refreshState],
+  );
+
+  const handleStart = useCallback(() => {
+    void runLifecycle('start');
+  }, [runLifecycle]);
+
+  const handleRestart = useCallback(() => {
+    void runLifecycle('restart');
+  }, [runLifecycle]);
+
+  const handleStop = useCallback(() => {
+    void runLifecycle('stop');
+  }, [runLifecycle]);
+
+  const handleRefresh = useCallback(() => {
+    void refreshState();
+  }, [refreshState]);
 
   return (
     <div
@@ -58,14 +108,11 @@ const StudioShell: React.FC<{
       />
 
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        <TopTelemetryBar
-          studio={studio}
-          telemetry={telemetry}
-          connected={connected}
+        <ConnectedTopTelemetryBar
           busyAction={busyAction}
-          onStart={() => void runLifecycle('start')}
-          onRestart={() => void runLifecycle('restart')}
-          onStop={() => void runLifecycle('stop')}
+          onStart={handleStart}
+          onRestart={handleRestart}
+          onStop={handleStop}
         />
 
         {(error || actionError) && (
@@ -92,15 +139,15 @@ const StudioShell: React.FC<{
 
         <main className="flex-1 min-h-0 overflow-y-auto">
           {activeTab === 'playground' && <PlaygroundPage studio={studio} />}
-          {activeTab === 'dashboard' && <DashboardPage studio={studio} telemetry={telemetry} />}
+          {activeTab === 'dashboard' && <ConnectedDashboardPage />}
           {activeTab === 'models' && (
             <ModelsPage
               ctxSize={Number(studio?.settings?.ctx_size ?? 65536)}
-              onModelLoaded={() => void refreshState()}
+              onModelLoaded={handleRefresh}
             />
           )}
-          {activeTab === 'settings' && <SettingsPage onApplied={() => void refreshState()} />}
-          {activeTab === 'agents' && <AgentHubPage telemetry={telemetry} />}
+          {activeTab === 'settings' && <SettingsPage onApplied={handleRefresh} />}
+          {activeTab === 'agents' && <ConnectedAgentHubPage />}
           {activeTab === 'benchmarks' && <BenchmarksLogsPage />}
         </main>
       </div>
@@ -108,8 +155,19 @@ const StudioShell: React.FC<{
   );
 };
 
+const StudioRoot: React.FC<{
+  theme: 'dark' | 'light';
+  onToggleTheme: () => void;
+}> = ({ theme, onToggleTheme }) => {
+  const { studio } = useStudioState();
+  return (
+    <ChatProvider studio={studio}>
+      <StudioShell theme={theme} onToggleTheme={onToggleTheme} />
+    </ChatProvider>
+  );
+};
+
 export const App: React.FC = () => {
-  const { studio, telemetry, connected, error, refreshState } = useTelemetry();
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
       const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
@@ -129,18 +187,14 @@ export const App: React.FC = () => {
     }
   }, [theme]);
 
+  const handleToggleTheme = useCallback(() => {
+    setTheme((t) => (t === 'dark' ? 'light' : 'dark'));
+  }, []);
+
   return (
-    <ChatProvider studio={studio}>
-      <StudioShell
-        theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-        studio={studio}
-        telemetry={telemetry}
-        connected={connected}
-        error={error}
-        refreshState={refreshState}
-      />
-    </ChatProvider>
+    <TelemetryProvider>
+      <StudioRoot theme={theme} onToggleTheme={handleToggleTheme} />
+    </TelemetryProvider>
   );
 };
 

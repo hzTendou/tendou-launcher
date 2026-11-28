@@ -1,4 +1,7 @@
 #include "atlas-engine.h"
+#include "atlas-ple-cache.h"
+#include "atlas-direct-arena.h"
+#include "ggml-atlas.h"
 
 #include "arg.h"
 #include "common.h"
@@ -7,12 +10,291 @@
 #include "log.h"
 #include "llama.h"
 #include "ggml.h"
+#include "gguf.h"
 #include "ggml-cpu.h"
+#include <cctype>
 #if defined(GGML_USE_CUDA)
 #include "ggml-cuda.h"
 #endif
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <csignal>
 
-const std::vector<std::pair<std::string, struct ggml_tensor *>> & llama_internal_get_tensor_map(const struct llama_model * model);
+LLAMA_API const std::vector<std::pair<std::string, struct ggml_tensor *>> & llama_internal_get_tensor_map(const struct llama_model * model);
+LLAMA_API bool llama_internal_get_tensor_file_span(const struct llama_model * model, const char * tensor_name, char * out_path, size_t out_path_cap, uint64_t * out_offset, uint64_t * out_nbytes);
+
+static atlas::PleLruCache & atlas_global_ple_cache() {
+    static atlas::PleLruCache s_ple_cache;
+    return s_ple_cache;
+}
+
+static void atlas_ple_prefetch_hook(const int32_t * row_ids, int n_ids) {
+    atlas_global_ple_cache().prefetch_batch_async(row_ids, n_ids);
+}
+
+static int atlas_ple_get_row_hook(const void * tensor_data, int64_t row, void * out_raw, size_t out_cap) {
+    auto & cache = atlas_global_ple_cache();
+    if (!cache.matches_tensor(tensor_data) || out_cap < atlas::PleLruCache::kMaxRowBytes) {
+        return 0;
+    }
+    return cache.get_row_raw(row, out_raw) ? 1 : 0;
+}
+
+static bool atlas_is_qwen38_model_path(const std::string & p) {
+    std::string low = p;
+    for (char & c : low) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return low.find("qwen3.8") != std::string::npos ||
+           low.find("qwen38") != std::string::npos ||
+           low.find("38b") != std::string::npos;
+}
+
+static bool atlas_is_heavy_model_path(const std::string & p) {
+    if (atlas_is_qwen38_model_path(p)) {
+        return true;
+    }
+    std::string low = p;
+    for (char & c : low) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (low.find("122b") != std::string::npos) {
+        return true;
+    }
+    if (!p.empty()) {
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(p, ec);
+        if (!ec && sz > 0) {
+            return sz >= (32ULL * 1024ULL * 1024ULL * 1024ULL);
+        }
+    }
+    return true;
+}
+
+static bool atlas_draft_gguf_compatible(
+        const std::string & draft_path,
+        const struct llama_model * target_model,
+        std::string & reason) {
+    if (draft_path.empty() || !target_model) {
+        reason = "missing draft path or target model";
+        return false;
+    }
+    struct gguf_init_params gparams = { /*no_alloc=*/true, /*ctx=*/nullptr };
+    struct gguf_context * gctx = gguf_init_from_file(draft_path.c_str(), gparams);
+    if (!gctx) {
+        reason = "cannot parse GGUF header";
+        return false;
+    }
+    const int32_t tgt_embd = llama_model_n_embd(target_model);
+    int32_t dft_embd = 0;
+    const int64_t arch_k = gguf_find_key(gctx, "general.architecture");
+    if (arch_k >= 0 && gguf_get_kv_type(gctx, arch_k) == GGUF_TYPE_STRING) {
+        const std::string arch = gguf_get_val_str(gctx, arch_k);
+        const int64_t embd_k = gguf_find_key(gctx, (arch + ".embedding_length").c_str());
+        if (embd_k >= 0) {
+            const enum gguf_type kt = gguf_get_kv_type(gctx, embd_k);
+            if (kt == GGUF_TYPE_UINT32) dft_embd = static_cast<int32_t>(gguf_get_val_u32(gctx, embd_k));
+            else if (kt == GGUF_TYPE_INT32) dft_embd = gguf_get_val_i32(gctx, embd_k);
+            else if (kt == GGUF_TYPE_UINT64) dft_embd = static_cast<int32_t>(gguf_get_val_u64(gctx, embd_k));
+        }
+    }
+    gguf_free(gctx);
+    if (dft_embd > 0 && tgt_embd > 0 && dft_embd != tgt_embd) {
+        reason = "embedding_length mismatch (" + std::to_string(dft_embd) + " vs target " + std::to_string(tgt_embd) + ")";
+        return false;
+    }
+    return true;
+}
+
+static bool atlas_gguf_detect_embedded_mtp(
+        const std::string & model_path,
+        int & out_mtp_layer_idx,
+        int * out_trunk_layers = nullptr) {
+    out_mtp_layer_idx = -1;
+    if (out_trunk_layers) *out_trunk_layers = 0;
+    if (model_path.empty()) {
+        return false;
+    }
+    struct gguf_init_params gparams = { /*no_alloc=*/true, /*ctx=*/nullptr };
+    struct gguf_context * gctx = gguf_init_from_file(model_path.c_str(), gparams);
+    if (!gctx) {
+        return false;
+    }
+    int32_t block_count = 0;
+    int32_t nextn_layers = 0;
+    auto read_int_kv = [&](const char * key) -> int32_t {
+        const int64_t k = gguf_find_key(gctx, key);
+        if (k < 0) return 0;
+        const enum gguf_type kt = gguf_get_kv_type(gctx, k);
+        if (kt == GGUF_TYPE_UINT32) return static_cast<int32_t>(gguf_get_val_u32(gctx, k));
+        if (kt == GGUF_TYPE_INT32)  return gguf_get_val_i32(gctx, k);
+        if (kt == GGUF_TYPE_UINT64) return static_cast<int32_t>(gguf_get_val_u64(gctx, k));
+        if (kt == GGUF_TYPE_INT64)  return static_cast<int32_t>(gguf_get_val_i64(gctx, k));
+        return 0;
+    };
+    const int64_t arch_k = gguf_find_key(gctx, "general.architecture");
+    if (arch_k >= 0 && gguf_get_kv_type(gctx, arch_k) == GGUF_TYPE_STRING) {
+        const std::string arch = gguf_get_val_str(gctx, arch_k);
+        block_count  = read_int_kv((arch + ".block_count").c_str());
+        nextn_layers = read_int_kv((arch + ".nextn_predict_layers").c_str());
+    }
+    bool found = false;
+    if (block_count > 1 && nextn_layers > 0 && nextn_layers < block_count) {
+        const int mtp_il = block_count - nextn_layers;
+        const std::string probe = "blk." + std::to_string(mtp_il) + ".nextn.eh_proj.weight";
+        if (gguf_find_tensor(gctx, probe.c_str()) >= 0) {
+            out_mtp_layer_idx = mtp_il;
+            found = true;
+        }
+    } else if (block_count > 1) {
+        const int mtp_il = block_count - 1;
+        const std::string probe = "blk." + std::to_string(mtp_il) + ".nextn.eh_proj.weight";
+        if (gguf_find_tensor(gctx, probe.c_str()) >= 0) {
+            out_mtp_layer_idx = mtp_il;
+            found = true;
+        }
+    }
+    if (out_trunk_layers && block_count > 0) {
+        *out_trunk_layers = found ? out_mtp_layer_idx : block_count;
+    }
+    gguf_free(gctx);
+    return found;
+}
+
+static bool atlas_is_qwen36_35b_model_path(const std::string & p) {
+    std::string low = p;
+    for (char & c : low) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return low.find("qwen3.6") != std::string::npos ||
+           low.find("qwen36") != std::string::npos ||
+           low.find("35b") != std::string::npos ||
+           low.find("36b") != std::string::npos;
+}
+
+static atlas::DirectExpertArena & atlas_global_direct_arena() {
+    static atlas::DirectExpertArena s_direct_arena;
+    return s_direct_arena;
+}
+
+static atlas::DirectExpertArena & atlas_global_mtp_arena() {
+    static atlas::DirectExpertArena s_mtp_arena;
+    return s_mtp_arena;
+}
+
+static int atlas_aexp_acquire_hook(
+        int kind,
+        int layer,
+        int expert,
+        int prefetch_only,
+        const void ** out_ptr,
+        int32_t * out_type,
+        size_t * out_slice_bytes) {
+    if (atlas_global_mtp_arena().is_active()) {
+        const int mtp_lo = atlas_global_mtp_arena().layer_offset();
+        const int mtp_hi = mtp_lo + atlas_global_mtp_arena().n_layers();
+        if (layer >= mtp_lo && layer < mtp_hi) {
+            return atlas_global_mtp_arena().acquire_expert(
+                kind, layer, expert, prefetch_only != 0, out_ptr, out_type, out_slice_bytes) ? 1 : 0;
+        }
+    }
+    return atlas_global_direct_arena().acquire_expert(
+        kind, layer, expert, prefetch_only != 0, out_ptr, out_type, out_slice_bytes) ? 1 : 0;
+}
+
+static void atlas_aexp_prefetch_hook(int layer, const int32_t * expert_ids, int n_ids) {
+    if (atlas_global_mtp_arena().is_active()) {
+        const int mtp_lo = atlas_global_mtp_arena().layer_offset();
+        const int mtp_hi = mtp_lo + atlas_global_mtp_arena().n_layers();
+        if (layer >= mtp_lo && layer < mtp_hi) {
+            atlas_global_mtp_arena().prefetch_layer_experts(layer, expert_ids, n_ids);
+            return;
+        }
+    }
+    atlas_global_direct_arena().prefetch_layer_experts(layer, expert_ids, n_ids);
+}
+
+static std::vector<llama_token> atlas_sample_and_accept_relaxed(
+        struct common_sampler * smpl,
+        struct llama_context * ctx,
+        const llama_tokens & draft,
+        float relax_alpha,
+        bool syntax_guard_active) {
+    if (syntax_guard_active || relax_alpha <= 0.0f || draft.empty()) {
+        return common_sampler_sample_and_accept_n(smpl, ctx, draft);
+    }
+    const llama_model * model = llama_get_model(ctx);
+    const llama_vocab * vocab = model ? llama_model_get_vocab(model) : nullptr;
+    const int n_vocab = vocab ? llama_vocab_n_tokens(vocab) : 0;
+    const llama_token eos = vocab ? llama_vocab_eos(vocab) : LLAMA_TOKEN_NULL;
+    if (!vocab || n_vocab <= 0) {
+        return common_sampler_sample_and_accept_n(smpl, ctx, draft);
+    }
+
+    std::vector<llama_token> result;
+    result.reserve(draft.size() + 1);
+    const float rel_mult = std::max(0.10f, (1.0f - relax_alpha) * 0.50f);
+
+    size_t i = 0;
+    for (; i < draft.size(); ++i) {
+        const llama_token exact_id = common_sampler_sample(smpl, ctx, int(i), false);
+        const llama_token d_tok = draft[i];
+        if (d_tok == exact_id) {
+            common_sampler_accept(smpl, exact_id, true);
+            result.push_back(exact_id);
+            continue;
+        }
+        bool relaxed_ok = false;
+        const float * logits = llama_get_logits_ith(ctx, int(i));
+        if (logits && d_tok >= 0 && d_tok < n_vocab && d_tok != eos && !llama_vocab_is_eog(vocab, d_tok)) {
+            float max_l = logits[0];
+            for (int v = 1; v < n_vocab; ++v) {
+                if (logits[v] > max_l) max_l = logits[v];
+            }
+            const float d_diff = logits[d_tok] - max_l;
+            // Exact mathematical pre-filter:
+            //   p_d = exp(d_diff) / sum_exp <= exp(d_diff) < 0.08  when d_diff < ln(0.08) = -2.5257286f
+            //   p_d / p_max = exp(d_diff) < rel_mult               when d_diff < ln(rel_mult)
+            // Rejects >95% of mismatched drafts in ~5us with ZERO std::exp() calls!
+            const float min_d_diff = std::max(-2.5257286f, std::log(rel_mult));
+            if (d_diff >= min_d_diff) {
+                const double exp_d = std::exp(double(d_diff));
+                const double max_sum_for_abs = exp_d / 0.08;
+                double sum_exp = 0.0;
+                for (int v = 0; v < n_vocab; ++v) {
+                    const float diff = logits[v] - max_l;
+                    if (diff < -16.0f) continue; // < 1.1e-7 contribution; skip scalar exp
+                    sum_exp += std::exp(double(diff));
+                    if (sum_exp > max_sum_for_abs) break; // Cannot satisfy p_d >= 0.08
+                }
+                if (sum_exp > 0.0 && std::isfinite(sum_exp) && sum_exp <= max_sum_for_abs) {
+                    const float p_max = float(1.0 / sum_exp);
+                    const float p_d   = float(exp_d / sum_exp);
+                    const float thresh = std::max(0.08f, rel_mult * p_max);
+                    if (p_d >= thresh) {
+                        relaxed_ok = true;
+                    }
+                }
+            }
+        }
+        if (relaxed_ok) {
+            common_sampler_accept(smpl, d_tok, true);
+            result.push_back(d_tok);
+        } else {
+            common_sampler_accept(smpl, exact_id, true);
+            result.push_back(exact_id);
+            break;
+        }
+    }
+    if (i == draft.size()) {
+        const llama_token bonus = common_sampler_sample(smpl, ctx, int(i), false);
+        common_sampler_accept(smpl, bonus, true);
+        result.push_back(bonus);
+    }
+    return result;
+}
 
 #include <algorithm>
 #include <atomic>
@@ -65,7 +347,23 @@ static inline void ipc_emit(const nlohmann::json & j) {
     std::fflush(stdout);
 }
 
+static std::atomic<bool> g_ipc_sig_exit{false};
+static std::atomic<bool> g_ipc_in_main_loop{false};
+
+static void atlas_ipc_signal_handler(int /*sig*/) {
+    if (!g_ipc_in_main_loop.load(std::memory_order_relaxed) || g_ipc_sig_exit.exchange(true)) {
+#if defined(_WIN32)
+        ExitProcess(0);
+#else
+        _exit(0);
+#endif
+    }
+}
+
 static bool atlas_llama_abort_callback(void * data) {
+    if (g_ipc_sig_exit.load(std::memory_order_relaxed)) {
+        return true;
+    }
     const auto * flag = static_cast<const std::atomic<bool> *>(data);
     return flag != nullptr && flag->load(std::memory_order_relaxed);
 }
@@ -326,7 +624,7 @@ private:
         };
         std::string fallback_paths[3];
         if (mm) {
-            for (int l = 0; l < 48; ++l) {
+            for (int l = 0; l < GGML_ATLAS_MAX_LAYERS; ++l) {
                 const PhysicalExpert * pe = mm->get_expert_info(l, 0);
                 if (!pe) continue;
                 for (const auto & ch : pe->chunks) {
@@ -680,6 +978,24 @@ ExpertMemoryManager::ExpertMemoryManager(const Config & c) : cfg(c) {
     vram_slot_flat.assign(TOTAL_EXPERTS, -1);
     ram_slot_flat.assign(TOTAL_EXPERTS, -1);
 
+    // Lazy-init heavy 33 MiB physical-map JSON & 5+ GiB SlabPools ONLY when simulation/trace/tutti/odmoe/p3 requires them
+    const bool need_full_sim =
+        cfg.simulate_placement || !cfg.trace_output_path.empty() || cfg.test_tier != 0 ||
+        cfg.enable_odmoe || cfg.enable_tutti || cfg.p3_async_transfer ||
+        cfg.vram_slab_slots > 0 || cfg.ram_slab_slots > 0;
+    if (!need_full_sim) {
+        if (cfg.gpu_expert_layers > 0) {
+            int max_anchor = std::min<int>(GGML_ATLAS_MAX_LAYERS, cfg.gpu_expert_layers);
+            for (int l = 0; l < max_anchor; ++l) {
+                for (int e = 0; e < 512; ++e) {
+                    residency_flat[size_t(l) * 512 + size_t(e)] = MemoryTier::VRAM;
+                }
+            }
+            metrics.resident_vram_experts = get_vram_resident_count();
+        }
+        return;
+    }
+
     if (!load_physical_map(cfg.physical_map_path)) {
         std::printf("[ATLAS] Built-in topology: 48 layers x 512 experts (Qwen3.8 Flash Next)\n");
         for (int l = 0; l < 48; ++l) {
@@ -728,7 +1044,7 @@ ExpertMemoryManager::ExpertMemoryManager(const Config & c) : cfg(c) {
     ram_slab_pool  = ExpertSlabPool(ram_slots, expert_slice_bytes, false, true);
 
     if (cfg.gpu_expert_layers > 0) {
-        int max_anchor = std::min(48, cfg.gpu_expert_layers);
+        int max_anchor = std::min<int>(GGML_ATLAS_MAX_LAYERS, cfg.gpu_expert_layers);
         for (int l = 0; l < max_anchor; ++l) {
             for (int e = 0; e < 512; ++e) {
                 size_t idx = size_t(l) * 512 + size_t(e);
@@ -951,7 +1267,7 @@ bool ExpertMemoryManager::evict_ram_one_unlocked(TokenTimeline * cur_tl) {
 }
 
 bool ExpertMemoryManager::promote_expert_unlocked(int layer, int expert, MemoryTier target_tier, void * /*stream*/, TokenTimeline * cur_tl) {
-    if (layer < 0 || layer >= 48 || expert < 0 || expert >= 512) return false;
+    if (layer < 0 || layer >= GGML_ATLAS_MAX_LAYERS || expert < 0 || expert >= 512) return false;
     size_t idx = size_t(layer) * 512 + size_t(expert);
     if (idx >= TOTAL_EXPERTS) return false;
     const ExpertKey key{layer, expert};
@@ -1061,7 +1377,7 @@ bool ExpertMemoryManager::promote_expert_unlocked(int layer, int expert, MemoryT
 }
 
 bool ExpertMemoryManager::demote_vram_to_ram_unlocked(int layer, int expert, TokenTimeline * cur_tl) {
-    if (layer < 0 || layer >= 48 || expert < 0 || expert >= 512) return false;
+    if (layer < 0 || layer >= GGML_ATLAS_MAX_LAYERS || expert < 0 || expert >= 512) return false;
     if (layer < cfg.gpu_expert_layers) return false;
     size_t idx = size_t(layer) * 512 + size_t(expert);
     if (idx >= TOTAL_EXPERTS) return false;
@@ -1118,7 +1434,7 @@ bool ExpertMemoryManager::demote_vram_to_ram_unlocked(int layer, int expert, Tok
 }
 
 bool ExpertMemoryManager::demote_ram_to_nvme_unlocked(int layer, int expert, TokenTimeline * /*cur_tl*/) {
-    if (layer < 0 || layer >= 48 || expert < 0 || expert >= 512) return false;
+    if (layer < 0 || layer >= GGML_ATLAS_MAX_LAYERS || expert < 0 || expert >= 512) return false;
     size_t idx = size_t(layer) * 512 + size_t(expert);
     if (idx >= TOTAL_EXPERTS) return false;
     const ExpertKey key{layer, expert};
@@ -1166,13 +1482,13 @@ bool ExpertMemoryManager::demote_ram_to_nvme(int layer, int expert, TokenTimelin
 }
 
 int ExpertMemoryManager::get_vram_slot(int layer, int expert) const {
-    if (layer < 0 || layer >= 48 || expert < 0 || expert >= 512) return -1;
+    if (layer < 0 || layer >= GGML_ATLAS_MAX_LAYERS || expert < 0 || expert >= 512) return -1;
     size_t idx = size_t(layer) * 512 + size_t(expert);
     return (idx < TOTAL_EXPERTS) ? vram_slot_flat[idx] : -1;
 }
 
 int ExpertMemoryManager::get_ram_slot(int layer, int expert) const {
-    if (layer < 0 || layer >= 48 || expert < 0 || expert >= 512) return -1;
+    if (layer < 0 || layer >= GGML_ATLAS_MAX_LAYERS || expert < 0 || expert >= 512) return -1;
     size_t idx = size_t(layer) * 512 + size_t(expert);
     return (idx < TOTAL_EXPERTS) ? ram_slot_flat[idx] : -1;
 }
@@ -1483,7 +1799,7 @@ void ExpertMemoryManager::apply_placement_plan(const std::vector<ExpertPlacement
     std::lock_guard<std::recursive_mutex> lock(mtx);
     for (const auto & sc : scores) {
         if (!cfg.gpu_first && sc.layer < cfg.gpu_expert_layers) continue;
-        if (sc.layer < 0 || sc.layer >= 48 || sc.expert < 0 || sc.expert >= 512) continue;
+        if (sc.layer < 0 || sc.layer >= GGML_ATLAS_MAX_LAYERS || sc.expert < 0 || sc.expert >= 512) continue;
         size_t idx = size_t(sc.layer) * 512 + size_t(sc.expert);
         if (idx >= TOTAL_EXPERTS) continue;
         if (sc.should_be_in_vram) {
@@ -2185,6 +2501,11 @@ static inline void atlas_set_all_decode_flags(int is_decode) {
 }
 
 static inline void atlas_sync_unified_cache_after_step(atlas::Runtime & rt, int n_layers, bool allow_vram_promote) {
+#if defined(GGML_USE_CUDA)
+    if (atlas_global_direct_arena().is_active()) {
+        ggml_backend_cuda_atlas_moe_set_ram_bitmap(atlas_global_direct_arena().resident_bits_flat());
+    }
+#endif
     if (!rt.unified_cache.has_real_vram() && !rt.unified_cache.has_real_ram()) return;
     bool dma_lut_dirty = false;
     if (rt.direct_dma && rt.unified_cache.has_real_vram()) {
@@ -2200,21 +2521,73 @@ static inline void atlas_sync_unified_cache_after_step(atlas::Runtime & rt, int 
             }
         }
     }
-    const bool lut_dirty = rt.unified_cache.commit_pending_promotions(
+    const int eff_layers = std::max(1, std::min<int>(n_layers > 0 ? n_layers : rt.n_cache_layers, atlas::UnifiedTieredExpertCache::MAX_LAYERS));
+    if (allow_vram_promote) {
+        rt.unified_cache.advance_token_step();
+        if (rt.cfg.vram_layer_cap == 0 && !rt.vram_auto_calibrated && !rt.user_set_gpu_layer_mask_env &&
+            rt.unified_cache.has_real_vram()) {
+            rt.vram_auto_warmup_tokens++;
+            if (rt.vram_auto_warmup_tokens >= 16) {
+                uint64_t uniq_counts[GGML_ATLAS_MAX_LAYERS] = {};
+                for (int l = 0; l < eff_layers; ++l) {
+                    uint64_t u = 0;
+                    for (int w = 0; w < 8; ++w) {
+                        uint64_t bits = rt.layer_heat_unique_bits[l][w];
+                        while (bits) { bits &= (bits - 1); ++u; }
+                    }
+                    uniq_counts[l] = u;
+                }
+                const uint64_t cal_mask = rt.unified_cache.calibrate_vram_layer_mask_from_heat(
+                    rt.layer_heat_hits, uniq_counts, eff_layers);
+                rt.vram_auto_calibrated = true;
+                if (cal_mask != 0ULL && cal_mask != rt.active_vram_layer_mask) {
+                    rt.active_vram_layer_mask = cal_mask;
+                    rt.unified_cache.set_vram_layer_mask(cal_mask);
+                    atlas::atlas_set_gpu_layer_mask(cal_mask);
+#if defined(GGML_USE_CUDA)
+                    ggml_backend_cuda_atlas_moe_set_layer_mask(cal_mask);
+#endif
+                    dma_lut_dirty = true;
+                }
+            }
+        }
+    }
+    // --zero-sync-cache: defer synchronous promotion/LUT sync to readback_interval cadence
+    bool run_sync = true;
+    if (rt.cfg.no_sync_cache && allow_vram_promote) {
+        const int ri = std::max(1, rt.cfg.readback_interval);
+        run_sync = ((rt.tokens_decoded % ri) == 0);
+    }
+    // Apply pending OD-MoE quick-evictions safely between forward passes, strictly gated by run_sync
+    // so quick-eviction never outpaces promotions or forces per-token LUT syncs under no_sync_cache.
+    if (run_sync && rt.cfg.enable_odmoe && rt.cfg.odmoe_quick_evict && rt.unified_cache.has_real_vram() &&
+        (rt.quick_evict_pending_lo != 0ULL || rt.quick_evict_pending_hi != 0ULL)) {
+        const uint64_t m_lo = rt.quick_evict_pending_lo;
+        const uint64_t m_hi = rt.quick_evict_pending_hi;
+        rt.quick_evict_pending_lo = 0ULL;
+        rt.quick_evict_pending_hi = 0ULL;
+        for (int l = 0; l < eff_layers; ++l) {
+            const bool flagged = (l < 64) ? (((m_lo >> l) & 1ULL) != 0ULL) : (((m_hi >> (l - 64)) & 1ULL) != 0ULL);
+            if (flagged && rt.unified_cache.quick_evict_completed_layer(l, 1) > 0) {
+                dma_lut_dirty = true;
+            }
+        }
+    }
+    const bool lut_dirty = (run_sync && rt.unified_cache.commit_pending_promotions(
         rt.cpu_share_ctrl,
         rt.unified_cache.has_real_ram(),
         allow_vram_promote && rt.unified_cache.has_real_vram(),
-        48) || dma_lut_dirty || rt.unified_cache.consume_lut_dirty();
+        eff_layers)) || dma_lut_dirty || (run_sync && rt.unified_cache.consume_lut_dirty());
 #if defined(GGML_USE_CUDA)
     if (lut_dirty && rt.unified_cache.has_real_vram()) {
         ggml_backend_cuda_atlas_moe_sync_lut(
             rt.unified_cache.vram_lut_flat(),
-            std::min<int>(n_layers, 48),
+            eff_layers,
             atlas::UnifiedTieredExpertCache::MAX_EXPERTS);
     }
 #else
     (void) lut_dirty;
-    (void) n_layers;
+    (void) eff_layers;
 #endif
 }
 
@@ -2241,14 +2614,14 @@ static void atlas_slot_update_cb(int layer, int old_exp, int new_exp, int16_t sl
 static void atlas_record_moe_experts_cb(int layer, int n_ids, const int32_t * ids, int is_decode) {
     if (!g_active_atlas_runtime || !ids || n_ids <= 0) return;
     auto * rt = g_active_atlas_runtime;
-    if (!rt->split_moe_cache) return;
+    if (layer < 0 || layer >= GGML_ATLAS_MAX_LAYERS) return;
     rt->moe_callback_active = true;
 
     if (!is_decode) {
-        const bool track_vram = rt->unified_cache.has_real_vram() &&
-            (layer >= 0 && layer < 64 && ((rt->active_vram_layer_mask >> layer) & 1ULL) != 0ULL);
+        const bool track_vram = rt->unified_cache.has_real_vram() && rt->unified_cache.is_vram_layer_allowed(layer);
         const bool track_ram = rt->unified_cache.has_real_ram();
-        const bool track_legacy = !rt->unified_cache.has_real_vram();
+        const bool track_legacy = !rt->unified_cache.has_real_vram() && rt->split_moe_cache &&
+            (!rt->cfg.trace_output_path.empty() || rt->cfg.test_tier != 0 || rt->cfg.simulate_placement);
         if (!track_vram && !track_ram && !track_legacy) return;
         for (int i = 0; i < n_ids; ++i) {
             int32_t exp = ids[i];
@@ -2261,49 +2634,153 @@ static void atlas_record_moe_experts_cb(int layer, int n_ids, const int32_t * id
                 }
             }
         }
-    } else {
-        if (layer == rt->last_moe_cb_layer) return;
-        rt->last_moe_cb_layer = layer;
+        return;
+    }
 
-        const bool has_real_cache = rt->unified_cache.has_real_vram() || rt->unified_cache.has_real_ram();
-        const bool needs_legacy_split =
-            !rt->cfg.trace_output_path.empty() || rt->cfg.test_tier != 0 || rt->cfg.simulate_placement || rt->cfg.enable_mtws;
-        if (!has_real_cache && !needs_legacy_split) return;
+    // Deduplicate per layer within a single forward step
+    if (layer == rt->last_moe_cb_layer) return;
+    rt->last_moe_cb_layer = layer;
 
-        std::vector<int> actual_token;
-        actual_token.reserve(n_ids);
-        for (int i = 0; i < n_ids; ++i) {
-            int32_t exp = ids[i];
-            if (exp >= 0 && exp < 512) {
-                actual_token.push_back(exp);
-            }
+    int32_t uniq_ids[32];
+    int n_uniq = 0;
+    for (int i = 0; i < n_ids && n_uniq < 32; ++i) {
+        const int32_t exp = ids[i];
+        if (exp < 0 || exp >= 512) continue;
+        bool dup = false;
+        for (int j = 0; j < n_uniq; ++j) {
+            if (uniq_ids[j] == exp) { dup = true; break; }
         }
-        if (!actual_token.empty()) {
-            if (rt->unified_cache.has_real_vram() || rt->unified_cache.has_real_ram()) {
-                for (int exp : actual_token) {
-                    rt->unified_cache.touch_or_queue_candidate(layer, exp, 1.0f);
-                }
-            }
-            auto plan = rt->split_moe_cache->plan_split_execution(layer, actual_token);
-            for (int exp : plan.cpu) {
-                if (auto info = rt->memory_manager.get_expert_info(layer, exp)) {
-                    rt->memory_manager.get_metrics().expert_page_bytes += info->get_physical_page_bytes();
-                    rt->current_token_layer_page_bytes[layer] += info->get_physical_page_bytes();
-                }
-            }
-            if (!plan.gpu.empty()) {
-                rt->grouped_pipeline.dispatch_token_group(layer, rt->tokens_decoded, plan.gpu.data(), (int)plan.gpu.size());
-                rt->memory_manager.get_metrics().gpu_expert_computes += plan.gpu.size();
-                rt->memory_manager.get_metrics().total_gpu_expert_compute_ms += plan.gpu.size() * rt->cost_model.gpu_gemm_per_expert_ms;
-            }
-            if (!plan.cpu.empty()) {
-                rt->memory_manager.get_metrics().cpu_expert_computes += plan.cpu.size();
-                rt->memory_manager.get_metrics().total_cpu_expert_compute_ms += plan.cpu.size() * rt->cost_model.cpu_gemm_per_expert_ms;
-            }
-            rt->memory_manager.get_metrics().moe_cache_hits = rt->split_moe_cache->get_hits();
-            rt->memory_manager.get_metrics().moe_cache_misses = rt->split_moe_cache->get_misses();
+        if (!dup) uniq_ids[n_uniq++] = exp;
+    }
+    if (n_uniq == 0) return;
+
+    // Record online per-layer heat for --atlas-vram-layer-cap auto calibration
+    if (rt->cfg.vram_layer_cap == 0 && !rt->vram_auto_calibrated && !rt->user_set_gpu_layer_mask_env) {
+        rt->record_layer_heat(layer, uniq_ids, n_uniq);
+    }
+
+    // Touch real Tier-0 VRAM / Tier-1 RAM unified cache
+    const bool has_real_cache = rt->unified_cache.has_real_vram() || rt->unified_cache.has_real_ram();
+    if (has_real_cache) {
+        for (int i = 0; i < n_uniq; ++i) {
+            rt->unified_cache.touch_or_queue_candidate(layer, uniq_ids[i], 1.0f);
         }
     }
+
+    // Real production OD-MoE / SPICE / P2 / P3 / Tutti prefetch & quick-evict pipeline
+    const bool want_prefetch =
+        (rt->cfg.enable_odmoe && rt->cfg.odmoe_layer_lead > 0) ||
+        rt->cfg.p2_expert_gpu_binding ||
+        rt->cfg.p3_async_transfer ||
+        rt->cfg.enable_tutti;
+    if (want_prefetch) {
+        const int ri = std::max(1, rt->cfg.readback_interval);
+        const bool do_observe =
+            (rt->cfg.readback_warmup > 0 && rt->tokens_decoded < rt->cfg.readback_warmup) ||
+            (ri <= 1) || ((rt->tokens_decoded % ri) == 0);
+        if (do_observe) {
+            std::vector<int> obs_vec(uniq_ids, uniq_ids + n_uniq);
+            rt->predictor.observe(layer, obs_vec);
+            rt->last_layer_experts[layer] = obs_vec;
+
+            if (rt->cfg.enable_odmoe && rt->cfg.odmoe_layer_lead > 0) {
+                const int eff_layers = std::max(1, std::min<int>(rt->n_model_layers, GGML_ATLAS_MAX_LAYERS));
+                const int lead = std::max(1, std::min(8, rt->cfg.odmoe_layer_lead));
+                const int cand_k = std::max(1, std::min(16, rt->cfg.max_candidates_per_layer));
+                const double hi_th = rt->cfg.enable_spice ? rt->cfg.spice_conf_high : 0.0;
+                const double mid_th = rt->cfg.enable_spice ? rt->cfg.spice_conf_mid : 0.0;
+
+                for (int h = 1; h <= lead; ++h) {
+                    const int tgt = layer + h;
+                    if (tgt >= eff_layers) break;
+                    auto preds = rt->predictor.predict_layer_lead_with_confidence(layer, tgt, obs_vec, cand_k);
+                    if (preds.empty()) continue;
+
+                    int32_t aexp_pf_ids[16];
+                    int n_aexp_pf = 0;
+                    for (const auto & p : preds) {
+                        if (p.expert < 0 || p.expert >= 512) continue;
+                        if (p.confidence >= hi_th) {
+                            if (rt->cfg.p2_expert_gpu_binding && rt->unified_cache.has_real_vram() &&
+                                rt->unified_cache.is_vram_layer_allowed(tgt)) {
+                                rt->unified_cache.touch_or_queue_candidate(tgt, p.expert, 1.5f);
+                            }
+                            if (rt->cfg.p3_async_transfer && rt->direct_dma && rt->unified_cache.has_real_vram() &&
+                                rt->unified_cache.is_vram_layer_allowed(tgt) &&
+                                rt->unified_cache.get_vram_slot(tgt, p.expert) < 0) {
+                                const PhysicalExpert * pe = rt->memory_manager.get_expert_info(tgt, p.expert);
+                                if (pe && !pe->chunks.empty()) {
+                                    auto res = rt->unified_cache.reserve_async_vram_slot(tgt, p.expert, nullptr, false);
+                                    if (res.valid()) {
+                                        int      blob_idxs[3]    = {0, 0, 0};
+                                        uint64_t file_offsets[3] = {0, 0, 0};
+                                        size_t   byte_sizes[3]   = {0, 0, 0};
+                                        const int n_chunks = std::min<int>(3, (int)pe->chunks.size());
+                                        for (int c = 0; c < n_chunks; ++c) {
+                                            const auto & ch = pe->chunks[size_t(c)];
+                                            blob_idxs[c]    = (ch.blob_idx >= 0 && ch.blob_idx < 3) ? ch.blob_idx : 0;
+                                            file_offsets[c] = ch.file_offset;
+                                            const size_t max_b = (res.bytes[c] > 0) ? res.bytes[c] : ch.size_bytes;
+                                            byte_sizes[c]   = (ch.size_bytes > 0) ? std::min<size_t>(ch.size_bytes, max_b) : res.bytes[c];
+                                        }
+                                        atlas::ExpertDmaJob job{};
+                                        if (rt->direct_dma->enqueue_expert_3tensor_read(
+                                                tgt, p.expert, res.slot,
+                                                blob_idxs, file_offsets, byte_sizes,
+                                                res.dev_ptrs, n_chunks, job)) {
+                                            std::lock_guard<std::mutex> dlk(rt->pending_dma_mtx);
+                                            rt->pending_dma_jobs.push_back(job);
+                                        } else {
+                                            rt->unified_cache.abort_async_vram_slot(res.slot);
+                                        }
+                                    }
+                                }
+                            }
+                            if (n_aexp_pf < 16) aexp_pf_ids[n_aexp_pf++] = p.expert;
+                        } else if (p.confidence >= mid_th) {
+                            if (n_aexp_pf < 16) aexp_pf_ids[n_aexp_pf++] = p.expert;
+                            if (rt->cfg.enable_tutti && rt->tutti_pipeline) {
+                                if (const PhysicalExpert * pe = rt->memory_manager.get_expert_info(tgt, p.expert)) {
+                                    rt->tutti_pipeline->enqueue_read(tgt, p.expert, pe);
+                                }
+                            }
+                        }
+                    }
+                    if (n_aexp_pf > 0 && atlas_global_direct_arena().is_active()) {
+                        atlas_aexp_prefetch_hook(tgt, aexp_pf_ids, n_aexp_pf);
+                    }
+                }
+            }
+        }
+        if (rt->cfg.enable_odmoe && rt->cfg.odmoe_quick_evict && layer >= rt->cfg.gpu_expert_layers) {
+            if (layer < 64) rt->quick_evict_pending_lo |= (1ULL << layer);
+            else            rt->quick_evict_pending_hi |= (1ULL << (layer - 64));
+        }
+    }
+
+    const bool needs_legacy_split =
+        !rt->cfg.trace_output_path.empty() || rt->cfg.test_tier != 0 || rt->cfg.simulate_placement || rt->cfg.enable_mtws;
+    if (!needs_legacy_split || !rt->split_moe_cache) return;
+
+    std::vector<int> actual_token(uniq_ids, uniq_ids + n_uniq);
+    auto plan = rt->split_moe_cache->plan_split_execution(layer, actual_token);
+    for (int exp : plan.cpu) {
+        if (auto info = rt->memory_manager.get_expert_info(layer, exp)) {
+            rt->memory_manager.get_metrics().expert_page_bytes += info->get_physical_page_bytes();
+            rt->add_token_layer_page_bytes(layer, info->get_physical_page_bytes());
+        }
+    }
+    if (!plan.gpu.empty()) {
+        rt->grouped_pipeline.dispatch_token_group(layer, rt->tokens_decoded, plan.gpu.data(), (int)plan.gpu.size());
+        rt->memory_manager.get_metrics().gpu_expert_computes += plan.gpu.size();
+        rt->memory_manager.get_metrics().total_gpu_expert_compute_ms += plan.gpu.size() * rt->cost_model.gpu_gemm_per_expert_ms;
+    }
+    if (!plan.cpu.empty()) {
+        rt->memory_manager.get_metrics().cpu_expert_computes += plan.cpu.size();
+        rt->memory_manager.get_metrics().total_cpu_expert_compute_ms += plan.cpu.size() * rt->cost_model.cpu_gemm_per_expert_ms;
+    }
+    rt->memory_manager.get_metrics().moe_cache_hits = rt->split_moe_cache->get_hits();
+    rt->memory_manager.get_metrics().moe_cache_misses = rt->split_moe_cache->get_misses();
 }
 
 Runtime::Runtime(const Config & c) :
@@ -2355,11 +2832,14 @@ Runtime::Runtime(const Config & c) :
         direct_storage = std::make_unique<WindowsDirectStorageExpertStreamer>();
         std::printf("[ATLAS] Async expert page warming: ENABLED (OS hints, no pinned staging or dynamic H2D)\n");
     }
-    if (cfg.page_prefetch) {
+    const bool need_page_prefetcher =
+        cfg.page_prefetch &&
+        (cfg.simulate_placement || !cfg.trace_output_path.empty() || cfg.enable_odmoe || cfg.enable_tutti);
+    if (need_page_prefetcher) {
         page_prefetcher = new PagePrefetcher(&memory_manager);
         std::printf("[ATLAS] PagePrefetcher: ENABLED (batched PrefetchVirtualMemory mode)\n");
     } else {
-        std::printf("[ATLAS] PagePrefetcher: DISABLED (residency-only mode)\n");
+        std::printf("[ATLAS] PagePrefetcher: DISABLED (lazy/residency-only mode)\n");
     }
     if (!cfg.trace_output_path.empty()) {
         trace_file = std::fopen(cfg.trace_output_path.c_str(), "w");
@@ -2368,64 +2848,71 @@ Runtime::Runtime(const Config & c) :
                 cfg.trace_output_path.c_str());
     }
 
-    // Phase 16: Setup High-Priority CUDA DMA Streams & io_uring
+    // Phase 16: Lazy-init High-Priority CUDA DMA Streams & io_uring ONLY when tutti_async_io || p3_async_transfer is active
 #if defined(__linux__)
-    void * hCuda = atlas_get_libcuda_handle();
-    if (hCuda) {
-        using cuDevicePrimaryCtxRetain_t = int (*)(void **, int);
-        using cuCtxSetCurrent_t = int (*)(void *);
-        auto fnRetainCtx = (cuDevicePrimaryCtxRetain_t)dlsym(hCuda, "cuDevicePrimaryCtxRetain");
-        auto fnSetCtx = (cuCtxSetCurrent_t)dlsym(hCuda, "cuCtxSetCurrent");
-        if (fnRetainCtx && fnSetCtx) {
-            void * ctx = nullptr;
-            if (fnRetainCtx(&ctx, 0) == 0 && ctx) {
-                fnSetCtx(ctx);
-            }
-        }
-        using cuStreamCreateWithPriority_t = int (*)(void **, unsigned int, int);
-        auto fnStreamCreate = (cuStreamCreateWithPriority_t)dlsym(hCuda, "cuStreamCreateWithPriority");
-        if (fnStreamCreate) {
-            fnStreamCreate(&dma_stream, 0x01, -1);
-            fnStreamCreate(&draft_stream, 0x01, 0);
-        }
-    }
-
-    const char * model_path_env = std::getenv("TENDOU_MODEL_FILE");
-    if (!model_path_env) model_path_env = std::getenv("ATLAS_MODEL_FILE");
-    if (model_path_env && model_path_env[0] != '\0') {
-        int mfd = open(model_path_env, O_RDONLY | O_DIRECT);
-        if (mfd < 0) {
-            mfd = open(model_path_env, O_RDONLY);
-        }
-        if (mfd >= 0) {
-            direct_dma = std::make_unique<DirectStorageIoUringDMA>(mfd, dma_stream);
-            std::string p0 = model_path_env;
-            static const char * BLOB_ENV_VARS[3] = {
-                "TENDOU_MODEL_BLOB_1",
-                "TENDOU_MODEL_BLOB_2",
-                "TENDOU_MODEL_BLOB_3"
-            };
-            for (int b = 1; b < 3; ++b) {
-                const char * b_env = std::getenv(BLOB_ENV_VARS[b]);
-                std::string b_path = (b_env && b_env[0]) ? b_env : "";
-                if (b_path.empty()) {
-                    char needle[32], repl[32];
-                    std::snprintf(needle, sizeof(needle), "-%05d-of-", 1);
-                    std::snprintf(repl, sizeof(repl), "-%05d-of-", b + 1);
-                    size_t pos = p0.find(needle);
-                    if (pos != std::string::npos) {
-                        b_path = p0;
-                        b_path.replace(pos, std::strlen(needle), repl);
+    if (cfg.enable_tutti || cfg.p3_async_transfer) {
+        void * hCuda = atlas_get_libcuda_handle();
+        if (hCuda) {
+            using cuCtxGetCurrent_t = int (*)(void **);
+            using cuDevicePrimaryCtxRetain_t = int (*)(void **, int);
+            using cuCtxSetCurrent_t = int (*)(void *);
+            auto fnGetCtx = (cuCtxGetCurrent_t)dlsym(hCuda, "cuCtxGetCurrent");
+            void * cur_ctx = nullptr;
+            if (!fnGetCtx || fnGetCtx(&cur_ctx) != 0 || cur_ctx == nullptr) {
+                auto fnRetainCtx = (cuDevicePrimaryCtxRetain_t)dlsym(hCuda, "cuDevicePrimaryCtxRetain");
+                auto fnSetCtx = (cuCtxSetCurrent_t)dlsym(hCuda, "cuCtxSetCurrent");
+                if (fnRetainCtx && fnSetCtx) {
+                    void * ctx = nullptr;
+                    if (fnRetainCtx(&ctx, 0) == 0 && ctx) {
+                        fnSetCtx(ctx);
                     }
                 }
-                if (!b_path.empty()) {
-                    int b_fd = open(b_path.c_str(), O_RDONLY | O_DIRECT);
-                    if (b_fd < 0) b_fd = open(b_path.c_str(), O_RDONLY);
-                    if (b_fd >= 0) direct_dma->set_blob_fd(b, b_fd);
-                }
             }
-            std::printf("[ATLAS-P16] Direct Tier-2->Tier-0 io_uring DMA: INITIALIZED (%s)\n",
-                        direct_dma->is_sqpoll() ? "SQPOLL" : "Standard Ring");
+            using cuStreamCreateWithPriority_t = int (*)(void **, unsigned int, int);
+            auto fnStreamCreate = (cuStreamCreateWithPriority_t)dlsym(hCuda, "cuStreamCreateWithPriority");
+            if (fnStreamCreate) {
+                fnStreamCreate(&dma_stream, 0x01, -1);
+                fnStreamCreate(&draft_stream, 0x01, 0);
+            }
+        }
+
+        const char * model_path_env = std::getenv("TENDOU_MODEL_FILE");
+        if (!model_path_env) model_path_env = std::getenv("ATLAS_MODEL_FILE");
+        if (model_path_env && model_path_env[0] != '\0') {
+            int mfd = open(model_path_env, O_RDONLY | O_DIRECT);
+            if (mfd < 0) {
+                mfd = open(model_path_env, O_RDONLY);
+            }
+            if (mfd >= 0) {
+                direct_dma = std::make_unique<DirectStorageIoUringDMA>(mfd, dma_stream);
+                std::string p0 = model_path_env;
+                static const char * BLOB_ENV_VARS[3] = {
+                    "TENDOU_MODEL_BLOB_1",
+                    "TENDOU_MODEL_BLOB_2",
+                    "TENDOU_MODEL_BLOB_3"
+                };
+                for (int b = 1; b < 3; ++b) {
+                    const char * b_env = std::getenv(BLOB_ENV_VARS[b]);
+                    std::string b_path = (b_env && b_env[0]) ? b_env : "";
+                    if (b_path.empty()) {
+                        char needle[32], repl[32];
+                        std::snprintf(needle, sizeof(needle), "-%05d-of-", 1);
+                        std::snprintf(repl, sizeof(repl), "-%05d-of-", b + 1);
+                        size_t pos = p0.find(needle);
+                        if (pos != std::string::npos) {
+                            b_path = p0;
+                            b_path.replace(pos, std::strlen(needle), repl);
+                        }
+                    }
+                    if (!b_path.empty()) {
+                        int b_fd = open(b_path.c_str(), O_RDONLY | O_DIRECT);
+                        if (b_fd < 0) b_fd = open(b_path.c_str(), O_RDONLY);
+                        if (b_fd >= 0) direct_dma->set_blob_fd(b, b_fd);
+                    }
+                }
+                std::printf("[ATLAS-P16] Direct Tier-2->Tier-0 io_uring DMA: INITIALIZED (%s)\n",
+                            direct_dma->is_sqpoll() ? "SQPOLL" : "Standard Ring");
+            }
         }
     }
 #endif
@@ -2494,6 +2981,20 @@ Runtime::~Runtime() {
     ggml_backend_cuda_atlas_moe_set_arena(0, 0, 0);
 #endif
     atlas_set_lookahead_preduction_callback(nullptr);
+    ggml_atlas_set_ple_hooks(nullptr, nullptr);
+    ggml_atlas_set_aexp_hooks(nullptr, nullptr);
+    ggml_atlas_set_ram_bitmap_ptr(nullptr);
+    ggml_atlas_set_car_config(0, 3.8f);
+    ggml_atlas_set_coldcap(0);
+    ggml_atlas_set_entropy_k1(0);
+    ggml_atlas_set_syntax_guard(0);
+#if defined(GGML_USE_CUDA)
+    ggml_backend_cuda_atlas_moe_set_ram_bitmap(nullptr);
+    ggml_backend_cuda_atlas_moe_shutdown();
+#endif
+    atlas_global_direct_arena().shutdown();
+    atlas_global_mtp_arena().shutdown();
+    atlas_global_ple_cache().shutdown();
     {
         std::lock_guard<std::mutex> dlk(pending_dma_mtx);
         for (auto & job : pending_dma_jobs) {
@@ -2609,19 +3110,29 @@ void Runtime::finish_token_timeline(int token_idx, double total_decode_ms, doubl
     prof.token_count++;
     tokens_decoded++;
     last_moe_cb_layer = -1;
+    grouped_pipeline.finish_batch();
 
     if (cfg.enable_tlep) {
-        int64_t total_us = static_cast<int64_t>(total_decode_ms * 1000.0);
-        int64_t cpu_moe_us = (current_token_cpu_moe_us > 0) ? current_token_cpu_moe_us : 29700;
+        const int64_t total_us = std::max<int64_t>(0, static_cast<int64_t>(total_decode_ms * 1000.0));
+        const int64_t cpu_moe_us = std::max<int64_t>(0, current_token_cpu_moe_us);
         current_token_cpu_moe_us = 0;
-        slack_estimator.record_exact_cpu_moe(cpu_moe_us);
-
-        int64_t gpu_dense_us = (total_us > cpu_moe_us) ? (total_us - cpu_moe_us) : 35480;
-        slack_estimator.record_exact_gpu(gpu_dense_us);
+        if (cpu_moe_us > 0) {
+            slack_estimator.record_exact_cpu_moe(cpu_moe_us);
+        }
+        const int64_t gpu_dense_us = (total_us > cpu_moe_us) ? (total_us - cpu_moe_us) : 0;
+        if (gpu_dense_us > 0) {
+            slack_estimator.record_exact_gpu(gpu_dense_us);
+        }
         tlep_metrics.exact_gpu_us += gpu_dense_us;
         tlep_metrics.exact_token_wall_us += total_us;
         tlep_metrics.gpu_slack_us += cpu_moe_us;
         tlep_metrics.cpu_slack_us += gpu_dense_us;
+        if (total_us > 0) {
+            mtp_horizon_ctrl.update_latencies(
+                double(gpu_dense_us) * 1e-3,
+                double(cpu_moe_us) * 1e-3,
+                0.0);
+        }
     }
 
 
@@ -2635,13 +3146,14 @@ void Runtime::finish_token_timeline(int token_idx, double total_decode_ms, doubl
         size_t n = tracer.size();
         const auto* events = tracer.data();
         
-        std::vector<int64_t> l_r_s(48, -1), l_r_e(48, -1);
-        std::vector<int64_t> l_c_s(48, -1), l_c_e(48, -1);
-        std::vector<uint64_t> l_logical_bytes(48, 0);
+        const int eff_layers = std::max(1, std::min<int>(n_model_layers, GGML_ATLAS_MAX_LAYERS));
+        std::vector<int64_t> l_r_s(size_t(eff_layers), -1), l_r_e(size_t(eff_layers), -1);
+        std::vector<int64_t> l_c_s(size_t(eff_layers), -1), l_c_e(size_t(eff_layers), -1);
+        std::vector<uint64_t> l_logical_bytes(size_t(eff_layers), 0);
         
         for (size_t i = 0; i < n; ++i) {
             const auto& e = events[i];
-            if (e.layer_id >= 0 && e.layer_id < 48) {
+            if (e.layer_id >= 0 && e.layer_id < eff_layers) {
                 int64_t e_end = e.start_us + e.duration_us;
                 if (e.type == atlas::TraceEventType::ROUTER) {
                     if (l_r_s[e.layer_id] == -1 || e.start_us < l_r_s[e.layer_id]) l_r_s[e.layer_id] = e.start_us;
@@ -2659,7 +3171,7 @@ void Runtime::finish_token_timeline(int token_idx, double total_decode_ms, doubl
         uint64_t total_logical_bytes = 0;
         int64_t prev_layer_end = -1;
 
-        for (int l = 0; l < 48; ++l) {
+        for (int l = 0; l < eff_layers; ++l) {
             bool has_r = l_r_s[l] != -1;
             bool has_c = l_c_s[l] != -1;
             if (!has_r && !has_c) continue;
@@ -2717,13 +3229,13 @@ void Runtime::finish_token_timeline(int token_idx, double total_decode_ms, doubl
                 {"gpu_dense_us", g_us},
                 {"cpu_gpu_sync_us", sync_us},
                 {"layer_total_us", l_tot},
-                {"expert_page_bytes", current_token_layer_page_bytes[l]},
+                {"expert_page_bytes", size_t(l) < current_token_layer_page_bytes.size() ? current_token_layer_page_bytes[size_t(l)] : 0ULL},
                 {"dram_read_bytes", nullptr},
                 {"weight_bytes_logical", l_logical_bytes[l]},
                 {"cpu_gpu_overlap_us", overlap_val}
             };
             telemetry_buffer.push_back(json_dump_safe(trace));
-            token_total_bytes += current_token_layer_page_bytes[l];
+            token_total_bytes += (size_t(l) < current_token_layer_page_bytes.size() ? current_token_layer_page_bytes[size_t(l)] : 0ULL);
             total_logical_bytes += l_logical_bytes[l];
         }
         
@@ -2740,7 +3252,7 @@ void Runtime::finish_token_timeline(int token_idx, double total_decode_ms, doubl
         telemetry_buffer.push_back(json_dump_safe(t_trace));
         
         tracer.clear();
-        std::memset(current_token_layer_page_bytes, 0, sizeof(current_token_layer_page_bytes));
+        reset_token_layer_page_bytes();
         flush_telemetry();
     }
 
@@ -2895,7 +3407,8 @@ void Runtime::execute_gpu_first_token(int token_idx, const std::vector<int> * la
     auto & m = memory_manager.get_metrics();
     const int k = (cfg.expert_k > 0 ? cfg.expert_k : 2);
 
-    for (int l = 0; l < 48; ++l) {
+    const int eff_layers = std::max(1, std::min<int>(n_model_layers, GGML_ATLAS_MAX_LAYERS));
+    for (int l = 0; l < eff_layers; ++l) {
         std::vector<int> active_exps;
         if (layer_experts && !layer_experts[l].empty()) {
             active_exps = layer_experts[l];
@@ -2934,7 +3447,7 @@ void Runtime::execute_gpu_first_token(int token_idx, const std::vector<int> * la
                     // Fallback to CPU AVX2
                     if (auto info = memory_manager.get_expert_info(l, exp)) {
                         m.expert_page_bytes += info->get_physical_page_bytes();
-                        current_token_layer_page_bytes[l] += info->get_physical_page_bytes();
+                        add_token_layer_page_bytes(l, info->get_physical_page_bytes());
                     }
                     m.cpu_expert_computes++;
                     m.total_cpu_expert_compute_ms += cost_model.cpu_gemm_per_expert_ms;
@@ -2951,11 +3464,11 @@ void Runtime::execute_gpu_first_token(int token_idx, const std::vector<int> * la
 
     // Prefetch scheduler: launch asynchronous prefetching for predicted next-layer experts
     const int lead = cfg.prefetch_lead > 0 ? cfg.prefetch_lead : 1;
-    for (int l = 0; l < 48; ++l) {
-        auto next_candidates = predictor.predict((l + lead) % 48, k);
+    for (int l = 0; l < eff_layers; ++l) {
+        auto next_candidates = predictor.predict((l + lead) % eff_layers, k);
         for (int cand : next_candidates) {
-            if (memory_manager.get_residency((l + lead) % 48, cand) != MemoryTier::VRAM) {
-                prefetcher.prefetch_expert_to_tier((l + lead) % 48, cand, MemoryTier::VRAM);
+            if (memory_manager.get_residency((l + lead) % eff_layers, cand) != MemoryTier::VRAM) {
+                prefetcher.prefetch_expert_to_tier((l + lead) % eff_layers, cand, MemoryTier::VRAM);
             }
         }
     }
@@ -3003,9 +3516,10 @@ void Runtime::execute_odmoe_spice_prefetch(int current_layer, const std::vector<
     const int k = std::max(expected_top_k > 0 ? expected_top_k : 10, cfg.max_candidates_per_layer);
     auto & m = memory_manager.get_metrics();
 
+    const int eff_layers = std::max(1, std::min<int>(n_model_layers, GGML_ATLAS_MAX_LAYERS));
     for (int h = 1; h <= lead; ++h) {
         int tgt_layer = current_layer + h;
-        if (tgt_layer >= 48) break;
+        if (tgt_layer >= eff_layers) break;
         auto preds = predictor.predict_layer_lead_with_confidence(current_layer, tgt_layer, active_experts, k);
         m.odmoe_prefetch_dispatches += preds.size();
 
@@ -3065,7 +3579,8 @@ void Runtime::execute_odmoe_spice_prefetch(int current_layer, const std::vector<
 
 void Runtime::execute_odmoe_quick_evict(int completed_layer) {
     if (!cfg.simulate_placement || !cfg.enable_odmoe || !cfg.odmoe_quick_evict) return;
-    if (completed_layer < 0 || completed_layer >= 48) return;
+    const int eff_layers = std::max(1, std::min<int>(n_model_layers, GGML_ATLAS_MAX_LAYERS));
+    if (completed_layer < 0 || completed_layer >= eff_layers) return;
     if (completed_layer < cfg.gpu_expert_layers) return; // Never evict GPU anchor layers
     // Expert IDs are scoped to a layer; future-layer IDs cannot protect this layer.
     std::unordered_set<int> keep_experts;
@@ -3077,7 +3592,8 @@ void Runtime::execute_odmoe_quick_evict(int completed_layer) {
 }
 
 void Runtime::execute_lookahead_router_preduction(int current_layer, const void * /*cur_hidden*/) {
-    if (current_layer < 0 || current_layer >= 45) return;
+    const int eff_layers = std::max(1, std::min<int>(n_model_layers, GGML_ATLAS_MAX_LAYERS));
+    if (current_layer < 0 || current_layer >= std::max(1, eff_layers - 3)) return;
     if (current_layer <= last_preduction_layer && current_layer != 0) return;
     if (current_layer == 0) last_preduction_layer = -1;
     last_preduction_layer = current_layer;
@@ -3091,7 +3607,7 @@ void Runtime::execute_lookahead_router_preduction(int current_layer, const void 
 
     // Residual Lookahead Horizon H = 1..2 (focused next-layer non-blocking prefetch)
     std::vector<PrefetchRange> pf_ranges;
-    for (int h = 1; h <= 2 && (current_layer + h) < 48; ++h) {
+    for (int h = 1; h <= 2 && (current_layer + h) < eff_layers; ++h) {
         int target_layer = current_layer + h;
         auto preds = predictor.predict_layer_lead_with_confidence(
             current_layer, target_layer, active_ref, 3);
@@ -3176,7 +3692,11 @@ bool Runtime::execute_layer_wise_single_pass_prefill(
     std::vector<uint8_t> * stable_spec_state,
     size_t max_cache_bytes,
     const std::string & req_id,
-    const std::atomic<bool> * cancel_flag) {
+    const std::atomic<bool> * cancel_flag,
+    size_t root_end,
+    std::vector<llama_token> * root_prompt,
+    std::vector<uint8_t> * root_state,
+    std::vector<uint8_t> * root_spec_state) {
     if (!ctx || prompt_tokens.empty()) return false;
     const size_t total_tokens = prompt_tokens.size();
     if (total_tokens <= reused_tokens) return true;
@@ -3192,7 +3712,8 @@ bool Runtime::execute_layer_wise_single_pass_prefill(
     // 2. Set Quality-Safe Layer-Wise Prefill Routing:
     // Core reasoning (15-30), entry (0-1), and output (44-47) layers keep K=4 for full tool/schema precision;
     // outer layers (2-14, 31-43) use K=3 (never K=2, which degrades CoT/tool grounding).
-    for (int l = 0; l < 48; ++l) {
+    const int eff_layers = std::max(1, std::min<int>(n_model_layers, GGML_ATLAS_MAX_LAYERS));
+    for (int l = 0; l < eff_layers; ++l) {
         const int pf_k = (l < 2 || (l >= 15 && l <= 30) || l >= 44) ? 4 : 3;
         atlas_set_entropy_k(l, pf_k);
     }
@@ -3210,6 +3731,9 @@ bool Runtime::execute_layer_wise_single_pass_prefill(
             break;
         }
         size_t n_eval = std::min<size_t>(n_batch, total_tokens - i);
+        if (root_end >= 128 && i < root_end) {
+            n_eval = std::min(n_eval, root_end - i);
+        }
         if (stable_end >= 16 && i < stable_end) {
             n_eval = std::min(n_eval, stable_end - i);
         }
@@ -3236,8 +3760,30 @@ bool Runtime::execute_layer_wise_single_pass_prefill(
         i += n_eval;
         g_ipc_prefill_pos.store((int)i);
 
+        // Save protected root anchor checkpoint if aligned at root_end
+        if (root_end >= 128 && i == root_end && root_state && root_prompt) {
+            const size_t sz = llama_state_get_size(ctx);
+            if (sz > 0 && (max_cache_bytes == 0 || sz <= max_cache_bytes)) {
+                try {
+                    root_state->resize(sz);
+                    if (llama_state_get_data(ctx, root_state->data(), sz) == sz) {
+                        root_prompt->assign(prompt_tokens.begin(), prompt_tokens.begin() + root_end);
+                        if (spec && root_spec_state) {
+                            common_speculative_get_state(spec, 0, *root_spec_state);
+                        }
+                    } else {
+                        std::vector<uint8_t>().swap(*root_state);
+                    }
+                } catch (const std::bad_alloc &) {
+                    root_prompt->clear();
+                    std::vector<uint8_t>().swap(*root_state);
+                    if (root_spec_state) root_spec_state->clear();
+                }
+            }
+        }
+
         // Save stable checkpoint for prefix caching if aligned at stable_end
-        if (stable_end >= 16 && i == stable_end && stable_state && stable_prompt) {
+        if (stable_end >= 16 && i == stable_end && stable_end != root_end && stable_state && stable_prompt) {
             const size_t sz = llama_state_get_size(ctx);
             if (sz > 0 && (max_cache_bytes == 0 || sz <= max_cache_bytes)) {
                 try {
@@ -3269,7 +3815,7 @@ bool Runtime::execute_layer_wise_single_pass_prefill(
     }
 
     // Always reset entropy K table back to normal so generation decode gets full Top-K
-    for (int l = 0; l < 48; ++l) {
+    for (int l = 0; l < eff_layers; ++l) {
         atlas_set_entropy_k(l, 0);
     }
 
@@ -3384,7 +3930,7 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
     if (ask) {
         if (is_topk) {
             const int layer = fast_parse_int(t->name + PLEN_TOPK);
-            if (layer >= 0 && layer < 48) {
+            if (layer >= 0 && layer < GGML_ATLAS_MAX_LAYERS) {
                 rt->last_topk_tensor[layer] = t;
             }
             if (rt->cfg.moe_cache_mib > 0 && !rt->moe_callback_active) {
@@ -3408,7 +3954,7 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
     auto & metrics = rt->memory_manager.get_metrics();
 
     const int layer = fast_parse_int(t->name + PLEN_TOPK);
-    if (layer >= 0 && layer < 48) {
+    if (layer >= 0 && layer < GGML_ATLAS_MAX_LAYERS) {
         rt->last_topk_tensor[layer] = t;
     }
 
@@ -3545,7 +4091,7 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
                 for (int exp : plan.cpu) {
                     if (auto info = rt->memory_manager.get_expert_info(layer, exp)) {
                         metrics.expert_page_bytes += info->get_physical_page_bytes();
-                        rt->current_token_layer_page_bytes[layer] += info->get_physical_page_bytes();
+                        rt->add_token_layer_page_bytes(layer, info->get_physical_page_bytes());
                     }
                 }
             }
@@ -3565,7 +4111,7 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
                 for (int exp : plan.cpu) {
                     if (auto info = rt->memory_manager.get_expert_info(layer, exp)) {
                         metrics.expert_page_bytes += info->get_physical_page_bytes();
-                        rt->current_token_layer_page_bytes[layer] += info->get_physical_page_bytes();
+                        rt->add_token_layer_page_bytes(layer, info->get_physical_page_bytes());
                     }
                 }
             }
@@ -3579,14 +4125,14 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
                 } else {
                     if (auto info = rt->memory_manager.get_expert_info(layer, exp)) {
                         metrics.expert_page_bytes += info->get_physical_page_bytes();
-                        rt->current_token_layer_page_bytes[layer] += info->get_physical_page_bytes();
+                        rt->add_token_layer_page_bytes(layer, info->get_physical_page_bytes());
                     }
                     metrics.cpu_expert_computes++;
                     metrics.total_cpu_expert_compute_ms += rt->cost_model.cpu_gemm_per_expert_ms;
                 }
             }
         }
-        if (layer >= 0 && layer < 48) {
+        if (layer >= 0 && layer < GGML_ATLAS_MAX_LAYERS) {
             rt->last_layer_experts[layer] = std::move(actual_token);
         }
     }
@@ -3630,8 +4176,9 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
     // For single-token mode (when MTWS is off or single token decode): predict and prefetch next token experts
     if (!rt->cfg.fast_cb && (!rt->cfg.enable_mtws || n_tok == 1)) {
         const auto t_pred0 = atlas::clock::now();
+        const int cb_n_layers = std::max(1, std::min<int>(rt->n_model_layers, GGML_ATLAS_MAX_LAYERS));
         for (int h = 0; h < rt->cfg.prefetch_lead; ++h) {
-            int target_layer = (layer + h) % 48;
+            int target_layer = (layer + h) % cb_n_layers;
             const auto candidates = rt->predictor.predict(target_layer, int(k));
             metrics.predicted_candidates += candidates.size();
             if (!candidates.empty()) {
@@ -3766,8 +4313,13 @@ struct IpcTokenEmitter {
     const std::vector<std::string> & stops;
     const EmitFn & emit_fn;
     std::string pending;
+    int pending_tokens = 0;
     int last_token_id = -1;
     size_t max_stop_len = 0;
+    bool batch_mode = false;
+    std::string batched_text;
+    int batched_tokens = 0;
+    int batched_last_id = -1;
 
     IpcTokenEmitter(
         const std::string & id,
@@ -3779,13 +4331,42 @@ struct IpcTokenEmitter {
         }
     }
 
-    void emit_raw(const std::string & text, int token_id) {
+    void begin_batch() {
+        batch_mode = true;
+    }
+
+    void end_batch() {
+        batch_mode = false;
+        if (!batched_text.empty()) {
+            const int n_tok = std::max(1, batched_tokens);
+            batched_tokens = 0;
+            emit_fn({
+                {"event", "token"},
+                {"id", req_id},
+                {"token", batched_text},
+                {"token_id", batched_last_id},
+                {"n_tokens", n_tok}
+            });
+            batched_text.clear();
+        } else {
+            batched_tokens = 0;
+        }
+    }
+
+    void emit_raw(const std::string & text, int token_id, int n_tokens = 1) {
         if (text.empty()) return;
+        if (batch_mode) {
+            batched_text += text;
+            batched_tokens += std::max(1, n_tokens);
+            batched_last_id = token_id;
+            return;
+        }
         emit_fn({
             {"event", "token"},
             {"id", req_id},
             {"token", text},
-            {"token_id", token_id}
+            {"token_id", token_id},
+            {"n_tokens", std::max(1, n_tokens)}
         });
     }
 
@@ -3796,10 +4377,13 @@ struct IpcTokenEmitter {
         }
         full_response += piece;
         pending += piece;
+        pending_tokens++;
         last_token_id = (int)tok;
 
         if (max_stop_len == 0) {
-            emit_raw(pending, last_token_id);
+            const int emit_n = pending_tokens;
+            pending_tokens = 0;
+            emit_raw(pending, last_token_id, emit_n);
             pending.clear();
             return false;
         }
@@ -3819,7 +4403,9 @@ struct IpcTokenEmitter {
             }
             std::string safe = pending.substr(0, earliest);
             pending.clear();
-            emit_raw(safe, last_token_id);
+            const int emit_n = pending_tokens;
+            pending_tokens = 0;
+            emit_raw(safe, last_token_id, emit_n);
             return true;
         }
 
@@ -3843,15 +4429,29 @@ struct IpcTokenEmitter {
             const size_t emit_len = pending.size() - hold;
             std::string out = pending.substr(0, emit_len);
             pending.erase(0, emit_len);
-            emit_raw(out, last_token_id);
+            int emit_n = pending_tokens;
+            if (hold > 0 && pending_tokens > 1) {
+                emit_n = pending_tokens - 1;
+                pending_tokens = 1;
+            } else {
+                pending_tokens = 0;
+            }
+            emit_raw(out, last_token_id, emit_n);
         }
         return false;
     }
 
     void flush() {
         if (!pending.empty()) {
-            emit_raw(pending, last_token_id);
+            const int emit_n = std::max(1, pending_tokens);
+            pending_tokens = 0;
+            emit_raw(pending, last_token_id, emit_n);
             pending.clear();
+        } else {
+            pending_tokens = 0;
+        }
+        if (!batched_text.empty()) {
+            end_batch();
         }
     }
 };
@@ -3859,6 +4459,8 @@ struct IpcTokenEmitter {
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
+enum class SlotPhase { IDLE = 0, PREFILL = 1, DECODE = 2 };
+
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
 
@@ -3872,17 +4474,48 @@ int main(int argc, char ** argv) {
     bool user_set_dynamic_k_min = false;
     bool user_set_dynamic_k_max = false;
     bool user_set_dynamic_k_min_weight = false;
+    bool user_set_dynamic_k_start = false;
     bool user_set_dynamic_k_end = false;
     bool user_set_moe_stride = false;
     bool user_set_readback_interval = false;
     bool user_set_readback_warmup   = false;
     bool user_set_mtp_mode          = false;
+    bool user_set_llama_threads     = false;
+    bool user_set_atlas_threads     = false;
+    bool user_set_gpu_first         = false;
+    bool user_set_mtws              = false;
+    bool user_set_moe_cache_mib     = false;
+    bool user_set_p2_vram_budget    = false;
+    bool user_set_ffn_chunk_size    = false;
+    bool user_set_aexp_path         = false;
+    bool user_set_mtp_aexp_path     = false;
+    bool user_set_aexp_ram_mib      = false;
+    bool user_set_car               = false;
+    bool user_set_car_ratio         = false;
+    bool user_set_coldcap           = false;
+    bool user_set_relax_alpha       = false;
+    bool user_set_entropy_k1        = false;
+    bool user_set_vram_layer_cap    = false;
+    bool user_set_ram_lock_policy   = false;
+    bool user_set_ple_cache_mb      = false;
+    bool user_set_tlep              = false;
+    bool user_set_tlep_depth        = false;
+    bool user_set_tlep_guard        = false;
+    bool user_set_tlep_bw           = false;
+    bool user_set_parallel          = false;
+    bool user_set_llama_np          = false;
     int  spec_draft_n_cli = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "-t" || arg == "--threads" || arg == "--atlas-threads") {
+        if (arg == "-t" || arg == "--threads") {
             user_set_threads = true;
+            user_set_llama_threads = true;
+        } else if (arg == "--atlas-threads") {
+            user_set_threads = true;
+            user_set_atlas_threads = true;
+        } else if (arg == "-np") {
+            user_set_llama_np = true;
         }
         if (arg == "--atlas-vram-cap" && i + 1 < argc) {
             cfg.vram_cap_mb = std::stoull(argv[++i]);
@@ -3905,27 +4538,33 @@ int main(int argc, char ** argv) {
             std::string mode = argv[++i];
             if (mode == "atlas") {
                 cfg.mtp_mode = "atlas";
-                cfg.enable_mtws = true;
+                if (!user_set_mtws) cfg.enable_mtws = true;
             } else {
                 cfg.mtp_mode = mode;
             }
         } else if ((arg == "--atlas-moe-cache-mib" || arg == "--moe-cache-mib") && i + 1 < argc) {
+            user_set_moe_cache_mib = true;
             cfg.moe_cache_mib = std::stoull(argv[++i]);
-            cfg.p2_vram_budget_mib = cfg.moe_cache_mib;
         } else if (arg == "--atlas-verify-batch") {
             cfg.verify_batch = true;
-        } else if ((arg == "--atlas-mtp-draft-n" || arg == "--atlas-mtp-n") && i + 1 < argc) {
+        } else if ((arg == "--atlas-mtp-draft-n" || arg == "--atlas-mtp-n" || arg == "--mtp-draft-n" || arg == "--mtp-n") && i + 1 < argc) {
             cfg.mtp_draft_n = std::stoi(argv[++i]);
-        } else if (arg == "--atlas-mtp-path" && i + 1 < argc) {
+        } else if ((arg == "--atlas-mtp-path" || arg == "--mtp-path") && i + 1 < argc) {
             cfg.mtp_path = argv[++i];
+        } else if ((arg == "--mtp-aexp-path" || arg == "--atlas-mtp-aexp-path") && i + 1 < argc) {
+            user_set_mtp_aexp_path = true;
+            cfg.mtp_aexp_path = argv[++i];
         } else if (arg == "--atlas-mtp-loc" && i + 1 < argc) {
             cfg.mtp_location = argv[++i];
         } else if (arg == "--atlas-mtws" && i + 1 < argc) {
+            user_set_mtws = true;
             cfg.enable_mtws = (std::stoi(argv[++i]) != 0);
         } else if (arg == "--atlas-adaptive" && i + 1 < argc) {
             cfg.adaptive_fallback = (std::stoi(argv[++i]) != 0);
         } else if (arg == "--atlas-threads" && i + 1 < argc) {
-            cfg.n_threads = std::stoi(argv[++i]);
+            user_set_threads = true;
+            user_set_atlas_threads = true;
+            cfg.n_threads = std::max(1, std::stoi(argv[++i]));
         } else if (arg == "--atlas-mtp-p-min" && i + 1 < argc) {
             cfg.mtp_p_min = std::stof(argv[++i]);
         } else if ((arg == "--atlas-k" || arg == "--atlas-adaptive-k") && i + 1 < argc) {
@@ -3978,9 +4617,9 @@ int main(int argc, char ** argv) {
             if (i + 1 < argc && (std::string(argv[i+1]) == "0" || std::string(argv[i+1]) == "1")) {
                 cfg.p2_expert_gpu_binding = (std::stoi(argv[++i]) != 0);
             }
-        } else if ((arg == "--atlas-p2-vram-budget-mib" || arg == "--atlas-moe-cache-mib" || arg == "--moe-cache-mib") && i + 1 < argc) {
-            cfg.moe_cache_mib = std::stoull(argv[++i]);
-            cfg.p2_vram_budget_mib = cfg.moe_cache_mib;
+        } else if (arg == "--atlas-p2-vram-budget-mib" && i + 1 < argc) {
+            user_set_p2_vram_budget = true;
+            cfg.p2_vram_budget_mib = std::stoull(argv[++i]);
         } else if (arg == "--atlas-p3-async-transfer" || arg == "--atlas-p3-transfer") {
             cfg.p3_async_transfer = true;
             if (i + 1 < argc && (std::string(argv[i+1]) == "0" || std::string(argv[i+1]) == "1")) {
@@ -3997,6 +4636,7 @@ int main(int argc, char ** argv) {
             user_set_dynamic_k = true;
         } else if (arg == "--atlas-dynamic-k-start" && i + 1 < argc) {
             cfg.dynamic_k_start = std::stoi(argv[++i]);
+            user_set_dynamic_k_start = true;
         } else if (arg == "--atlas-dynamic-k-end" && i + 1 < argc) {
             cfg.dynamic_k_end = std::stoi(argv[++i]);
             user_set_dynamic_k_end = true;
@@ -4025,6 +4665,7 @@ int main(int argc, char ** argv) {
         } else if (arg == "--atlas-boost-level" && i + 1 < argc) {
             cfg.boost_level = std::stoi(argv[++i]);
         } else if (arg == "--atlas-gpu-first" || arg == "--gpu-first") {
+            user_set_gpu_first = true;
             cfg.gpu_first = true;
             if (i + 1 < argc && (std::string(argv[i+1]) == "0" || std::string(argv[i+1]) == "1")) {
                 cfg.gpu_first = (std::stoi(argv[++i]) != 0);
@@ -4080,15 +4721,19 @@ int main(int argc, char ** argv) {
             std::strcpy(st_buf, st.c_str());
             llama_argv.push_back(st_buf);
         } else if (arg == "--atlas-tlep") {
+            user_set_tlep = true;
             cfg.enable_tlep = true;
             if (i + 1 < argc && (std::string(argv[i+1]) == "0" || std::string(argv[i+1]) == "1")) {
                 cfg.enable_tlep = (std::stoi(argv[++i]) != 0);
             }
         } else if (arg == "--atlas-tlep-depth" && i + 1 < argc) {
+            user_set_tlep_depth = true;
             cfg.tlep_max_depth = std::stoi(argv[++i]);
         } else if (arg == "--atlas-tlep-guard" && i + 1 < argc) {
+            user_set_tlep_guard = true;
             cfg.tlep_min_guard_ms = std::stod(argv[++i]);
         } else if (arg == "--atlas-tlep-bw" && i + 1 < argc) {
+            user_set_tlep_bw = true;
             cfg.tlep_pf_bw_budget_mb = std::stoull(argv[++i]);
         } else if (arg == "--atlas-tlep-conf" && i + 1 < argc) {
             cfg.tlep_conf_threshold = std::stod(argv[++i]);
@@ -4099,12 +4744,13 @@ int main(int argc, char ** argv) {
             } else {
                 cfg.moe_cache_cpu_share = std::max(0.0, std::min(1.0, std::stod(val)));
             }
-        } else if (arg == "--atlas-no-sync-cache") {
+        } else if (arg == "--atlas-no-sync-cache" || arg == "--zero-sync-cache") {
             cfg.no_sync_cache = true;
             if (i + 1 < argc && (std::string(argv[i+1]) == "0" || std::string(argv[i+1]) == "1")) {
                 cfg.no_sync_cache = (std::stoi(argv[++i]) != 0);
             }
         } else if (arg == "--atlas-ffn-chunk-size" && i + 1 < argc) {
+            user_set_ffn_chunk_size = true;
             cfg.ffn_chunk_size = std::max(0, std::stoi(argv[++i]));
         } else if (arg == "--atlas-fp8-kv") {
             cfg.fp8_kv = true;
@@ -4128,53 +4774,178 @@ int main(int argc, char ** argv) {
         } else if (arg == "--atlas-tutti-threads" && i + 1 < argc) {
             cfg.tutti_threads = std::max(1, std::min(8, std::stoi(argv[++i])));
         } else if (arg == "--atlas-vram-layer-cap" && i + 1 < argc) {
+            user_set_vram_layer_cap = true;
             std::string val = argv[++i];
             if (val == "auto") {
                 cfg.vram_layer_cap = 0;
             } else if (val == "all") {
                 cfg.vram_layer_cap = -1;
             } else {
-                cfg.vram_layer_cap = std::max(0, std::min(48, std::stoi(val)));
+                cfg.vram_layer_cap = std::max(0, std::min<int>(GGML_ATLAS_MAX_LAYERS, std::stoi(val)));
             }
         } else if (arg == "--atlas-ram-lock-policy" && i + 1 < argc) {
             std::string val = argv[++i];
             if (val == "auto" || val == "on" || val == "off") {
+                user_set_ram_lock_policy = true;
                 cfg.ram_lock_policy = val;
             }
+        } else if (arg == "--atlas-ple-cache-mb" && i + 1 < argc) {
+            const int mb = std::stoi(argv[++i]);
+            if (mb >= 0 && mb <= 2048) {
+                user_set_ple_cache_mb = true;
+                cfg.ple_cache_mb = size_t(mb);
+            }
+        } else if (arg == "--aexp-path" && i + 1 < argc) {
+            user_set_aexp_path = true;
+            cfg.aexp_path = argv[++i];
+        } else if (arg == "--aexp-ram-mib" && i + 1 < argc) {
+            const long long mb = std::stoll(argv[++i]);
+            if (mb >= 0) {
+                user_set_aexp_ram_mib = true;
+                cfg.aexp_ram_mib = size_t(mb);
+            }
+        } else if (arg == "--atlas-car") {
+            user_set_car = true;
+            cfg.car_enabled = true;
+            if (i + 1 < argc && (std::string(argv[i+1]) == "0" || std::string(argv[i+1]) == "1")) {
+                cfg.car_enabled = (std::stoi(argv[++i]) != 0);
+            }
+        } else if (arg == "--atlas-car-ratio" && i + 1 < argc) {
+            const float r = std::stof(argv[++i]);
+            if (r > 1.0f && r <= 20.0f) {
+                user_set_car_ratio = true;
+                cfg.car_ratio = r;
+            }
+        } else if (arg == "--atlas-coldcap") {
+            user_set_coldcap = true;
+            cfg.coldcap_enabled = true;
+            if (i + 1 < argc && (std::string(argv[i+1]) == "0" || std::string(argv[i+1]) == "1")) {
+                cfg.coldcap_enabled = (std::stoi(argv[++i]) != 0);
+            }
+        } else if (arg == "--atlas-relax-alpha" && i + 1 < argc) {
+            const float a = std::stof(argv[++i]);
+            if (a >= 0.0f && a <= 0.60f) {
+                user_set_relax_alpha = true;
+                cfg.relax_alpha = a;
+            }
+        } else if (arg == "--atlas-entropy-k1") {
+            user_set_entropy_k1 = true;
+            cfg.entropy_k1_enabled = true;
+            if (i + 1 < argc && (std::string(argv[i+1]) == "0" || std::string(argv[i+1]) == "1")) {
+                cfg.entropy_k1_enabled = (std::stoi(argv[++i]) != 0);
+            }
+        } else if ((arg == "--parallel" || arg == "--atlas-parallel") && i + 1 < argc) {
+            int np = std::atoi(argv[++i]);
+            if (np < 1) np = 1;
+            if (np > 8) np = 8;
+            cfg.n_parallel = np;
+            user_set_parallel = true;
         } else {
             llama_argv.push_back(argv[i]);
         }
     }
 
-    if (cfg.vram_layer_cap == 0) {
+    if (!user_set_parallel && !user_set_llama_np) {
+        const char * env_np = std::getenv("ATLAS_PARALLEL");
+        if (!env_np || env_np[0] == '\0') env_np = std::getenv("TENDOU_PARALLEL");
+        if (env_np && env_np[0] != '\0') {
+            int np = std::atoi(env_np);
+            if (np >= 1 && np <= 8) {
+                cfg.n_parallel = np;
+            }
+        }
+    }
+
+    if (!user_set_aexp_path && cfg.aexp_path.empty()) {
+        if (const char * env_aexp = std::getenv("ATLAS_AEXP_PATH"); env_aexp && env_aexp[0] != '\0') {
+            cfg.aexp_path = env_aexp;
+        }
+    }
+    if (!user_set_mtp_aexp_path && cfg.mtp_aexp_path.empty()) {
+        if (const char * env_ma = std::getenv("ATLAS_MTP_AEXP_PATH"); env_ma && env_ma[0] != '\0') {
+            cfg.mtp_aexp_path = env_ma;
+        }
+    }
+    if (!user_set_aexp_ram_mib && cfg.aexp_ram_mib == 0) {
+        if (const char * env_aexp_mb = std::getenv("ATLAS_AEXP_RAM_MIB"); env_aexp_mb && env_aexp_mb[0] != '\0') {
+            const long long mb = std::atoll(env_aexp_mb);
+            if (mb > 0) cfg.aexp_ram_mib = size_t(mb);
+        }
+    }
+    if (!user_set_car && !cfg.car_enabled) {
+        if (const char * env_car = std::getenv("ATLAS_CAR"); env_car && env_car[0] == '1') {
+            cfg.car_enabled = true;
+        }
+    }
+    if (!user_set_car_ratio) {
+        if (const char * env_car_r = std::getenv("ATLAS_CAR_RATIO"); env_car_r && env_car_r[0] != '\0') {
+            const float r = std::strtof(env_car_r, nullptr);
+            if (r > 1.0f && r <= 20.0f) cfg.car_ratio = r;
+        }
+    }
+    if (!user_set_coldcap && !cfg.coldcap_enabled) {
+        if (const char * env_cc = std::getenv("ATLAS_COLDCAP"); env_cc && env_cc[0] == '1') {
+            cfg.coldcap_enabled = true;
+        }
+    }
+    if (!user_set_relax_alpha && cfg.relax_alpha <= 0.0f) {
+        if (const char * env_ra = std::getenv("ATLAS_RELAX_ALPHA"); env_ra && env_ra[0] != '\0') {
+            const float a = std::strtof(env_ra, nullptr);
+            if (a >= 0.0f && a <= 0.60f) cfg.relax_alpha = a;
+        }
+    }
+    if (!user_set_entropy_k1 && !cfg.entropy_k1_enabled) {
+        if (const char * env_ek1 = std::getenv("ATLAS_ENTROPY_K1"); env_ek1 && env_ek1[0] == '1') {
+            cfg.entropy_k1_enabled = true;
+        }
+    }
+    ggml_atlas_set_car_config(cfg.car_enabled ? 1 : 0, cfg.car_ratio);
+    ggml_atlas_set_coldcap(cfg.coldcap_enabled ? 1 : 0);
+    ggml_atlas_set_entropy_k1(cfg.entropy_k1_enabled ? 1 : 0);
+
+    if (!user_set_vram_layer_cap && cfg.vram_layer_cap == 0) {
         if (const char * env_cap = std::getenv("TENDOU_VRAM_LAYER_CAP"); env_cap && env_cap[0] != '\0') {
             std::string val(env_cap);
             if (val == "all") cfg.vram_layer_cap = -1;
-            else if (val != "auto") cfg.vram_layer_cap = std::max(0, std::min(48, std::atoi(env_cap)));
+            else if (val != "auto") cfg.vram_layer_cap = std::max(0, std::min<int>(GGML_ATLAS_MAX_LAYERS, std::atoi(env_cap)));
         }
     }
-    if (cfg.ram_lock_policy == "auto") {
+    if (!user_set_ram_lock_policy && cfg.ram_lock_policy == "auto") {
         if (const char * env_rlp = std::getenv("TENDOU_RAM_LOCK_POLICY"); env_rlp && env_rlp[0] != '\0') {
             std::string val(env_rlp);
             if (val == "on" || val == "off" || val == "auto") cfg.ram_lock_policy = val;
         }
     }
+    if (!user_set_ple_cache_mb) {
+        if (const char * env_ple = std::getenv("ATLAS_PLE_CACHE_MB"); env_ple && env_ple[0] != '\0') {
+            const int mb = std::atoi(env_ple);
+            if (mb >= 0 && mb <= 2048) cfg.ple_cache_mb = size_t(mb);
+        }
+    }
 
-    const char * env_tlep = std::getenv("ATLAS_TLEP");
-    if (env_tlep && (std::string(env_tlep) == "1" || std::string(env_tlep) == "true")) {
-        cfg.enable_tlep = true;
+    if (!user_set_tlep) {
+        const char * env_tlep = std::getenv("ATLAS_TLEP");
+        if (env_tlep && (std::string(env_tlep) == "1" || std::string(env_tlep) == "true")) {
+            cfg.enable_tlep = true;
+        }
     }
-    const char * env_tlep_depth = std::getenv("ATLAS_TLEP_DEPTH");
-    if (env_tlep_depth) {
-        cfg.tlep_max_depth = std::stoi(env_tlep_depth);
+    if (!user_set_tlep_depth) {
+        const char * env_tlep_depth = std::getenv("ATLAS_TLEP_DEPTH");
+        if (env_tlep_depth) {
+            cfg.tlep_max_depth = std::stoi(env_tlep_depth);
+        }
     }
-    const char * env_tlep_guard = std::getenv("ATLAS_TLEP_GUARD");
-    if (env_tlep_guard) {
-        cfg.tlep_min_guard_ms = std::stod(env_tlep_guard);
+    if (!user_set_tlep_guard) {
+        const char * env_tlep_guard = std::getenv("ATLAS_TLEP_GUARD");
+        if (env_tlep_guard) {
+            cfg.tlep_min_guard_ms = std::stod(env_tlep_guard);
+        }
     }
-    const char * env_tlep_bw = std::getenv("ATLAS_TLEP_BW");
-    if (env_tlep_bw) {
-        cfg.tlep_pf_bw_budget_mb = std::stoull(env_tlep_bw);
+    if (!user_set_tlep_bw) {
+        const char * env_tlep_bw = std::getenv("ATLAS_TLEP_BW");
+        if (env_tlep_bw) {
+            cfg.tlep_pf_bw_budget_mb = std::stoull(env_tlep_bw);
+        }
     }
 
     if (cfg.mtp_mode != "off" && cfg.mtp_mode != "ram" && cfg.mtp_mode != "vram" &&
@@ -4200,7 +4971,24 @@ int main(int argc, char ** argv) {
     }
 
     // Resolve the optional MTP model without embedding a machine-specific path.
-    if (cfg.mtp_path.empty()) {
+    std::string cli_model_path;
+    for (int i = 1; i + 1 < argc; ++i) {
+        const std::string a(argv[i]);
+        if (a == "-m" || a == "--model") {
+            cli_model_path = argv[i + 1];
+            break;
+        }
+    }
+    const bool is_qwen38_cli = atlas_is_qwen38_model_path(cli_model_path);
+    const bool is_qwen36_35b_cli = atlas_is_qwen36_35b_model_path(cli_model_path);
+    int embedded_mtp_layer = -1;
+    int cli_trunk_layers = 0;
+    const bool has_embedded_mtp = atlas_gguf_detect_embedded_mtp(cli_model_path, embedded_mtp_layer, &cli_trunk_layers);
+    const int cli_n_layers = (cli_trunk_layers > 0)
+        ? std::min<int>(GGML_ATLAS_MAX_LAYERS, cli_trunk_layers)
+        : 48;
+
+    if (cfg.mtp_path.empty() && !has_embedded_mtp) {
         const char * env_mtp_path = std::getenv("TENDOU_MTP_PATH");
         if (!env_mtp_path || !env_mtp_path[0]) {
             env_mtp_path = std::getenv("ATLAS_MTP_PATH");
@@ -4212,7 +5000,7 @@ int main(int argc, char ** argv) {
                 cfg.mtp_path = env_mtp_path;
             }
         }
-        if (cfg.mtp_path.empty()) {
+        if (cfg.mtp_path.empty() && is_qwen38_cli) {
             static const char * default_cands[] = {
                 "models/mtp/Qwen3.8-Flash-Next-MTP-Q4_0.gguf",
                 "../models/mtp/Qwen3.8-Flash-Next-MTP-Q4_0.gguf",
@@ -4241,19 +5029,65 @@ int main(int argc, char ** argv) {
         }
     }
 
-    if (cfg.enable_tlep && !user_set_mtp_mode && !cfg.mtp_path.empty()) {
-        cfg.mtp_mode = "vram";
+    if (cfg.enable_tlep && !user_set_mtp_mode && (!cfg.mtp_path.empty() || has_embedded_mtp)) {
+        cfg.mtp_mode = has_embedded_mtp ? "hybrid" : "vram";
     }
 
     if (cfg.mtp_mode != "off" && cfg.mtp_mode != "pld") {
-        FILE * head = std::fopen(cfg.mtp_path.c_str(), "rb");
-        if (!head) {
-            std::fprintf(stderr, "MTP head not found; pass --atlas-mtp-path with a compatible GGUF.\n");
-            return 1;
+        if (cfg.mtp_path.empty() && has_embedded_mtp) {
+            cfg.mtp_quant = "embedded";
+            const bool emb_vram_req =
+                (cfg.mtp_mode == "vram" || cfg.mtp_location == "vram") &&
+                cfg.mtp_location != "hybrid" && cfg.mtp_location != "ram";
+            std::fprintf(stderr,
+                "[ATLAS-MTP] Detected embedded NextN/MTP head in primary GGUF (blk.%d); activating native embedded MTP (mode=%s, loc=%s).\n",
+                embedded_mtp_layer, cfg.mtp_mode.c_str(), cfg.mtp_location.c_str());
+            if (!emb_vram_req && cfg.mtp_aexp_path.empty() && is_qwen36_35b_cli) {
+                const char * mtp36_aexp_cands[] = {
+                    "models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-MTP-q2.aexp",
+                    "../models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-MTP-q2.aexp",
+                    "../../models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-MTP-q2.aexp",
+                };
+                for (const char * cand : mtp36_aexp_cands) {
+                    if (FILE * af = std::fopen(cand, "rb")) {
+                        std::fclose(af);
+                        cfg.mtp_aexp_path = cand;
+                        break;
+                    }
+                }
+            }
+        } else {
+            FILE * head = !cfg.mtp_path.empty() ? std::fopen(cfg.mtp_path.c_str(), "rb") : nullptr;
+            if (!head) {
+                std::fprintf(stderr,
+                    "[ATLAS-MTP] Warning: Compatible MTP head not found (%s); auto-falling back to 0-VRAM PLD++.\n",
+                    cfg.mtp_path.empty() ? "none" : cfg.mtp_path.c_str());
+                cfg.mtp_mode = "pld";
+                cfg.mtp_quant = "0-VRAM-PLD";
+                cfg.mtp_location = "cpu";
+                cfg.mtp_path.clear();
+                cfg.mtp_aexp_path.clear();
+            } else {
+                std::fclose(head);
+                cfg.mtp_quant = cfg.mtp_path.find("Q8_0") != std::string::npos ? "Q8_0" :
+                                cfg.mtp_path.find("Q4_0") != std::string::npos ? "Q4_0" :
+                                cfg.mtp_path.find("Q4_K_M") != std::string::npos ? "Q4_K_M" : "unknown";
+                if (cfg.mtp_aexp_path.empty() && is_qwen38_cli) {
+                    const char * mtp_aexp_cands[] = {
+                        "models/mtp/Qwen3.8-Flash-Next-MTP-q2.aexp",
+                        "../models/mtp/Qwen3.8-Flash-Next-MTP-q2.aexp",
+                        "../../models/mtp/Qwen3.8-Flash-Next-MTP-q2.aexp",
+                    };
+                    for (const char * cand : mtp_aexp_cands) {
+                        if (FILE * af = std::fopen(cand, "rb")) {
+                            std::fclose(af);
+                            cfg.mtp_aexp_path = cand;
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        std::fclose(head);
-        cfg.mtp_quant = cfg.mtp_path.find("Q8_0") != std::string::npos ? "Q8_0" :
-                        cfg.mtp_path.find("Q4_K_M") != std::string::npos ? "Q4_K_M" : "unknown";
     } else if (cfg.mtp_mode == "pld") {
         cfg.mtp_quant = "0-VRAM-PLD";
         cfg.mtp_location = "cpu";
@@ -4273,7 +5107,7 @@ int main(int argc, char ** argv) {
 #else
         cfg.mtp_location = "ram";
 #endif
-        if (cfg.mtp_mode == "atlas") cfg.enable_mtws = true;
+        if (cfg.mtp_mode == "atlas" && !user_set_mtws) cfg.enable_mtws = true;
     } else if (cfg.mtp_mode == "vram" || cfg.mtp_location == "vram") {
         cfg.mtp_location = "vram";
     } else if (cfg.mtp_mode == "ram" || cfg.mtp_location == "ram") {
@@ -4312,7 +5146,7 @@ int main(int argc, char ** argv) {
         if (!user_set_moe_stride) cfg.moe_stride = 1; // Stride 1 preserves core task quality
         if (!user_set_k) cfg.expert_k = 5;           // Clipgfy/MoE: K=5 maintains >=80% quality while yielding ~3x TPS boost
         if (!user_set_threads) cfg.n_threads = 16;   // 16 SMT threads on AMD Zen 4 for DDR5 latency hiding
-        cfg.gpu_first = true;                        // Activate GPU-first dynamic architecture
+        if (!user_set_gpu_first) cfg.gpu_first = true; // Activate GPU-first dynamic architecture
         cfg.fast_cb = true;                          // Ensure non-blocking sampled readbacks
         if (!user_set_readback_interval) {
             cfg.readback_interval = 64;              // Sampled readback: eliminate GPU syncs during decode
@@ -4320,14 +5154,8 @@ int main(int argc, char ** argv) {
         if (!user_set_dynamic_k && cfg.dynamic_k_thresh <= 0.0f) {
             cfg.dynamic_k_thresh = 0.55f;            // Calibrated high-speed confidence threshold
         }
-        if (!user_set_dynamic_k_min) {
-            cfg.dynamic_k_min = 1;                   // Allow single-expert execution on dominant tokens
-        }
-        if (!user_set_dynamic_k_max) {
-            cfg.dynamic_k_max = 2;                   // Cap max active experts to 2 for aggressive speedup (K=1 outer, K=2 reasoning)
-        }
         if (!user_set_dynamic_k_end) {
-            cfg.dynamic_k_end = 47;                  // Calibrated layer-adaptive pruning covers layers 44-47
+            cfg.dynamic_k_end = cli_n_layers - 1;    // Calibrated layer-adaptive pruning covers final layers
         }
         if (!user_set_dynamic_k_min_weight) {
             cfg.dynamic_k_min_weight = 0.10f;        // Prune noisy tail experts (<10% weight)
@@ -4335,7 +5163,7 @@ int main(int argc, char ** argv) {
         if (!user_set_readback_warmup) {
             cfg.readback_warmup = 0;                 // Eliminate initial token GPU readback stalls in boost mode
         }
-        cfg.dynamic_k_layer_adapt = true;            // Layer-adaptive pruning (protects reasoning layers 18-30 and token layers 44-47)
+        cfg.dynamic_k_layer_adapt = true;            // Layer-adaptive pruning (protects reasoning layers 18-30 and final token layers)
         const int b_level = std::max(1, std::min(3, cfg.boost_level));
 #if defined(_WIN32)
         _putenv_s("ATLAS_CPU_DYNAMIC_K", std::to_string(b_level).c_str());
@@ -4350,18 +5178,18 @@ int main(int argc, char ** argv) {
         cfg.gpu_expert_layers = 0;
         cfg.vram_cap_mb = 0;
     } else {
-        // Product-level default: GPU-first with full allocatable VRAM capacity
-        cfg.gpu_first = true;
+        // Product-level default: GPU-first with full allocatable VRAM capacity (unless explicitly disabled)
+        if (!user_set_gpu_first) {
+            cfg.gpu_first = true;
+        }
         if (!user_set_gpu_layers) {
-            // Allocate 2 full MoE layers (Layers 0-1, 1024 experts total) to GPU VRAM.
-            // Combined with 48 dense attention layers, 48 shared experts, and output head,
-            // this allocates ~7,040 MiB on device 0, leaving ~1,110 MiB free VRAM (safety margin >= 1024 MiB).
-            cfg.gpu_expert_layers = 2;
+            // Allocate 2 full MoE layers (Layers 0-1) to GPU VRAM when GPU-first is enabled.
+            cfg.gpu_expert_layers = cfg.gpu_first ? 2 : 0;
         }
         if (!user_set_moe_stride) cfg.moe_stride = 1; // Preserve Stride 1
         if (!user_set_k) cfg.expert_k = cfg.boost_mode ? 5 : 0;
         if (!user_set_threads && cfg.boost_mode) cfg.n_threads = 16;
-        cfg.enable_mtws = true;
+        if (!user_set_mtws) cfg.enable_mtws = true;
     }
 
     if (cfg.moe_stride > 1) {
@@ -4388,6 +5216,7 @@ int main(int argc, char ** argv) {
     bool user_set_ctx = false;
     bool user_set_batch = false;
     bool user_set_ubatch = false;
+    bool user_set_fa = false;
     for (int i = 0; i < (int)llama_argv.size(); ++i) {
         if (std::string(llama_argv[i]) == "-ngl" || std::string(llama_argv[i]) == "--n-gpu-layers") {
             user_set_ngl = true;
@@ -4401,16 +5230,25 @@ int main(int argc, char ** argv) {
         if (std::string(llama_argv[i]) == "-ub" || std::string(llama_argv[i]) == "--ubatch-size") {
             user_set_ubatch = true;
         }
+        if (std::string(llama_argv[i]) == "-fa" || std::string(llama_argv[i]) == "--flash-attn") {
+            user_set_fa = true;
+        }
     }
     if (!user_set_ngl && !cfg.cpu_only) {
         llama_argv.push_back(const_cast<char*>("-ngl"));
         llama_argv.push_back(const_cast<char*>("99"));
     }
     static std::string t_flag_val;
-    if (!user_set_threads) {
+    if (!user_set_llama_threads) {
         t_flag_val = std::to_string(cfg.n_threads);
         llama_argv.push_back(const_cast<char*>("-t"));
         llama_argv.push_back(const_cast<char*>(t_flag_val.c_str()));
+    }
+    static std::string np_flag_val;
+    if (!user_set_llama_np && cfg.n_parallel > 1) {
+        np_flag_val = std::to_string(cfg.n_parallel);
+        llama_argv.push_back(const_cast<char*>("-np"));
+        llama_argv.push_back(const_cast<char*>(np_flag_val.c_str()));
     }
 
     common_params params;
@@ -4418,6 +5256,13 @@ int main(int argc, char ** argv) {
     common_init();
     int llama_argc = static_cast<int>(llama_argv.size());
     if (!common_params_parse(llama_argc, llama_argv.data(), params, LLAMA_EXAMPLE_SPECULATIVE)) return 1;
+    if (user_set_llama_np && !user_set_parallel) {
+        cfg.n_parallel = std::max(1, std::min(8, params.n_parallel));
+    }
+    params.n_parallel = cfg.n_parallel;
+    if (cfg.n_parallel > 1) {
+        params.kv_unified = true;
+    }
     if (spec_draft_n_cli > 0) {
         params.speculative.draft.n_max = spec_draft_n_cli;
         params.speculative.ngram_simple.size_m = spec_draft_n_cli;
@@ -4467,13 +5312,20 @@ int main(int argc, char ** argv) {
         setenv("ATLAS_GPU_MOE_CACHE", "0", 0);
 #endif
     }
-    if (!std::getenv("ATLAS_FFN_CHUNK_SIZE")) {
+    if (user_set_ffn_chunk_size || !std::getenv("ATLAS_FFN_CHUNK_SIZE")) {
 #if defined(_WIN32)
         _putenv_s("ATLAS_FFN_CHUNK_SIZE", std::to_string(cfg.ffn_chunk_size).c_str());
 #else
-        setenv("ATLAS_FFN_CHUNK_SIZE", std::to_string(cfg.ffn_chunk_size).c_str(), 0);
+        setenv("ATLAS_FFN_CHUNK_SIZE", std::to_string(cfg.ffn_chunk_size).c_str(), user_set_ffn_chunk_size ? 1 : 0);
 #endif
     }
+    // Propagate --atlas-hc-fusion to ATLAS_HC_FUSION before context/graph creation
+#if defined(_WIN32)
+    _putenv_s("ATLAS_HC_FUSION", cfg.hc_fusion ? "1" : "0");
+    SetEnvironmentVariableA("ATLAS_HC_FUSION", cfg.hc_fusion ? "1" : "0");
+#else
+    setenv("ATLAS_HC_FUSION", cfg.hc_fusion ? "1" : "0", 1);
+#endif
 
     // Configure ngram-simple to safe bounds for hybrid recurrent MoE on 8GB VRAM
     for (auto st : params.speculative.types) {
@@ -4490,8 +5342,11 @@ int main(int argc, char ** argv) {
         }
     }
 
-    // Apply CPU thread configuration (FreeToken physical core policy: 8 threads for Zen 4, or respect user -t flag)
-    if (user_set_threads && params.cpuparams.n_threads > 0) {
+    // Apply CPU thread configuration (respect explicit --atlas-threads N and -t/--threads N without clobbering)
+    if (user_set_atlas_threads && cfg.n_threads > 0) {
+        params.cpuparams.n_threads = cfg.n_threads;
+        params.cpuparams_batch.n_threads = cfg.n_threads;
+    } else if (user_set_llama_threads && params.cpuparams.n_threads > 0) {
         cfg.n_threads = params.cpuparams.n_threads;
     } else {
         params.cpuparams.n_threads = cfg.n_threads;
@@ -4523,41 +5378,67 @@ int main(int argc, char ** argv) {
         if (params.cache_type_k == GGML_TYPE_F16) params.cache_type_k = cfg.fp8_kv ? GGML_TYPE_F8_E4M3 : GGML_TYPE_Q8_0;
         if (params.cache_type_v == GGML_TYPE_F16) params.cache_type_v = cfg.fp8_kv ? GGML_TYPE_F8_E4M3 : GGML_TYPE_Q8_0;
     }
-    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    if (!user_set_fa ||
+        ggml_is_quantized(params.cache_type_k) || params.cache_type_k == GGML_TYPE_F8_E4M3 ||
+        ggml_is_quantized(params.cache_type_v) || params.cache_type_v == GGML_TYPE_F8_E4M3) {
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    }
 
     // Hard memory contract: expert corpus stays file-backed/mmap to prevent whole-model RAM blowout
     static const char * moe_pattern = R"(blk\.\d+\.ffn_(up|down|gate_up|gate)_exps)";
     std::vector<llama_model_tensor_buft_override> overrides;
     static std::string cpu_moe_pattern_storage;
 #if defined(GGML_USE_CUDA)
-    if (cfg.gpu_first && !cfg.cpu_only && cfg.gpu_expert_layers > 0 && cfg.gpu_expert_layers <= 4) {
+    if (cfg.gpu_first && !cfg.cpu_only && cfg.gpu_expert_layers > 0) {
         size_t free_b = 0, total_b = 0;
         ggml_backend_cuda_get_device_memory(0, &free_b, &total_b);
         const size_t free_mb = free_b / (1024ULL * 1024ULL);
         const size_t total_mb = total_b / (1024ULL * 1024ULL);
+        const bool is_heavy_model = atlas_is_heavy_model_path(params.model.path);
         if (total_mb > 0 && total_mb < 9500) {
-            if (free_mb < 7100 && params.n_ctx >= 32768) {
-                std::fprintf(stderr, "[ATLAS] VRAM Guard: free=%zu MiB with n_ctx=%u -> auto-stepping gpu_expert_layers %d -> 0 to reserve KV+compute+Tier0 headroom\n",
-                    free_mb, params.n_ctx, cfg.gpu_expert_layers);
-                cfg.gpu_expert_layers = 0;
-            } else if (free_mb < 6750 && cfg.gpu_expert_layers > 1) {
-                std::fprintf(stderr, "[ATLAS] VRAM Guard: free=%zu MiB -> clamping gpu_expert_layers %d -> 1\n",
-                    free_mb, cfg.gpu_expert_layers);
-                cfg.gpu_expert_layers = 1;
+            if (is_heavy_model && cfg.gpu_expert_layers <= 4) {
+                if (free_mb < 7800 && params.n_ctx >= 32768) {
+                    std::fprintf(stderr, "[ATLAS] VRAM Guard: free=%zu MiB with n_ctx=%u -> auto-stepping gpu_expert_layers %d -> 0 to reserve KV+compute+Tier0 headroom\n",
+                        free_mb, params.n_ctx, cfg.gpu_expert_layers);
+                    cfg.gpu_expert_layers = 0;
+                } else if (free_mb < 6750 && cfg.gpu_expert_layers > 1) {
+                    std::fprintf(stderr, "[ATLAS] VRAM Guard: free=%zu MiB -> clamping gpu_expert_layers %d -> 1\n",
+                        free_mb, cfg.gpu_expert_layers);
+                    cfg.gpu_expert_layers = 1;
+                }
+            } else if (!is_heavy_model) {
+                if (free_mb < 4500 && cfg.gpu_expert_layers > 1) {
+                    std::fprintf(stderr, "[ATLAS] VRAM Guard (35B/36B): free=%zu MiB -> clamping gpu_expert_layers %d -> 1\n",
+                        free_mb, cfg.gpu_expert_layers);
+                    cfg.gpu_expert_layers = 1;
+                } else if (free_mb < 5500 && cfg.gpu_expert_layers > 3) {
+                    std::fprintf(stderr, "[ATLAS] VRAM Guard (35B/36B): free=%zu MiB -> clamping gpu_expert_layers %d -> 3\n",
+                        free_mb, cfg.gpu_expert_layers);
+                    cfg.gpu_expert_layers = 3;
+                }
             }
         }
     }
 #endif
-    if (cfg.gpu_expert_layers > 0 && cfg.gpu_expert_layers < 48) {
+    static std::string embedded_mtp_override_storage;
+    const bool use_embedded_mtp =
+        (has_embedded_mtp && cfg.mtp_path.empty() && cfg.mtp_mode != "off" && cfg.mtp_mode != "pld" && embedded_mtp_layer >= 0);
+    const bool embedded_mtp_vram_exps =
+        use_embedded_mtp && (cfg.mtp_mode == "vram" || cfg.mtp_location == "vram") &&
+        cfg.mtp_location != "hybrid" && cfg.mtp_location != "ram";
+    if ((cfg.gpu_expert_layers > 0 && cfg.gpu_expert_layers < cli_n_layers) || embedded_mtp_vram_exps) {
         std::string layer_alt = "";
         const bool boost_selective = (cfg.boost_mode && cfg.gpu_expert_layers > 2);
         const int extra_reasoning = boost_selective ? (cfg.gpu_expert_layers - 2) : 0;
-        const int overflow_mid = (boost_selective && 15 + extra_reasoning > 48) ? (15 + extra_reasoning - 48) : 0;
-        for (int l = 0; l < 48; ++l) {
+        const int overflow_mid = (boost_selective && 15 + extra_reasoning > cli_n_layers) ? (15 + extra_reasoning - cli_n_layers) : 0;
+        const int loop_max = std::max(cli_n_layers, embedded_mtp_layer + 1);
+        for (int l = 0; l < loop_max; ++l) {
             bool on_gpu = false;
-            if (boost_selective) {
-                // Layers 0..1 (K=4) + heavy reasoning band 15..47 (K=2..4) go to GPU first;
-                // layers 2..14 are Dynamic-K=1 on CPU (~100us AVX2/AVX-512), only filled if budget exceeds 35 layers.
+            if (use_embedded_mtp && l == embedded_mtp_layer) {
+                on_gpu = embedded_mtp_vram_exps;
+            } else if (boost_selective) {
+                // Layers 0..1 (K=4) + heavy reasoning band 15..cli_n_layers-1 go to GPU first;
+                // layers 2..14 are Dynamic-K=1 on CPU (~100us AVX2/AVX-512), only filled if budget exceeds remaining layers.
                 if (l < 2) {
                     on_gpu = true;
                 } else if (l >= 15 && l < 15 + extra_reasoning) {
@@ -4575,10 +5456,18 @@ int main(int argc, char ** argv) {
         }
         cpu_moe_pattern_storage = "blk\\.(" + layer_alt + ")\\.ffn_(up|down|gate_up|gate)_exps";
         overrides.push_back({cpu_moe_pattern_storage.c_str(), ggml_backend_cpu_buffer_type()});
-    } else if (cfg.gpu_expert_layers >= 48) {
-        // All 48 layers offloaded to GPU VRAM (no CPU overrides for MoE)
+    } else if (cfg.gpu_expert_layers >= cli_n_layers) {
+        // All trunk layers offloaded to GPU VRAM (no CPU overrides for trunk MoE)
+        if (use_embedded_mtp && !embedded_mtp_vram_exps) {
+            embedded_mtp_override_storage = "blk\\." + std::to_string(embedded_mtp_layer) + "\\.ffn_(up|down|gate_up|gate)_exps";
+            overrides.push_back({embedded_mtp_override_storage.c_str(), ggml_backend_cpu_buffer_type()});
+        }
     } else {
         overrides.push_back({moe_pattern, ggml_backend_cpu_buffer_type()});
+    }
+    if (use_embedded_mtp && (cfg.mtp_location == "ram" || cfg.mtp_mode == "ram")) {
+        embedded_mtp_override_storage = "blk\\." + std::to_string(embedded_mtp_layer) + "\\..*";
+        overrides.push_back({embedded_mtp_override_storage.c_str(), ggml_backend_cpu_buffer_type()});
     }
 
     const bool is_spec_active = (cfg.mtp_mode != "off");
@@ -4599,7 +5488,7 @@ int main(int argc, char ** argv) {
         const uint32_t min_safe_ubatch = params.speculative.need_n_rs_seq() + 2;
         params.n_ubatch = std::max<uint32_t>(params.n_ubatch, min_safe_ubatch);
     } else if (cfg.enable_tlep) {
-        if (cfg.mtp_mode != "off" && !cfg.mtp_path.empty()) {
+        if (cfg.mtp_mode != "off" && (!cfg.mtp_path.empty() || has_embedded_mtp)) {
             params.speculative.types.clear();
             params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
             has_spec_type = true;
@@ -4612,11 +5501,9 @@ int main(int argc, char ** argv) {
     }
 
     if (cfg.mtp_mode != "off" && cfg.mtp_mode != "pld") {
-#if defined(_WIN32)
-        _putenv_s("ATLAS_MTP_PATH", cfg.mtp_path.c_str());
-#else
-        setenv("ATLAS_MTP_PATH", cfg.mtp_path.c_str(), 1);
-#endif
+        params.speculative.types.erase(
+            std::remove(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_NONE),
+            params.speculative.types.end());
         if (std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) == params.speculative.types.end()) {
             params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
         }
@@ -4624,72 +5511,135 @@ int main(int argc, char ** argv) {
         params.speculative.draft.p_min = cfg.mtp_p_min;
         params.speculative.draft.cpuparams.n_threads = cfg.n_threads;
         params.speculative.draft.cpuparams_batch.n_threads = cfg.n_threads;
+        params.speculative.draft.cache_type_k = params.cache_type_k;
+        params.speculative.draft.cache_type_v = params.cache_type_v;
 
-        // Draft model configuration for native loader
-        params.speculative.draft.mparams.path = cfg.mtp_path;
-        if (cfg.mtp_location == "ram" || cfg.mtp_mode == "ram") {
-            params.speculative.draft.n_gpu_layers = 0;
-            params.speculative.draft.devices.clear();
-            params.speculative.draft.backend_sampling = false;
-        } else {
-            params.speculative.draft.n_gpu_layers = 99;
-            params.speculative.draft.devices = params.devices;
-            params.speculative.draft.backend_sampling = true;
-        }
-
-        // Draft tensor buffer overrides:
-        static std::vector<llama_model_tensor_buft_override> draft_overrides;
-        draft_overrides.clear();
-        if (cfg.mtp_location == "ram" || cfg.mtp_mode == "ram") {
-            // All block 48 tensors in host RAM
-            draft_overrides.push_back({R"(blk\.48\..*)", ggml_backend_cpu_buffer_type()});
-            draft_overrides.push_back({nullptr, nullptr});
-            params.speculative.draft.tensor_buft_overrides = draft_overrides;
-        } else if (cfg.mtp_location == "hybrid" || cfg.mtp_mode == "hybrid") {
-            // Dense on GPU, MoE experts + token_embd (+ output head on <=9 GiB GPUs) in host RAM
-            draft_overrides.push_back(llm_ffn_exps_cpu_override());
-            draft_overrides.push_back({R"(blk\.48\.ffn_.*_exps)", ggml_backend_cpu_buffer_type()});
-            draft_overrides.push_back({R"(token_embd\.weight)", ggml_backend_cpu_buffer_type()});
-            bool place_head_host = (cfg.mtp_vocab_shortlist > 0);
-            if (const char * env_hh = std::getenv("ATLAS_MTP_HOST_HEAD")) {
-                place_head_host = (std::atoi(env_hh) != 0);
-            } else {
-#if defined(GGML_USE_CUDA)
-                size_t fv = 0, tv = 0;
-                ggml_backend_cuda_get_device_memory(0, &fv, &tv);
-                if (tv > 0 && tv <= 9ULL * 1024ULL * 1024ULL * 1024ULL) {
-                    place_head_host = true;
+        if (use_embedded_mtp) {
+            // PLD++ (n-gram) + embedded MTP chain: n-gram impl has priority (cheap, high acceptance on repeated
+            // spans); when it finds no match the embedded blk.N MTP head drafts. Disable via ATLAS_PLD_PLUS_MTP=0.
+            const char * env_pld_mtp = std::getenv("ATLAS_PLD_PLUS_MTP");
+            if (!env_pld_mtp || env_pld_mtp[0] != '0') {
+                if (std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) == params.speculative.types.end()) {
+                    params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
                 }
+                params.speculative.ngram_simple.size_n = 2;
+                params.speculative.ngram_simple.size_m = cfg.mtp_draft_n > 0 ? cfg.mtp_draft_n : 3;
+                params.speculative.ngram_simple.min_hits = 1;
+            }
+            // Embedded MTP: reuse target model's blk.<N> NextN weights directly (zero duplicate model load).
+            // Clear ATLAS_MTP_PATH so llama-model-loader never tries to attach an external sidecar.
+#if defined(_WIN32)
+            _putenv_s("ATLAS_MTP_PATH", "");
+#else
+            unsetenv("ATLAS_MTP_PATH");
 #endif
+            params.speculative.draft.mparams.path.clear();
+            params.speculative.draft.tensor_buft_overrides.clear();
+            if (cfg.mtp_location == "ram" || cfg.mtp_mode == "ram") {
+                params.speculative.draft.n_gpu_layers = 0;
+                params.speculative.draft.devices.clear();
+                params.speculative.draft.backend_sampling = false;
+            } else {
+                params.speculative.draft.n_gpu_layers = 99;
+                params.speculative.draft.devices = params.devices;
+                params.speculative.draft.backend_sampling = true;
             }
-            if (place_head_host) {
-                draft_overrides.push_back({R"(output\.weight)", ggml_backend_cpu_buffer_type()});
-                draft_overrides.push_back({R"(.*shared_head_head\.weight)", ggml_backend_cpu_buffer_type()});
-            }
-            draft_overrides.push_back({nullptr, nullptr});
-            params.speculative.draft.tensor_buft_overrides = draft_overrides;
         } else {
-            // Full GPU offload (vram): All active blk.48.* layers (Attention, Norms, MoE Experts) stay in VRAM.
-            // Host RAM MTP MoE = 0 MiB.
-            // token_embd.weight and output.weight are zero-copy aliased from target model (already resident in VRAM).
-            // To prevent duplicate VRAM allocation in draft model, place draft's unused token_embd & output in CPU host buffer
-            draft_overrides.push_back({R"(token_embd\.weight)", ggml_backend_cpu_buffer_type()});
-            draft_overrides.push_back({R"(output\.weight)", ggml_backend_cpu_buffer_type()});
-            draft_overrides.push_back({nullptr, nullptr});
-            params.speculative.draft.tensor_buft_overrides = draft_overrides;
+#if defined(_WIN32)
+            _putenv_s("ATLAS_MTP_PATH", cfg.mtp_path.c_str());
+#else
+            setenv("ATLAS_MTP_PATH", cfg.mtp_path.c_str(), 1);
+#endif
+            // External sidecar draft model configuration for native loader
+            params.speculative.draft.mparams.path = cfg.mtp_path;
+            if (cfg.mtp_location == "ram" || cfg.mtp_mode == "ram") {
+                params.speculative.draft.n_gpu_layers = 0;
+                params.speculative.draft.devices.clear();
+                params.speculative.draft.backend_sampling = false;
+            } else {
+                params.speculative.draft.n_gpu_layers = 99;
+                params.speculative.draft.devices = params.devices;
+                params.speculative.draft.backend_sampling = true;
+            }
+
+            // Draft tensor buffer overrides:
+            static std::vector<llama_model_tensor_buft_override> draft_overrides;
+            draft_overrides.clear();
+            if (cfg.mtp_location == "ram" || cfg.mtp_mode == "ram") {
+                // All block 48 tensors in host RAM
+                draft_overrides.push_back({R"(blk\.48\..*)", ggml_backend_cpu_buffer_type()});
+                draft_overrides.push_back({nullptr, nullptr});
+                params.speculative.draft.tensor_buft_overrides = draft_overrides;
+            } else if (cfg.mtp_location == "hybrid" || cfg.mtp_mode == "hybrid") {
+                // Dense on GPU, MoE experts + token_embd (+ output head on <=9 GiB GPUs) in host RAM
+                draft_overrides.push_back(llm_ffn_exps_cpu_override());
+                draft_overrides.push_back({R"(blk\.48\.ffn_.*_exps)", ggml_backend_cpu_buffer_type()});
+                draft_overrides.push_back({R"(token_embd\.weight)", ggml_backend_cpu_buffer_type()});
+                bool place_head_host = (cfg.mtp_vocab_shortlist > 0);
+                if (const char * env_hh = std::getenv("ATLAS_MTP_HOST_HEAD")) {
+                    place_head_host = (std::atoi(env_hh) != 0);
+                } else {
+#if defined(GGML_USE_CUDA)
+                    size_t fv = 0, tv = 0;
+                    ggml_backend_cuda_get_device_memory(0, &fv, &tv);
+                    if (tv > 0 && tv <= 9ULL * 1024ULL * 1024ULL * 1024ULL) {
+                        place_head_host = true;
+                    }
+#endif
+                }
+                if (place_head_host) {
+                    draft_overrides.push_back({R"(output\.weight)", ggml_backend_cpu_buffer_type()});
+                    draft_overrides.push_back({R"(.*shared_head_head\.weight)", ggml_backend_cpu_buffer_type()});
+                }
+                draft_overrides.push_back({nullptr, nullptr});
+                params.speculative.draft.tensor_buft_overrides = draft_overrides;
+            } else {
+                // Full GPU offload (vram): All active blk.48.* layers (Attention, Norms, MoE Experts) stay in VRAM.
+                // Host RAM MTP MoE = 0 MiB.
+                // token_embd.weight and output.weight are zero-copy aliased from target model (already resident in VRAM).
+                // To prevent duplicate VRAM allocation in draft model, place draft's unused token_embd & output in CPU host buffer
+                draft_overrides.push_back({R"(token_embd\.weight)", ggml_backend_cpu_buffer_type()});
+                draft_overrides.push_back({R"(output\.weight)", ggml_backend_cpu_buffer_type()});
+                draft_overrides.push_back({nullptr, nullptr});
+                params.speculative.draft.tensor_buft_overrides = draft_overrides;
+            }
         }
     }
 
+    const uint32_t min_rs_for_parallel = (cfg.n_parallel > 1)
+        ? std::max<uint32_t>(uint32_t(cfg.n_parallel), uint32_t(std::max(1, cfg.mtp_draft_n) + 1))
+        : 0u;
     if (has_spec_type) {
-        // When speculative decoding is active (neural MTP or PLD), ensure n_rs_seq >= 2
+        // When speculative decoding is active (neural MTP or PLD), ensure n_rs_seq >= max(n_parallel, n_draft_max+1)
         // so that recurrent state rollback is supported natively without external state checkpoints.
-        if (params.n_ubatch <= params.speculative.need_n_rs_seq() + 1) {
-            params.n_ubatch = params.speculative.need_n_rs_seq() + 2;
+        if (cfg.n_parallel > 1 && params.speculative.need_n_rs_seq() < min_rs_for_parallel) {
+            const int target_n_max = int(min_rs_for_parallel - 1u);
+            if (params.speculative.draft.n_max < target_n_max) params.speculative.draft.n_max = target_n_max;
+            if (params.speculative.ngram_simple.size_m < target_n_max) params.speculative.ngram_simple.size_m = target_n_max;
+            if (params.speculative.ngram_mod.n_max < target_n_max) params.speculative.ngram_mod.n_max = target_n_max;
+        }
+        const uint32_t need_rs = std::max(params.speculative.need_n_rs_seq(), min_rs_for_parallel);
+        const uint32_t min_ub  = (need_rs >= 3) ? std::max<uint32_t>(6u, need_rs + 2) : (need_rs + 2);
+        if (params.n_ubatch < min_ub) {
+            params.n_ubatch = min_ub;
+        }
+        if (params.n_batch < params.n_ubatch) {
+            params.n_batch = params.n_ubatch;
         }
         const auto output_limits = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
-        params.n_outputs_max = output_limits.total;
-        params.n_outputs_max_per_seq = output_limits.per_seq;
+        params.n_outputs_max = std::max<int32_t>(output_limits.total, cfg.n_parallel * 2);
+        params.n_outputs_max_per_seq = std::max<int32_t>(output_limits.per_seq, std::max(cfg.mtp_draft_n + 2, 2));
+    } else if (cfg.n_parallel > 1) {
+        const uint32_t min_ub = std::max<uint32_t>(uint32_t(cfg.n_parallel) + 2u, 16u);
+        if (params.n_ubatch < min_ub) {
+            params.n_ubatch = min_ub;
+        }
+        if (params.n_batch < params.n_ubatch) {
+            params.n_batch = params.n_ubatch;
+        }
+        params.n_outputs_max = std::max<int32_t>(params.n_outputs_max, std::max(cfg.n_parallel * 2, 16));
+        params.n_outputs_max_per_seq = std::max<int32_t>(params.n_outputs_max_per_seq, 2);
     }
     overrides.push_back({nullptr, nullptr});
     params.tensor_buft_overrides = overrides;
@@ -4718,7 +5668,7 @@ int main(int argc, char ** argv) {
         (std::getenv("ATLAS_GPU_MOE_LAYER_MASK") != nullptr && std::getenv("ATLAS_GPU_MOE_LAYER_MASK")[0] != '\0');
     const bool explicit_gpu_moe_env =
         (std::getenv("ATLAS_GPU_MOE_CACHE") != nullptr && std::string(std::getenv("ATLAS_GPU_MOE_CACHE")) == "1");
-    bool allow_auto_gpu_moe = explicit_gpu_moe_env || user_set_gpu_layer_mask_env || (cfg.vram_layer_cap != 0);
+    bool allow_auto_gpu_moe = explicit_gpu_moe_env || user_set_gpu_layer_mask_env || (cfg.vram_layer_cap != 0) || !cfg.aexp_path.empty();
 #if defined(GGML_USE_CUDA)
     if (!allow_auto_gpu_moe && !cfg.cpu_only && cfg.vram_cache_mb > 0 && !cfg.boost_mode) {
         size_t pre_free_vram = 0, pre_total_vram = 0;
@@ -4731,8 +5681,8 @@ int main(int argc, char ** argv) {
     if (!user_set_gpu_layer_mask_env) {
         uint64_t pre_mask = 0ULL;
         if (!cfg.cpu_only && cfg.vram_cache_mb > 0 && allow_auto_gpu_moe) {
-            if (cfg.vram_layer_cap < 0) {
-                pre_mask = ~0ULL;
+            if (cfg.vram_layer_cap < 0 || (!cfg.aexp_path.empty() && cfg.vram_layer_cap == 0)) {
+                pre_mask = (1ULL << 48) - 1ULL;
             } else {
                 const int est_slots = std::max(1, int(double(cfg.vram_cache_mb) / 2.25));
                 pre_mask = atlas::compute_recommended_vram_layer_mask(48, est_slots, cfg.vram_layer_cap);
@@ -4780,13 +5730,30 @@ int main(int argc, char ** argv) {
     }
 
     runtime.model = model;
+    const int loaded_model_layers = std::max(1, std::min<int>(GGML_ATLAS_MAX_LAYERS, llama_model_n_layer(model)));
+    runtime.n_model_layers = loaded_model_layers;
+    runtime.n_cache_layers = loaded_model_layers;
+    runtime.current_token_layer_page_bytes.assign(size_t(std::max(loaded_model_layers, GGML_ATLAS_MAX_LAYERS)), 0ULL);
+    ggml_atlas_set_n_layers(loaded_model_layers);
+    if (user_set_dynamic_k_start || user_set_dynamic_k_end || user_set_dynamic_k_min ||
+        user_set_dynamic_k_max || user_set_dynamic_k_min_weight) {
+        const int band_end = user_set_dynamic_k_end ? cfg.dynamic_k_end : (loaded_model_layers - 1);
+        ggml_atlas_set_moe_dynamic_k_band(
+            cfg.dynamic_k_start, band_end, cfg.dynamic_k_min, cfg.dynamic_k_max, cfg.dynamic_k_min_weight);
+    }
     if (cfg.expert_k > 0) {
         int nominal_k = llama_model_n_expert_used(model);
-        if (cfg.expert_k <= nominal_k) {
-            llama_model_set_n_expert_used(model, cfg.expert_k);
+        const bool want_car_pool = (cfg.car_enabled || cfg.coldcap_enabled || cfg.entropy_k1_enabled);
+        const int eff_top_k = (want_car_pool && nominal_k >= 8) ? std::max(cfg.expert_k, nominal_k) : cfg.expert_k;
+        if (eff_top_k <= nominal_k && eff_top_k < nominal_k) {
+            llama_model_set_n_expert_used(model, eff_top_k);
             std::printf("[ATLAS] Adaptive-K Expert Pruning ACTIVE: K=%d (nominal=%d, compute_reduction=%.1f%%)\n",
-                cfg.expert_k, nominal_k, (1.0 - (double)cfg.expert_k / nominal_k) * 100.0);
+                eff_top_k, nominal_k, (1.0 - (double)eff_top_k / nominal_k) * 100.0);
+        } else if (cfg.car_enabled) {
+            std::printf("[ATLAS-CAR] CAR-R1Anc ACTIVE: top_k=%d, ratio=%.2f\n", nominal_k, cfg.car_ratio);
         }
+    } else if (cfg.car_enabled) {
+        std::printf("[ATLAS-CAR] CAR-R1Anc ACTIVE: top_k=%d, ratio=%.2f\n", llama_model_n_expert_used(model), cfg.car_ratio);
     }
     const auto t_end_init = atlas::clock::now();
     runtime.memory_manager.get_metrics().startup_time_ms =
@@ -4798,41 +5765,86 @@ int main(int argc, char ** argv) {
     llama_context * ctx_dft = nullptr;
 
     if (has_spec_type) {
-        if (std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end()) {
-            common_params params_dft = common_base_params_to_speculative(params);
-            params_dft.cb_eval = nullptr;
-            params_dft.cb_eval_user_data = nullptr;
-            params_dft.sampling.temp = 0.0f;
-            params_dft.sampling.top_k = 1;
-            params_dft.sampling.top_p = 1.0f;
-            params_dft.sampling.min_p = 0.0f;
-            std::fprintf(stderr, "[DEBUG-MTP] params_dft: n_gpu_layers=%d overrides_count=%zu\n",
-                params_dft.n_gpu_layers, params_dft.tensor_buft_overrides.size());
-            for (size_t o = 0; o < params_dft.tensor_buft_overrides.size(); ++o) {
-                std::fprintf(stderr, "[DEBUG-MTP] override %zu: pattern='%s' buft=%p\n",
-                    o, params_dft.tensor_buft_overrides[o].pattern ? params_dft.tensor_buft_overrides[o].pattern : "null",
-                    (void*)params_dft.tensor_buft_overrides[o].buft);
+        auto downgrade_draft_to_pld = [&](const std::string & why) {
+            std::fprintf(stderr,
+                "[ATLAS-MTP] WARNING: Draft model incompatible (%s); releasing draft and falling back to 0-VRAM PLD++.\n",
+                why.c_str());
+            ctx_dft = nullptr;
+            spec_init.reset();
+            params.speculative.draft.ctx_dft = nullptr;
+            params.speculative.draft.mparams.path.clear();
+            auto & st = params.speculative.types;
+            st.erase(std::remove(st.begin(), st.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP), st.end());
+            if (std::find(st.begin(), st.end(), COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) == st.end()) {
+                st.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
             }
+            params.speculative.ngram_simple.size_n = 2;
+            params.speculative.ngram_simple.size_m = cfg.mtp_draft_n > 0 ? cfg.mtp_draft_n : 2;
+            params.speculative.ngram_simple.min_hits = 1;
+            cfg.mtp_mode = "pld";
+            cfg.mtp_quant = "0-VRAM-PLD";
+            cfg.mtp_location = "cpu";
+            cfg.mtp_path.clear();
+            cfg.mtp_aexp_path.clear();
+        };
+
+        if (std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end()) {
+            std::string pre_reason;
+            if (!params.speculative.draft.mparams.path.empty() &&
+                !atlas_draft_gguf_compatible(params.speculative.draft.mparams.path, model, pre_reason)) {
+                downgrade_draft_to_pld(pre_reason);
+            } else {
+                common_params params_dft = common_base_params_to_speculative(params);
+                params_dft.cb_eval = nullptr;
+                params_dft.cb_eval_user_data = nullptr;
+                params_dft.sampling.temp = 0.0f;
+                params_dft.sampling.top_k = 1;
+                params_dft.sampling.top_p = 1.0f;
+                params_dft.sampling.min_p = 0.0f;
+                std::fprintf(stderr, "[DEBUG-MTP] params_dft: n_gpu_layers=%d overrides_count=%zu\n",
+                    params_dft.n_gpu_layers, params_dft.tensor_buft_overrides.size());
+                for (size_t o = 0; o < params_dft.tensor_buft_overrides.size(); ++o) {
+                    std::fprintf(stderr, "[DEBUG-MTP] override %zu: pattern='%s' buft=%p\n",
+                        o, params_dft.tensor_buft_overrides[o].pattern ? params_dft.tensor_buft_overrides[o].pattern : "null",
+                        (void*)params_dft.tensor_buft_overrides[o].buft);
+                }
 #if defined(GGML_USE_CUDA)
-            size_t free_vram_pre = 0, total_vram_pre = 0;
-            ggml_backend_cuda_get_device_memory(0, &free_vram_pre, &total_vram_pre);
-            std::fprintf(stderr, "[DEBUG-MTP] Before draft load: free_vram=%" PRIu64 " MB\n", (uint64_t)(free_vram_pre / 1024 / 1024));
+                size_t free_vram_pre = 0, total_vram_pre = 0;
+                ggml_backend_cuda_get_device_memory(0, &free_vram_pre, &total_vram_pre);
+                std::fprintf(stderr, "[DEBUG-MTP] Before draft load: free_vram=%" PRIu64 " MB\n", (uint64_t)(free_vram_pre / 1024 / 1024));
 #endif
-            spec_init = common_speculative_init_from_params(params_dft, model, ctx);
+                spec_init = common_speculative_init_from_params(params_dft, model, ctx);
 #if defined(GGML_USE_CUDA)
-            size_t free_vram_post = 0, total_vram_post = 0;
-            ggml_backend_cuda_get_device_memory(0, &free_vram_post, &total_vram_post);
-            std::fprintf(stderr, "[DEBUG-MTP] After draft load: free_vram=%" PRIu64 " MB (delta=%" PRId64 " MB)\n",
-                (uint64_t)(free_vram_post / 1024 / 1024),
-                (int64_t)((int64_t)free_vram_pre - (int64_t)free_vram_post) / 1024 / 1024);
+                size_t free_vram_post = 0, total_vram_post = 0;
+                ggml_backend_cuda_get_device_memory(0, &free_vram_post, &total_vram_post);
+                std::fprintf(stderr, "[DEBUG-MTP] After draft load: free_vram=%" PRIu64 " MB (delta=%" PRId64 " MB)\n",
+                    (uint64_t)(free_vram_post / 1024 / 1024),
+                    (int64_t)((int64_t)free_vram_pre - (int64_t)free_vram_post) / 1024 / 1024);
 #endif
-            if (spec_init && spec_init->context()) {
-                ctx_dft = spec_init->context();
-                params.speculative.draft.ctx_tgt = ctx;
-                params.speculative.draft.ctx_dft = ctx_dft;
+                if (spec_init && spec_init->context()) {
+                    ctx_dft = spec_init->context();
+                    const llama_model * dft_model = llama_get_model(ctx_dft);
+                    const int32_t dft_embd_out = dft_model ? llama_model_n_embd_out(dft_model) : -1;
+                    const int32_t tgt_embd_out = llama_model_n_embd_out(model);
+                    const int32_t dft_vocab = (dft_model && llama_model_get_vocab(dft_model))
+                        ? llama_vocab_n_tokens(llama_model_get_vocab(dft_model)) : -1;
+                    const int32_t tgt_vocab = llama_model_get_vocab(model)
+                        ? llama_vocab_n_tokens(llama_model_get_vocab(model)) : -1;
+                    if (!dft_model || dft_embd_out != tgt_embd_out ||
+                        (dft_vocab > 0 && tgt_vocab > 0 && std::abs(dft_vocab - tgt_vocab) > 128)) {
+                        downgrade_draft_to_pld(
+                            "n_embd_out " + std::to_string(dft_embd_out) + " vs target " + std::to_string(tgt_embd_out) +
+                            ", vocab " + std::to_string(dft_vocab) + " vs " + std::to_string(tgt_vocab));
+                    } else {
+                        params.speculative.draft.ctx_tgt = ctx;
+                        params.speculative.draft.ctx_dft = ctx_dft;
+                    }
+                } else {
+                    downgrade_draft_to_pld("draft context initialization returned null");
+                }
             }
         }
-        spec.reset(common_speculative_init(params.speculative, 1));
+        spec.reset(common_speculative_init(params.speculative, std::max(1, params.n_parallel)));
         if (spec) {
             std::printf("[ATLAS] Speculative Engine ACTIVE: types=%s draft_n=%d mtws=%d dft_ctx=%s\n",
                 common_speculative_type_name_str(params.speculative.types).c_str(),
@@ -4844,9 +5856,16 @@ int main(int argc, char ** argv) {
 
     // Phase 17: Initialize Unified Tier-0 CUDA VRAM + Tier-1 Locked RAM ClassLRU Cache
     // and run <80ms Startup CPU Quantization Kernel Micro-Benchmark
+    int discovered_n_experts = 0;
     {
         const int n_model_layers = std::min<int>(atlas::UnifiedTieredExpertCache::MAX_LAYERS, llama_model_n_layer(model));
-        std::vector<atlas::UnifiedTieredExpertCache::LayerMeta> layer_metas(size_t(n_model_layers > 0 ? n_model_layers : 48));
+        const int n_cache_layers =
+            (use_embedded_mtp && !embedded_mtp_vram_exps &&
+             embedded_mtp_layer >= n_model_layers && embedded_mtp_layer < atlas::UnifiedTieredExpertCache::MAX_LAYERS)
+                ? (embedded_mtp_layer + 1)
+                : n_model_layers;
+        runtime.n_cache_layers = n_cache_layers;
+        std::vector<atlas::UnifiedTieredExpertCache::LayerMeta> layer_metas(size_t(n_cache_layers > 0 ? n_cache_layers : 48));
         size_t max_slot_stride = 0;
         int host_moe_type = -1;
         int64_t host_moe_ncols = 0;
@@ -4854,9 +5873,16 @@ int main(int argc, char ** argv) {
         std::vector<std::vector<std::pair<void *, size_t>>> cpu_moe_layer_spans(layer_metas.size());
         std::vector<atlas::ZeroCopyHotRamLayer> cpu_moe_layers_for_pin;
         size_t total_cpu_moe_bytes = 0;
+        int n_model_experts = 0;
         for (const auto & kv : tmap) {
             const std::string & tname = kv.first;
             struct ggml_tensor * ten = kv.second;
+            if (ten && discovered_n_experts == 0 &&
+                (tname.find("ffn_gate_exps.weight") != std::string::npos ||
+                 tname.find("ffn_gate_up_exps.weight") != std::string::npos) &&
+                ten->ne[2] > 0) {
+                discovered_n_experts = int(ten->ne[2]);
+            }
             if (!ten || !ten->data || !ten->buffer || !ggml_backend_buffer_is_host(ten->buffer)) continue;
             if (tname.rfind("blk.", 0) != 0) continue;
             size_t dot2 = tname.find('.', 4);
@@ -4865,6 +5891,7 @@ int main(int argc, char ** argv) {
             if (layer < 0 || layer >= (int)layer_metas.size()) continue;
             const std::string suffix = tname.substr(dot2 + 1);
             if (suffix == "ffn_gate_exps.weight") {
+                if (n_model_experts == 0 && ten->ne[2] > 0) n_model_experts = int(ten->ne[2]);
                 layer_metas[size_t(layer)].gate_base = static_cast<const uint8_t *>(ten->data);
                 layer_metas[size_t(layer)].gate_expert_bytes = ten->nb[2];
                 layer_metas[size_t(layer)].gate_type = (int32_t)ten->type;
@@ -4889,6 +5916,15 @@ int main(int argc, char ** argv) {
                 cpu_moe_layer_spans[size_t(layer)].push_back({ten->data, nb_ten});
                 total_cpu_moe_bytes += nb_ten;
             } else if (suffix == "ffn_gate_up_exps.weight") {
+                if (n_model_experts == 0 && ten->ne[2] > 0) n_model_experts = int(ten->ne[2]);
+                if (layer_metas[size_t(layer)].gate_base == nullptr) {
+                    layer_metas[size_t(layer)].gate_base = static_cast<const uint8_t *>(ten->data);
+                    layer_metas[size_t(layer)].gate_expert_bytes = ten->nb[2];
+                    layer_metas[size_t(layer)].gate_type = (int32_t)ten->type;
+                    layer_metas[size_t(layer)].n_embd = ten->ne[0];
+                    layer_metas[size_t(layer)].n_ff = ten->ne[1] / 2;
+                }
+                if (host_moe_type < 0) { host_moe_type = (int)ten->type; host_moe_ncols = ten->ne[0]; }
                 const size_t nb_ten = ggml_nbytes(ten);
                 cpu_moe_layer_spans[size_t(layer)].push_back({ten->data, nb_ten});
                 total_cpu_moe_bytes += nb_ten;
@@ -4907,13 +5943,166 @@ int main(int argc, char ** argv) {
             max_slot_stride = std::max(max_slot_stride, lm.slot_bytes());
         }
 
+        bool use_aexp = false;
+        if (!cfg.aexp_path.empty()) {
+#if defined(_WIN32)
+            (void) SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+#endif
+            if (atlas_global_direct_arena().init(cfg.aexp_path.c_str(), cfg.aexp_ram_mib, 0, n_model_layers, n_model_experts)) {
+                ggml_atlas_set_aexp_hooks(atlas_aexp_acquire_hook, atlas_aexp_prefetch_hook);
+                ggml_atlas_set_ram_bitmap_ptr(atlas_global_direct_arena().resident_bits_flat());
+#if defined(GGML_USE_CUDA)
+                ggml_backend_cuda_atlas_moe_set_ram_bitmap(atlas_global_direct_arena().resident_bits_flat());
+#endif
+                if (runtime.direct_storage) {
+                    runtime.direct_storage->sync_from_direct_arena(atlas_global_direct_arena().is_unbuffered());
+                }
+                use_aexp = true;
+                max_slot_stride = 0;
+                bool aexp_size_ok = true;
+                for (size_t l = 0; l < layer_metas.size(); ++l) {
+                    int32_t aexp_types[3] = {};
+                    size_t  aexp_sizes[3] = {};
+                    if (atlas_global_direct_arena().get_layer_types_and_sizes(int(l), aexp_types, aexp_sizes)) {
+                        const auto & lm = layer_metas[l];
+                        if (lm.n_embd > 0 && lm.n_ff > 0) {
+                            const int64_t ne = lm.n_embd * lm.n_ff;
+                            for (int k = 0; k < 3; ++k) {
+                                const auto gt = static_cast<ggml_type>(aexp_types[k]);
+                                const int64_t bs = ggml_blck_size(gt);
+                                const size_t  ts = ggml_type_size(gt);
+                                const size_t expected = (bs > 0 && ne % bs == 0) ? (size_t(ne / bs) * ts) : 0;
+                                if (expected == 0 || aexp_sizes[k] != expected) {
+                                    std::fprintf(stderr,
+                                        "[ATLAS-AEXP] ERROR: layer %zu kind=%d slice size mismatch (aexp=%zu vs expected=%zu for type=%d). Disabling .aexp and falling back to mmap.\n",
+                                        l, k, aexp_sizes[k], expected, int(aexp_types[k]));
+                                    aexp_size_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!aexp_size_ok) break;
+                        layer_metas[l].gate_type         = aexp_types[0];
+                        layer_metas[l].gate_expert_bytes = aexp_sizes[0];
+                        layer_metas[l].up_type           = aexp_types[1];
+                        layer_metas[l].up_expert_bytes   = aexp_sizes[1];
+                        layer_metas[l].down_type         = aexp_types[2];
+                        layer_metas[l].down_expert_bytes = aexp_sizes[2];
+                    }
+                    max_slot_stride = std::max(max_slot_stride, layer_metas[l].slot_bytes());
+                }
+                if (!aexp_size_ok) {
+                    ggml_atlas_set_aexp_hooks(nullptr, nullptr);
+                    ggml_atlas_set_ram_bitmap_ptr(nullptr);
+#if defined(GGML_USE_CUDA)
+                    ggml_backend_cuda_atlas_moe_set_ram_bitmap(nullptr);
+#endif
+                    atlas_global_direct_arena().shutdown();
+                    use_aexp = false;
+                    // Recompute GGUF max_slot_stride cleanly after aborting corrupt .aexp
+                    max_slot_stride = 0;
+                    for (const auto & lm : layer_metas) {
+                        max_slot_stride = std::max(max_slot_stride, lm.slot_bytes());
+                    }
+                }
+            } else {
+                std::fprintf(stderr, "[ATLAS-AEXP] Warning: could not activate %s, falling back to mmap.\n", cfg.aexp_path.c_str());
+            }
+        }
+
+        if (ctx_dft != nullptr && !embedded_mtp_vram_exps && cfg.mtp_mode != "off" && cfg.mtp_mode != "pld" && !cfg.mtp_aexp_path.empty()) {
+            const size_t avail_b = atlas::DirectExpertArena::query_avail_ram_bytes();
+            const int mtp_slots = (avail_b >= size_t(4500ULL) * 1024ULL * 1024ULL) ? 512 : 256;
+            const int expected_mtp_experts = (n_model_experts > 0) ? n_model_experts : discovered_n_experts;
+            if (atlas_global_mtp_arena().init(cfg.mtp_aexp_path.c_str(), 0, mtp_slots, 0, expected_mtp_experts)) {
+                const int mtp_lo = atlas_global_mtp_arena().layer_offset();
+                const int mtp_nl = atlas_global_mtp_arena().n_layers();
+                bool mtp_shape_ok = (mtp_lo == n_model_layers && mtp_lo >= 0 && mtp_nl > 0 && (mtp_lo + mtp_nl) <= GGML_ATLAS_MAX_LAYERS);
+                if (!mtp_shape_ok) {
+                    std::fprintf(stderr,
+                        "[ATLAS-MTP-AEXP] WARNING: layer_offset/range mismatch (aexp=%d+%d vs expected blk.%d); disabling %s and falling back to GGUF.\n",
+                        mtp_lo, mtp_nl, n_model_layers, cfg.mtp_aexp_path.c_str());
+                } else {
+                    int64_t mtp_n_embd = 0;
+                    int64_t mtp_n_ff = 0;
+                    auto probe_mtp_shape = [&](const struct llama_model * m_probe) {
+                        if (!m_probe || (mtp_n_embd > 0 && mtp_n_ff > 0)) return;
+                        const auto & pm = llama_internal_get_tensor_map(m_probe);
+                        for (const auto & kv : pm) {
+                            if (!kv.second) continue;
+                            const std::string & tn = kv.first;
+                            if (tn.find("ffn_gate_exps.weight") != std::string::npos) {
+                                mtp_n_embd = kv.second->ne[0];
+                                mtp_n_ff = kv.second->ne[1];
+                                break;
+                            } else if (tn.find("ffn_gate_up_exps.weight") != std::string::npos) {
+                                mtp_n_embd = kv.second->ne[0];
+                                mtp_n_ff = kv.second->ne[1] / 2;
+                                break;
+                            }
+                        }
+                    };
+                    probe_mtp_shape(llama_get_model(ctx_dft));
+                    if (mtp_n_embd <= 0 || mtp_n_ff <= 0) {
+                        for (const auto & lm : layer_metas) {
+                            if (lm.n_embd > 0 && lm.n_ff > 0) {
+                                mtp_n_embd = lm.n_embd;
+                                mtp_n_ff = lm.n_ff;
+                                break;
+                            }
+                        }
+                    }
+                    if (mtp_n_embd > 0 && mtp_n_ff > 0) {
+                        const int64_t ne = mtp_n_embd * mtp_n_ff;
+                        for (int ml = mtp_lo; ml < mtp_lo + mtp_nl && mtp_shape_ok; ++ml) {
+                            int32_t m_types[3] = {};
+                            size_t  m_sizes[3] = {};
+                            if (!atlas_global_mtp_arena().get_layer_types_and_sizes(ml, m_types, m_sizes)) {
+                                std::fprintf(stderr,
+                                    "[ATLAS-MTP-AEXP] WARNING: missing layer %d metadata in %s; disabling and falling back to GGUF.\n",
+                                    ml, cfg.mtp_aexp_path.c_str());
+                                mtp_shape_ok = false;
+                                break;
+                            }
+                            for (int k = 0; k < 3; ++k) {
+                                const auto gt = static_cast<ggml_type>(m_types[k]);
+                                const int64_t bs = ggml_blck_size(gt);
+                                const size_t  ts = ggml_type_size(gt);
+                                const size_t expected = (bs > 0 && ne % bs == 0) ? (size_t(ne / bs) * ts) : 0;
+                                if (expected == 0 || m_sizes[k] != expected) {
+                                    std::fprintf(stderr,
+                                        "[ATLAS-MTP-AEXP] WARNING: layer %d kind=%d slice size mismatch (aexp=%zu vs expected=%zu for type=%d); disabling %s.\n",
+                                        ml, k, m_sizes[k], expected, int(m_types[k]), cfg.mtp_aexp_path.c_str());
+                                    mtp_shape_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!mtp_shape_ok) {
+                    atlas_global_mtp_arena().shutdown();
+                } else {
+                    if (!use_aexp) {
+                        ggml_atlas_set_aexp_hooks(atlas_aexp_acquire_hook, atlas_aexp_prefetch_hook);
+                    }
+                    std::fprintf(stderr,
+                        "[ATLAS-MTP-AEXP] Activated %s (slots=%d, layer_offset=%d, unbuffered=%d)\n",
+                        cfg.mtp_aexp_path.c_str(),
+                        atlas_global_mtp_arena().n_slots(),
+                        atlas_global_mtp_arena().layer_offset(),
+                        atlas_global_mtp_arena().is_unbuffered() ? 1 : 0);
+                }
+            } else {
+                std::fprintf(stderr, "[ATLAS-MTP-AEXP] Warning: could not activate %s, falling back to GGUF blk.%d.\n",
+                             cfg.mtp_aexp_path.c_str(), n_model_layers);
+            }
+        }
+
         // v0.16.3: Three-Regime Zero-Copy Boost-Aware Hot-RAM Pinning & Pre-Warming
-        // 1. Full-fit CPU MoE: MADV_HUGEPAGE + MADV_WILLNEED + mlock/VirtualLock on 100% of CPU MoE layers.
-        // 2. Near-fit CPU MoE (auto): MADV_HUGEPAGE (selected layers only) + MADV_WILLNEED + parallel
-        //    zero-copy page-touch pre-warming into reclaimable Hot RAM (eliminates cold faults without
-        //    starving unpinned layers or triggering kswapd/NVMe thrashing during warm decode).
-        // 3. Heavy NVMe-streaming (>1.5x avail RAM): reclaimed-pagecache mode (GPU shadow eviction only).
-        if (!cpu_moe_layers_for_pin.empty()) {
+        // When .aexp Direct Managed RAM Arena is active, skip Shard 1 Hot-RAM page touches
+        // so Windows/Linux NVMe bandwidth & RAM budget belong cleanly to DirectExpertArena.
+        if (!cpu_moe_layers_for_pin.empty() && !use_aexp) {
             const auto t_hr0 = atlas::clock::now();
             auto read_avail_ram = []() -> size_t {
                 size_t avail = 0;
@@ -4939,6 +6128,7 @@ int main(int argc, char ** argv) {
                 size_t(cfg.prompt_cache_mb) * 1024ULL * 1024ULL,
                 params.n_ctx,
                 cfg.ram_lock_policy);
+            bool use_mlock_effective = hr_plan.use_mlock;
 #if defined(__linux__)
             const size_t ps = size_t(sysconf(_SC_PAGESIZE));
             // Advise MADV_HUGEPAGE ONLY on selected hot layers (never on unpinned streaming layers,
@@ -4956,15 +6146,20 @@ int main(int argc, char ** argv) {
             SYSTEM_INFO sys_info{};
             GetSystemInfo(&sys_info);
             const size_t ps = (sys_info.dwPageSize > 0) ? size_t(sys_info.dwPageSize) : 4096ULL;
-            if (hr_plan.use_mlock && hr_plan.planned_bytes > 0) {
+            if (use_mlock_effective && hr_plan.planned_bytes > 0) {
                 // Raise Windows working-set quota so VirtualLock does not fail with ERROR_WORKING_SET_QUOTA
                 const SIZE_T min_ws = SIZE_T(hr_plan.planned_bytes + (512ULL << 20));
                 const SIZE_T max_ws = SIZE_T(hr_plan.planned_bytes + (1536ULL << 20));
-                (void) SetProcessWorkingSetSizeEx(
-                    GetCurrentProcess(),
-                    min_ws,
-                    max_ws,
-                    QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+                if (!SetProcessWorkingSetSizeEx(
+                        GetCurrentProcess(),
+                        min_ws,
+                        max_ws,
+                        QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
+                    std::fprintf(stderr,
+                        "[ATLAS-HOTRAM] Warning: SetProcessWorkingSetSizeEx failed (err=%lu); falling back to page-cache prewarm.\n",
+                        static_cast<unsigned long>(GetLastError()));
+                    use_mlock_effective = false;
+                }
             }
 #endif
 
@@ -4972,7 +6167,7 @@ int main(int argc, char ** argv) {
             size_t warmed_layers = 0;
             size_t pinned_bytes  = 0;
             size_t warmed_bytes  = 0;
-            std::atomic<bool> mlock_ok{true};
+            std::atomic<bool> mlock_ok{use_mlock_effective};
             if (!hr_plan.selected_layers.empty()) {
                 // Phase A: Issue asynchronous MADV_WILLNEED across all selected layers so kernel
                 // NVMe readahead saturates full queue depth before faulting/locking.
@@ -5009,7 +6204,7 @@ int main(int argc, char ** argv) {
                             }
                             const size_t prev_inflight = in_flight_bytes.fetch_add(layer_total, std::memory_order_acq_rel);
                             const size_t live_avail = read_avail_ram();
-                            if (live_avail > 0 && live_avail < live_floor + prev_inflight) {
+                            if (live_avail > 0 && live_avail < live_floor + prev_inflight + layer_total) {
                                 in_flight_bytes.fetch_sub(layer_total, std::memory_order_acq_rel);
                                 stop_pin.store(true, std::memory_order_release);
                                 break;
@@ -5028,7 +6223,7 @@ int main(int argc, char ** argv) {
                             };
 
                             for (const auto & sp : cpu_moe_layer_spans[size_t(l)]) {
-                                if (hr_plan.use_mlock) {
+                                if (use_mlock_effective) {
 #if defined(__linux__)
                                     uintptr_t a = reinterpret_cast<uintptr_t>(sp.first) & ~(ps - 1);
                                     size_t len = ((reinterpret_cast<uintptr_t>(sp.first) - a) + sp.second + ps - 1) & ~(ps - 1);
@@ -5105,17 +6300,24 @@ int main(int argc, char ** argv) {
 #if defined(GGML_USE_CUDA)
             size_t cur_free_vram = 0, cur_total_vram = 0;
             ggml_backend_cuda_get_device_memory(0, &cur_free_vram, &cur_total_vram);
-            if (allow_auto_gpu_moe && cur_total_vram > 0 && cur_free_vram > 0) {
-                // Model weights, KV cache, and sched_reserve compute buffers are already allocated;
-                // keep 256 MiB headroom for dynamic CUDA pool spikes and desktop compositor safety.
-                const size_t vram_guard = 256ULL * 1024ULL * 1024ULL;
+            if (allow_auto_gpu_moe && !cfg.cpu_only && cur_total_vram > 0 && cur_free_vram > 0) {
+                // Reserve compute/cuBLAS workspace & graph activation headroom so post-draft CUDA ops never OOM.
+                const bool has_gpu_mtp_draft = (use_embedded_mtp || cfg.mtp_mode == "vram" || cfg.mtp_mode == "hybrid");
+#if defined(_WIN32)
+                const size_t vram_guard = (has_gpu_mtp_draft ? 768ULL : 512ULL) * 1024ULL * 1024ULL;
+#else
+                const size_t vram_guard = (has_gpu_mtp_draft ? 640ULL : 384ULL) * 1024ULL * 1024ULL;
+#endif
                 const size_t avail_vram = (cur_free_vram > vram_guard) ? (cur_free_vram - vram_guard) : 0;
-                const size_t req_vram = (cfg.vram_cache_mb > 0) ? (size_t(cfg.vram_cache_mb) * 1024ULL * 1024ULL) : 0;
+                const size_t req_vram_mib = (cfg.p2_vram_budget_mib > 0)
+                    ? cfg.p2_vram_budget_mib
+                    : (cfg.vram_cache_mb > 0 ? size_t(cfg.vram_cache_mb) : 0ULL);
+                const size_t req_vram = req_vram_mib * 1024ULL * 1024ULL;
                 real_vram_budget = std::min(avail_vram, req_vram);
             }
 #endif
             size_t real_ram_budget = 0;
-            {
+            if (!use_aexp) {
                 size_t total_os_ram = 0;
                 size_t avail_os_ram = 0;
 #if defined(__linux__)
@@ -5154,20 +6356,59 @@ int main(int argc, char ** argv) {
                         cfg.ram_lock_policy);
                 }
             }
-            if (real_vram_budget >= max_slot_stride || real_ram_budget >= max_slot_stride) {
-                runtime.unified_cache.init(real_vram_budget, real_ram_budget, max_slot_stride, 128.0f);
+            size_t init_slot_stride = max_slot_stride;
+            uint64_t precomputed_layer_mask = 0ULL;
+            if (real_vram_budget > 0 && real_ram_budget == 0) {
+                if (user_set_gpu_layer_mask_env) {
+                    const char * env_m = std::getenv("ATLAS_GPU_MOE_LAYER_MASK");
+                    precomputed_layer_mask = env_m ? std::strtoull(env_m, nullptr, 0) : ~0ULL;
+                    size_t masked_max = 0;
+                    for (int l = 0; l < std::min<int>(64, int(layer_metas.size())); ++l) {
+                        if (((precomputed_layer_mask >> l) & 1ULL) != 0ULL) {
+                            masked_max = std::max(masked_max, layer_metas[size_t(l)].slot_bytes());
+                        }
+                    }
+                    if (masked_max > 0) init_slot_stride = masked_max;
+                } else if (cfg.vram_layer_cap == 0) {
+                    size_t conc_stride = 0;
+                    precomputed_layer_mask = atlas::compute_concentrated_vram_layer_mask(
+                        layer_metas, real_vram_budget, &conc_stride);
+                    if (conc_stride > 0) {
+                        init_slot_stride = conc_stride;
+                    }
+                }
+            }
+            if (real_vram_budget >= init_slot_stride || real_ram_budget >= init_slot_stride) {
+                runtime.unified_cache.init(real_vram_budget, real_ram_budget, init_slot_stride, 128.0f);
+                if (use_aexp || atlas_global_mtp_arena().is_active()) {
+                    runtime.unified_cache.set_external_expert_source([](int l, int e, const void * out_ptrs[3], size_t out_sizes[3]) {
+                        if (atlas_global_mtp_arena().is_active()) {
+                            const int mtp_lo = atlas_global_mtp_arena().layer_offset();
+                            const int mtp_hi = mtp_lo + atlas_global_mtp_arena().n_layers();
+                            if (l >= mtp_lo && l < mtp_hi) {
+                                return atlas_global_mtp_arena().get_resident_ptrs(l, e, out_ptrs, out_sizes);
+                            }
+                        }
+                        return atlas_global_direct_arena().is_active()
+                            ? atlas_global_direct_arena().get_resident_ptrs(l, e, out_ptrs, out_sizes)
+                            : false;
+                    });
+                }
                 uint64_t layer_mask = 0ULL;
                 if (runtime.unified_cache.has_real_vram()) {
-                    if (user_set_gpu_layer_mask_env) {
+                    if (precomputed_layer_mask != 0ULL) {
+                        layer_mask = precomputed_layer_mask;
+                    } else if (user_set_gpu_layer_mask_env) {
                         const char * env_m = std::getenv("ATLAS_GPU_MOE_LAYER_MASK");
                         layer_mask = env_m ? std::strtoull(env_m, nullptr, 0) : ~0ULL;
                     } else if (cfg.vram_layer_cap < 0) {
-                        layer_mask = (n_model_layers >= 64) ? ~0ULL : ((1ULL << n_model_layers) - 1ULL);
+                        layer_mask = (n_cache_layers >= 64) ? ~0ULL : ((1ULL << n_cache_layers) - 1ULL);
                     } else {
                         layer_mask = atlas::compute_recommended_vram_layer_mask(
-                            n_model_layers, runtime.unified_cache.vram_slots(), cfg.vram_layer_cap);
+                            n_cache_layers, runtime.unified_cache.vram_slots(), cfg.vram_layer_cap);
                     }
                 }
+                runtime.user_set_gpu_layer_mask_env = user_set_gpu_layer_mask_env;
                 runtime.active_vram_layer_mask = layer_mask;
                 runtime.unified_cache.set_vram_layer_mask(layer_mask);
                 atlas::atlas_set_gpu_layer_mask(layer_mask);
@@ -5207,7 +6448,7 @@ int main(int argc, char ** argv) {
                     ggml_backend_cuda_atlas_moe_set_arena(
                         runtime.unified_cache.vram_dev_base(),
                         runtime.unified_cache.slot_stride_bytes(),
-                        n_model_layers)) {
+                        n_cache_layers)) {
                     for (int l = 0; l < (int)layer_metas.size(); ++l) {
                         const auto & lm = layer_metas[size_t(l)];
                         if (lm.slot_bytes() > 0 && lm.gate_type >= 0 && lm.up_type >= 0 && lm.down_type >= 0) {
@@ -5231,17 +6472,18 @@ int main(int argc, char ** argv) {
                     }
                 }
 #endif
+                const size_t report_stride = runtime.unified_cache.slot_stride_bytes();
                 std::printf("[ATLAS-P18] Unified ClassLRU Cache: VRAM=%d slots (%.1f MiB, cuda_layers=%d/%d, mask=0x%" PRIx64 "), LockedRAM=%d slots (%.1f MiB, locked=%s, policy=%s), stride=%.2f MiB\n",
                     runtime.unified_cache.vram_slots(),
-                    double(size_t(runtime.unified_cache.vram_slots()) * max_slot_stride) / (1024.0 * 1024.0),
+                    double(size_t(runtime.unified_cache.vram_slots()) * report_stride) / (1024.0 * 1024.0),
                     masked_cuda_layers,
                     cuda_moe_layers,
                     layer_mask,
                     runtime.unified_cache.ram_slots(),
-                    double(size_t(runtime.unified_cache.ram_slots()) * max_slot_stride) / (1024.0 * 1024.0),
-                    runtime.unified_cache.is_ram_locked() ? "yes" : "mmap",
+                    double(size_t(runtime.unified_cache.ram_slots()) * report_stride) / (1024.0 * 1024.0),
+                    use_aexp ? "direct-aexp" : (runtime.unified_cache.is_ram_locked() ? "yes" : "mmap"),
                     cfg.ram_lock_policy.c_str(),
-                    double(max_slot_stride) / (1024.0 * 1024.0));
+                    double(report_stride) / (1024.0 * 1024.0));
             } else {
                 runtime.active_vram_layer_mask = 0ULL;
                 atlas::atlas_set_gpu_layer_mask(0ULL);
@@ -5253,6 +6495,27 @@ int main(int argc, char ** argv) {
 #else
                 setenv("ATLAS_GPU_MOE_LAYER_MASK", "0x0", 1);
 #endif
+            }
+        }
+
+        if (cfg.ple_cache_mb > 0 && model) {
+            const auto & tmap_ple = llama_internal_get_tensor_map(model);
+            for (const auto & kv : tmap_ple) {
+                if (kv.first == "per_layer_token_embd.weight" && kv.second && kv.second->data) {
+                    char ple_path[4096] = {};
+                    uint64_t ple_off = 0, ple_bytes = 0;
+                    if (llama_internal_get_tensor_file_span(model, kv.first.c_str(), ple_path, sizeof(ple_path), &ple_off, &ple_bytes) &&
+                        ple_path[0] != '\0' && kv.second->nb[1] > 0 && kv.second->nb[1] <= atlas::PleLruCache::kMaxRowBytes) {
+                        if (atlas_global_ple_cache().init(
+                                ple_path, ple_off, size_t(kv.second->nb[1]), kv.second->ne[1],
+                                kv.second->data, cfg.ple_cache_mb)) {
+                            ggml_atlas_set_ple_hooks(atlas_ple_prefetch_hook, atlas_ple_get_row_hook);
+                            std::printf("[ATLAS-PLE] 4-way LRU active: %zu MiB, row=%zu B, rows=%" PRId64 ", off=%" PRIu64 " (%s)\n",
+                                cfg.ple_cache_mb, size_t(kv.second->nb[1]), (int64_t)kv.second->ne[1], ple_off, ple_path);
+                        }
+                    }
+                    break;
+                }
             }
         }
 
@@ -5268,9 +6531,9 @@ int main(int argc, char ** argv) {
         }
     }
 
-    const auto rm_type_tgt = spec ? common_context_can_seq_rm(ctx) : COMMON_CONTEXT_SEQ_RM_TYPE_NO;
-    const bool use_ckpt_tgt = spec && (rm_type_tgt == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-        (rm_type_tgt == COMMON_CONTEXT_SEQ_RM_TYPE_RS && (int)cfg.mtp_draft_n > (int)llama_n_rs_seq(ctx)));
+    const auto rm_type_tgt = (spec || cfg.n_parallel > 1) ? common_context_can_seq_rm(ctx) : COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+    // n_draft_max is unconditionally clamped to llama_n_rs_seq(ctx), so RS rollback never needs per-step full state checkpoints.
+    const bool use_ckpt_tgt = spec && (rm_type_tgt == COMMON_CONTEXT_SEQ_RM_TYPE_FULL);
     const auto rm_type_dft = (spec && ctx_dft) ? common_context_can_seq_rm(ctx_dft) : COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     const bool use_ckpt_dft = spec && ctx_dft && (rm_type_dft == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
         (rm_type_dft == COMMON_CONTEXT_SEQ_RM_TYPE_RS && (int)cfg.mtp_draft_n > (int)llama_n_rs_seq(ctx_dft)));
@@ -5315,14 +6578,7 @@ int main(int argc, char ** argv) {
         atlas::atlas_set_all_decode_flags(0);
         atlas::atlas_reset_decode_step();
         // Flush any warmup candidates cleanly without mutating pre-warmed caches if desired, or reset step
-        atlas::atlas_sync_unified_cache_after_step(runtime, 48, false);
-    }
-
-    const size_t clean_state_size = llama_state_get_size(ctx);
-    std::vector<uint8_t> clean_initial_state(clean_state_size);
-    if (clean_state_size > 0) {
-        llama_state_get_data(ctx, clean_initial_state.data(), clean_state_size);
-        std::fprintf(stderr, "[DEBUG-STATE] clean_initial_state size = %zu bytes\n", clean_state_size);
+        atlas::atlas_sync_unified_cache_after_step(runtime, runtime.n_cache_layers, false);
     }
 
     if (cfg.ipc_mode) {
@@ -5351,11 +6607,21 @@ int main(int argc, char ** argv) {
         std::atomic<bool> cancel_cur{false};
         std::string active_req_id;
         std::mutex active_id_mtx;
+        const int n_parallel_slots = std::max(1, std::min(8, cfg.n_parallel));
+        std::array<std::string, 8> slot_req_ids;
+        std::array<std::atomic<bool>, 8> slot_cancel_flags{};
+        for (auto & f : slot_cancel_flags) f.store(false, std::memory_order_relaxed);
+        std::atomic<int> g_ipc_active_slots{0};
         std::mutex hb_mtx;
         std::condition_variable hb_cv;
 
+        g_ipc_sig_exit.store(false, std::memory_order_relaxed);
+        g_ipc_in_main_loop.store(true, std::memory_order_relaxed);
+        std::signal(SIGTERM, atlas_ipc_signal_handler);
+        std::signal(SIGINT, atlas_ipc_signal_handler);
+
         llama_set_abort_callback(ctx, atlas_llama_abort_callback, &cancel_cur);
-        ipc_emit({{"event", "ready"}});
+        ipc_emit({{"event", "ready"}, {"n_parallel", n_parallel_slots}});
         // Keep literal [ATLAS_READY] marker for server readiness detection
         {
             std::lock_guard<std::mutex> lk(g_ipc_stdout_mtx);
@@ -5372,6 +6638,14 @@ int main(int argc, char ** argv) {
                 {
                     std::lock_guard<std::mutex> ilk(active_id_mtx);
                     cur_id = active_req_id;
+                    if (cur_id.empty() && n_parallel_slots > 1) {
+                        for (int s = 0; s < n_parallel_slots; ++s) {
+                            if (!slot_req_ids[s].empty()) {
+                                cur_id = slot_req_ids[s];
+                                break;
+                            }
+                        }
+                    }
                 }
                 const int ph = g_ipc_phase.load();
                 const char * phase_str = (ph == 1) ? "prefill" : ((ph == 2) ? "decode" : "idle");
@@ -5390,6 +6664,8 @@ int main(int argc, char ** argv) {
                     {"prefill_total", g_ipc_prefill_total.load()},
                     {"layer", runtime.last_layer},
                     {"generated", g_ipc_generated.load()},
+                    {"active_slots", g_ipc_active_slots.load()},
+                    {"n_parallel", n_parallel_slots},
                     {"majflt", majflt}
                 });
             }
@@ -5409,18 +6685,50 @@ int main(int argc, char ** argv) {
                         std::string cancel_id = j.value("id", "");
                         {
                             std::lock_guard<std::mutex> lk(active_id_mtx);
-                            if (cancel_id.empty() || cancel_id == active_req_id) {
-                                cancel_cur.store(true);
-                                atlas::atlas_set_all_decode_flags(0);
-                                atlas::atlas_reset_decode_step();
+                            if (n_parallel_slots == 1) {
+                                if (cancel_id.empty() || cancel_id == active_req_id) {
+                                    cancel_cur.store(true);
+                                    atlas::atlas_set_all_decode_flags(0);
+                                    atlas::atlas_reset_decode_step();
+                                }
+                            } else {
+                                if (cancel_id.empty()) {
+                                    cancel_cur.store(true);
+                                    for (int s = 0; s < n_parallel_slots; ++s) {
+                                        slot_cancel_flags[s].store(true, std::memory_order_release);
+                                    }
+                                    atlas::atlas_set_all_decode_flags(0);
+                                    atlas::atlas_reset_decode_step();
+                                } else {
+                                    // Per-req_id cancel: abort ONLY the matching slot; sibling slots stay running.
+                                    for (int s = 0; s < n_parallel_slots; ++s) {
+                                        if (slot_req_ids[s] == cancel_id) {
+                                            slot_cancel_flags[s].store(true, std::memory_order_release);
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         }
                         if (!cancel_id.empty()) {
                             std::lock_guard<std::mutex> lk(mtx);
                             cancelled_ids.insert(cancel_id);
+                            cv.notify_one();
                         }
                     } else if (c == "exit") {
-                        is_running.store(false);
+                        {
+                            std::lock_guard<std::mutex> lk(active_id_mtx);
+                            cancel_cur.store(true);
+                            for (int s = 0; s < n_parallel_slots; ++s) {
+                                slot_cancel_flags[size_t(s)].store(true, std::memory_order_release);
+                            }
+                            atlas::atlas_set_all_decode_flags(0);
+                            atlas::atlas_reset_decode_step();
+                        }
+                        {
+                            std::lock_guard<std::mutex> hlk(hb_mtx);
+                            is_running.store(false);
+                        }
                         hb_cv.notify_all();
                         cv.notify_all();
                         break;
@@ -5452,7 +6760,20 @@ int main(int argc, char ** argv) {
                     std::fprintf(stderr, "[ATLAS-IPC] Exception reading line: %s\n", e.what());
                 }
             }
-            is_running.store(false);
+            {
+                std::lock_guard<std::mutex> lk(active_id_mtx);
+                cancel_cur.store(true);
+                for (int s = 0; s < n_parallel_slots; ++s) {
+                    slot_cancel_flags[size_t(s)].store(true, std::memory_order_release);
+                }
+                atlas::atlas_set_all_decode_flags(0);
+                atlas::atlas_reset_decode_step();
+            }
+            {
+                std::lock_guard<std::mutex> hlk(hb_mtx);
+                is_running.store(false);
+            }
+            hb_cv.notify_all();
             cv.notify_all();
         });
 
@@ -5460,12 +6781,769 @@ int main(int argc, char ** argv) {
         PrefixCache prefix_cache;
         prefix_cache.budget_bytes = (cfg.prompt_cache_mb > 0) ? size_t(cfg.prompt_cache_mb) * 1024ULL * 1024ULL : 0ULL;
 
-        while (is_running.load()) {
+        if (n_parallel_slots > 1) {
+            // Phase 20 (P2): Real SlotState[n_parallel] Continuous Batching IPC Engine
+            auto slot_emit_fn = [](const nlohmann::json & j) { ipc_emit(j); };
+            using SlotEmitter = IpcTokenEmitter<decltype(slot_emit_fn)>;
+
+            struct SlotState {
+                llama_seq_id seq_id = 0;
+                SlotPhase phase = SlotPhase::IDLE;
+                IpcReq req;
+                std::vector<llama_token> prompt_tokens;
+                size_t prefill_pos = 0;
+                size_t reused_tokens = 0;
+                size_t root_end = 0;
+                size_t stable_end = 0;
+                bool root_saved = false;
+                bool stable_saved = false;
+                std::string prefix_fork_kind = "cold";
+                int32_t n_past = 0;
+                llama_token next_token = 0;
+                int generated = 0;
+                int32_t batch_logit_idx = -1;
+                std::string full_response;
+                common_sampler_ptr smpl;
+                std::unique_ptr<SlotEmitter> emitter;
+                atlas::clock::time_point req_start;
+                double ttft_ms = 0.0;
+                double prefill_compute_ms = 0.0;
+                double checkpoint_ms = 0.0;
+                double last_ping_elapsed_ms = 0.0;
+                uint64_t base_vram_hits = 0;
+                uint64_t base_ram_hits = 0;
+                uint64_t base_ram_misses = 0;
+                uint64_t base_aexp_hits = 0;
+                uint64_t base_aexp_misses = 0;
+                uint64_t base_mm_vram = 0;
+                uint64_t base_mm_ram = 0;
+                uint64_t base_mm_nvme = 0;
+                uint64_t base_exec_experts = 0;
+                uint64_t base_exec_layer_tokens = 0;
+            };
+
+            const llama_memory_t mem = llama_get_memory(ctx);
+            const bool is_pure_kv_mem = (rm_type_tgt == COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+            const int n_ctx_total = (int)llama_n_ctx(ctx);
+            const int n_ctx_seq_lim = (int)llama_n_ctx_seq(ctx);
+            const int n_batch = std::max(1, (int)llama_n_batch(ctx));
+            const llama_token eos_tok = llama_vocab_eos(vocab);
+            const int vocab_size = llama_vocab_n_tokens(vocab);
+
+            atlas::AtlasHybridStateCache seq_state_cache(
+                prefix_cache.budget_bytes > 0 ? prefix_cache.budget_bytes : atlas::AtlasHybridStateCache::DEFAULT_MAX_L1_BYTES,
+                "models/cache/seq");
+
+            std::vector<SlotState> slots(static_cast<size_t>(n_parallel_slots));
+            for (int s = 0; s < n_parallel_slots; ++s) {
+                slots[size_t(s)].seq_id = (llama_seq_id)s;
+            }
+            std::vector<IpcReq> pending_reqs;
+            int active_count = 0;
+            llama_batch shared_batch = llama_batch_init(n_batch, 0, 1);
+
+            auto finish_slot = [&](SlotState & st, const std::string & reason, bool flush_tokens) {
+                if (st.phase == SlotPhase::IDLE) return;
+                if (flush_tokens && st.emitter) {
+                    st.emitter->flush();
+                }
+                if (mem) {
+                    llama_memory_seq_rm(mem, st.seq_id, -1, -1);
+                }
+
+                const double total_elapsed_ms = atlas::elapsed_ms(st.req_start, atlas::clock::now());
+                const double decode_ms = (st.generated > 1 && st.ttft_ms > 0.0 && total_elapsed_ms > st.ttft_ms)
+                    ? (total_elapsed_ms - st.ttft_ms)
+                    : std::max(0.1, total_elapsed_ms);
+                const double decode_tps = (st.generated > 1)
+                    ? (double(st.generated - 1) / (decode_ms * 1e-3))
+                    : ((st.generated == 1) ? (1.0 / (decode_ms * 1e-3)) : 0.0);
+                const double prefill_tps = (st.ttft_ms > 0.5 && !st.prompt_tokens.empty())
+                    ? (double(st.prompt_tokens.size()) / (st.ttft_ms * 1e-3))
+                    : 0.0;
+
+                const bool aexp_active = atlas_global_direct_arena().is_active();
+                const uint64_t cur_vram_hits = runtime.unified_cache.vram_hits();
+                const uint64_t cur_ram_hits = runtime.unified_cache.ram_hits();
+                const uint64_t cur_ram_misses = runtime.unified_cache.ram_misses();
+                const uint64_t cur_aexp_hits = atlas_global_direct_arena().hits();
+                const uint64_t cur_aexp_misses = atlas_global_direct_arena().misses();
+                const uint64_t delta_vram_hits = (cur_vram_hits >= st.base_vram_hits) ? (cur_vram_hits - st.base_vram_hits) : 0ULL;
+                const uint64_t delta_ram_hits = (cur_ram_hits >= st.base_ram_hits) ? (cur_ram_hits - st.base_ram_hits) : 0ULL;
+                const uint64_t delta_ram_misses = (cur_ram_misses >= st.base_ram_misses) ? (cur_ram_misses - st.base_ram_misses) : 0ULL;
+                const uint64_t delta_aexp_hits = (cur_aexp_hits >= st.base_aexp_hits) ? (cur_aexp_hits - st.base_aexp_hits) : 0ULL;
+                const uint64_t delta_aexp_misses = (cur_aexp_misses >= st.base_aexp_misses) ? (cur_aexp_misses - st.base_aexp_misses) : 0ULL;
+                uint64_t t0_vram_hits = delta_vram_hits;
+                uint64_t t1_ram_hits = aexp_active ? (delta_aexp_hits + delta_ram_hits) : delta_ram_hits;
+                uint64_t t2_nvme_misses = aexp_active ? delta_aexp_misses : (runtime.unified_cache.has_real_ram() ? delta_ram_misses : 0ULL);
+                if (!aexp_active && !runtime.unified_cache.has_real_vram() && !runtime.unified_cache.has_real_ram() &&
+                    t0_vram_hits == 0 && t1_ram_hits == 0 && t2_nvme_misses == 0) {
+                    const auto & mm = runtime.memory_manager.get_metrics();
+                    t0_vram_hits = (mm.vram_hits >= st.base_mm_vram) ? (mm.vram_hits - st.base_mm_vram) : 0ULL;
+                    t1_ram_hits = (mm.ram_hits >= st.base_mm_ram) ? (mm.ram_hits - st.base_mm_ram) : 0ULL;
+                    t2_nvme_misses = (mm.nvme_misses >= st.base_mm_nvme) ? (mm.nvme_misses - st.base_mm_nvme) : 0ULL;
+                }
+                const double aexp_arena_mb = aexp_active
+                    ? (double(atlas_global_direct_arena().alloc_bytes()) / (1024.0 * 1024.0))
+                    : 0.0;
+
+                uint64_t cur_exec_experts = 0, cur_exec_layer_tokens = 0;
+                ggml_atlas_get_executed_experts(&cur_exec_experts, &cur_exec_layer_tokens);
+                const uint64_t d_exec_exp = (cur_exec_experts >= st.base_exec_experts) ? (cur_exec_experts - st.base_exec_experts) : 0ULL;
+                const uint64_t d_exec_lt = (cur_exec_layer_tokens >= st.base_exec_layer_tokens) ? (cur_exec_layer_tokens - st.base_exec_layer_tokens) : 0ULL;
+                double effective_k = 0.0;
+                if (d_exec_lt > 0) {
+                    effective_k = double(d_exec_exp) / double(d_exec_lt);
+                } else {
+                    const int n_ml = std::max(1, llama_model_n_layer(model));
+                    const int n_ids_act = std::max(1, llama_model_n_expert_used(model));
+                    const int64_t n_as_exp = std::max<int64_t>(1, discovered_n_experts > 0 ? discovered_n_experts : 256);
+                    const int is_122b = (llama_model_n_embd(model) == 3072) ? 1 : 0;
+                    int64_t k_sum = 0;
+                    for (int l = 0; l < n_ml; ++l) {
+                        k_sum += ggml_atlas_get_moe_keep_k(l, n_ids_act, n_as_exp, is_122b, 1, 0);
+                    }
+                    effective_k = double(k_sum) / double(n_ml);
+                }
+                const uint64_t real_cache_hits = t0_vram_hits + t1_ram_hits;
+                const uint64_t real_cache_misses = t2_nvme_misses;
+                const double real_cache_hit_rate = (real_cache_hits + real_cache_misses) > 0
+                    ? double(real_cache_hits) / double(real_cache_hits + real_cache_misses)
+                    : 0.0;
+
+                nlohmann::json done_event = {
+                    {"event", "done"},
+                    {"id", st.req.id},
+                    {"finish_reason", reason},
+                    {"slot_id", (int)st.seq_id},
+                    {"n_parallel", n_parallel_slots},
+                    {"prompt_tokens", (int)st.prompt_tokens.size()},
+                    {"completion_tokens", st.generated},
+                    {"cached_prompt_tokens", st.reused_tokens},
+                    {"prefix_fork_kind", st.prefix_fork_kind},
+                    {"prefix_tree_slots", prefix_cache.slots.size()},
+                    {"session_id", st.req.session_id},
+                    {"priority", st.req.priority},
+                    {"prompt_cache_bytes", prefix_cache.total_bytes()},
+                    {"router_observations_total", runtime.memory_manager.get_metrics().decode_router_events},
+                    {"expert_page_bytes", runtime.memory_manager.get_metrics().expert_page_bytes},
+                    {"dram_read_bytes", runtime.memory_manager.get_metrics().dram_counter_available ? nlohmann::json(runtime.memory_manager.get_metrics().dram_read_bytes) : nlohmann::json(nullptr)},
+                    {"dram_counter_available", runtime.memory_manager.get_metrics().dram_counter_available},
+                    {"async_page_hint_chunks_total", runtime.tutti_pipeline ? runtime.tutti_pipeline->get_total_reads() : 0},
+                    {"async_page_hint_completed_total", runtime.tutti_pipeline ? runtime.tutti_pipeline->get_completed_reads() : 0},
+                    {"staging_capacity_bytes", runtime.host_staging_pool.get_capacity()},
+                    {"dynamic_expert_h2d", cfg.p3_async_transfer},
+                    {"p2_gpu_binding", cfg.p2_expert_gpu_binding},
+                    {"moe_cache_enabled", (cfg.moe_cache_mib > 0)},
+                    {"moe_cache_mib", cfg.moe_cache_mib},
+                    {"moe_cache_hits", real_cache_hits},
+                    {"moe_cache_misses", real_cache_misses},
+                    {"moe_cache_hit_rate", real_cache_hit_rate},
+                    {"tier0_vram_hits", t0_vram_hits},
+                    {"tier1_ram_hits", t1_ram_hits},
+                    {"tier2_nvme_misses", t2_nvme_misses},
+                    {"aexp_arena_mb", aexp_arena_mb},
+                    {"effective_k", effective_k},
+                    {"expert_wait_us", nullptr},
+                    {"spec_draft_tokens", 0},
+                    {"spec_accepted_tokens", 0},
+                    {"spec_draft_time_ms", 0.0},
+                    {"spec_verify_time_ms", 0.0},
+                    {"spec_acceptance_rate", 0.0},
+                    {"spec_verify_bs_avg", 0.0},
+                    {"spec_effective_tps", 0.0},
+                    {"dma_promoted", runtime.unified_cache.get_dma_promoted()},
+                    {"vnni_nrc2_calls", (int64_t)ggml_vnni_nrc2_get_call_count()},
+                    {"tlep_enabled", cfg.enable_tlep},
+                    {"ttft_ms", st.ttft_ms},
+                    {"decode_ms", decode_ms},
+                    {"decode_tps", decode_tps},
+                    {"prefill_tps", prefill_tps},
+                    {"prefill_io_ms", 0.0},
+                    {"prefill_compute_ms", st.prefill_compute_ms},
+                    {"checkpoint_ms", st.checkpoint_ms},
+                    {"gpu_compute_ms", nullptr},
+                    {"elapsed_ms", total_elapsed_ms}
+                };
+                static const bool done_include_text_p = (std::getenv("ATLAS_DONE_INCLUDE_TEXT") != nullptr &&
+                                                         std::string(std::getenv("ATLAS_DONE_INCLUDE_TEXT")) == "1");
+                if (done_include_text_p) {
+                    done_event["text"] = st.full_response;
+                }
+                ipc_emit(done_event);
+
+                const std::string finished_id = st.req.id;
+                {
+                    std::lock_guard<std::mutex> ilk(active_id_mtx);
+                    slot_req_ids[size_t(st.seq_id)].clear();
+                }
+                slot_cancel_flags[size_t(st.seq_id)].store(false, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> qlk(mtx);
+                    cancelled_ids.erase(finished_id);
+                }
+
+                st.phase = SlotPhase::IDLE;
+                st.emitter.reset();
+                st.smpl.reset();
+                st.prompt_tokens.clear();
+                st.full_response.clear();
+                st.req = IpcReq{};
+                st.prefill_pos = 0;
+                st.reused_tokens = 0;
+                st.root_end = 0;
+                st.stable_end = 0;
+                st.root_saved = false;
+                st.stable_saved = false;
+                st.n_past = 0;
+                st.generated = 0;
+                st.batch_logit_idx = -1;
+                if (active_count > 0) --active_count;
+                g_ipc_active_slots.store(active_count, std::memory_order_relaxed);
+                if (active_count == 0) {
+                    g_ipc_phase.store(0);
+                    g_ipc_prefill_pos.store(0);
+                    g_ipc_prefill_total.store(0);
+                    g_ipc_generated.store(0);
+                    atlas::atlas_set_all_decode_flags(0);
+                    atlas::atlas_reset_decode_step();
+                }
+            };
+
+            auto save_slot_prefix_checkpoint = [&](SlotState & st, size_t prefix_len, bool is_root_anchor) {
+                if (prefix_cache.budget_bytes == 0 || prefix_len < 16 || prefix_len >= st.prompt_tokens.size()) return;
+                const auto t_cp0 = atlas::clock::now();
+                const size_t sz = llama_state_seq_get_size(ctx, st.seq_id);
+                if (sz == 0 || sz > prefix_cache.budget_bytes) return;
+                std::vector<uint8_t> buf(sz);
+                const size_t written = llama_state_seq_get_data(ctx, buf.data(), buf.size(), st.seq_id);
+                if (written == 0) return;
+                buf.resize(written);
+                std::vector<llama_token> ptoks(st.prompt_tokens.begin(), st.prompt_tokens.begin() + prefix_len);
+                seq_state_cache.put(ptoks, buf.data(), buf.size());
+                prefix_cache.store(std::move(ptoks), std::move(buf), {}, {}, !is_root_anchor, is_root_anchor, st.req.session_id);
+                st.checkpoint_ms += atlas::elapsed_ms(t_cp0, atlas::clock::now());
+            };
+
+            auto sample_slot_token = [&](SlotState & st) -> llama_token {
+                float * logits = llama_get_logits_ith(ctx, st.batch_logit_idx);
+                if (!logits) return eos_tok;
+                llama_token tok = eos_tok;
+                if (st.req.temp <= 0.01f) {
+                    int best = 0;
+                    for (int i = 1; i < vocab_size; ++i) {
+                        if (logits[i] > logits[best]) best = i;
+                    }
+                    tok = static_cast<llama_token>(best);
+                } else {
+                    tok = common_sampler_sample(st.smpl.get(), ctx, st.batch_logit_idx);
+                }
+                common_sampler_accept(st.smpl.get(), tok, true);
+                return tok;
+            };
+
+            while (is_running.load() && !g_ipc_sig_exit.load(std::memory_order_relaxed)) {
+                // 1. Non-blocking intake when any slot is active; block on cv only when idle & queue empty
+                {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    if (active_count == 0 && pending_reqs.empty()) {
+                        cv.wait_for(lk, std::chrono::milliseconds(100), [&]() {
+                            return !q.empty() || !is_running.load() || g_ipc_sig_exit.load(std::memory_order_relaxed);
+                        });
+                    }
+                    while (!q.empty()) {
+                        pending_reqs.push_back(std::move(q.front()));
+                        q.pop();
+                    }
+                    // Immediately cancel any queued requests already in cancelled_ids
+                    for (auto it = pending_reqs.begin(); it != pending_reqs.end(); ) {
+                        if (cancelled_ids.count(it->id)) {
+                            const std::string cid = it->id;
+                            cancelled_ids.erase(cid);
+                            it = pending_reqs.erase(it);
+                            ipc_emit({
+                                {"event", "done"},
+                                {"id", cid},
+                                {"finish_reason", "cancelled"},
+                                {"prompt_tokens", 0},
+                                {"completion_tokens", 0}
+                            });
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
+                if ((!is_running.load() || g_ipc_sig_exit.load(std::memory_order_relaxed)) && active_count == 0 && pending_reqs.empty()) break;
+
+                // 2. Process per-slot or global cancellations before scheduling batch
+                if (cancel_cur.load() || g_ipc_sig_exit.load(std::memory_order_relaxed)) {
+                    for (int s = 0; s < n_parallel_slots; ++s) {
+                        if (slots[size_t(s)].phase != SlotPhase::IDLE) {
+                            finish_slot(slots[size_t(s)], "cancelled", true);
+                        }
+                    }
+                    cancel_cur.store(false);
+                } else {
+                    for (int s = 0; s < n_parallel_slots; ++s) {
+                        if (slots[size_t(s)].phase != SlotPhase::IDLE &&
+                            slot_cancel_flags[size_t(s)].load(std::memory_order_acquire)) {
+                            finish_slot(slots[size_t(s)], "cancelled", true);
+                        }
+                    }
+                }
+
+                // 3. Admit pending requests into free slots (priority-aware FIFO: lower priority value runs first)
+                while (!pending_reqs.empty() && active_count < n_parallel_slots) {
+                    int free_s = -1;
+                    for (int s = 0; s < n_parallel_slots; ++s) {
+                        if (slots[size_t(s)].phase == SlotPhase::IDLE) {
+                            free_s = s;
+                            break;
+                        }
+                    }
+                    if (free_s < 0) break;
+
+                    size_t best_req_idx = 0;
+                    for (size_t i = 1; i < pending_reqs.size(); ++i) {
+                        if (pending_reqs[i].priority < pending_reqs[best_req_idx].priority) {
+                            best_req_idx = i;
+                        }
+                    }
+                    IpcReq r = std::move(pending_reqs[best_req_idx]);
+                    pending_reqs.erase(pending_reqs.begin() + (ptrdiff_t)best_req_idx);
+
+                    {
+                        std::lock_guard<std::mutex> qlk(mtx);
+                        if (cancelled_ids.count(r.id)) {
+                            cancelled_ids.erase(r.id);
+                            ipc_emit({
+                                {"event", "done"},
+                                {"id", r.id},
+                                {"finish_reason", "cancelled"},
+                                {"prompt_tokens", 0},
+                                {"completion_tokens", 0}
+                            });
+                            continue;
+                        }
+                    }
+
+                    std::vector<llama_token> req_tokens = common_tokenize(ctx, r.prompt, add_bos, true);
+                    if (req_tokens.empty()) {
+                        ipc_emit({
+                            {"event", "error"},
+                            {"id", r.id},
+                            {"message", "Empty prompt after tokenization"}
+                        });
+                        continue;
+                    }
+                    if ((int)req_tokens.size() >= n_ctx_seq_lim) {
+                        ipc_emit({
+                            {"event", "error"},
+                            {"id", r.id},
+                            {"message", "Prompt length (" + std::to_string(req_tokens.size()) +
+                                        " tokens) exceeds per-slot context limit (" + std::to_string(n_ctx_seq_lim) + ")"}
+                        });
+                        continue;
+                    }
+
+                    SlotState & st = slots[size_t(free_s)];
+                    if (mem) {
+                        llama_memory_seq_rm(mem, st.seq_id, -1, -1);
+                    }
+
+                    // Prefix sharing: Stage 1 (live sibling llama_memory_seq_cp) vs Stage 2 (PrefixCache / AtlasHybridStateCache)
+                    size_t best_live_len = 0;
+                    int best_donor = -1;
+                    if (mem && req_tokens.size() >= 17) {
+                        for (int d = 0; d < n_parallel_slots; ++d) {
+                            if (d == free_s) continue;
+                            const auto & donor = slots[size_t(d)];
+                            if (donor.phase == SlotPhase::IDLE || donor.n_past < 16) continue;
+                            const size_t max_cmp = std::min<size_t>({
+                                donor.prompt_tokens.size(),
+                                size_t(donor.n_past),
+                                req_tokens.size() - 1
+                            });
+                            size_t lcp = 0;
+                            while (lcp < max_cmp && donor.prompt_tokens[lcp] == req_tokens[lcp]) ++lcp;
+                            if (lcp < 16) continue;
+                            // On hybrid/recurrent models, mem_recr::seq_cp copies donor's current tail state (donor.n_past),
+                            // so live seq_cp is only exact when lcp == size_t(donor.n_past). Pure KV supports any lcp.
+                            if (!is_pure_kv_mem && lcp != size_t(donor.n_past)) continue;
+                            if (lcp > best_live_len) {
+                                best_live_len = lcp;
+                                best_donor = d;
+                            }
+                        }
+                    }
+
+                    size_t reused_tokens = 0;
+                    std::string prefix_fork_kind = "cold";
+                    int cached_idx = -1;
+                    const char * cached_fk = "cold";
+                    size_t cached_len = 0;
+                    if (prefix_cache.budget_bytes > 0 && req_tokens.size() >= 17) {
+                        cached_idx = prefix_cache.find_best(req_tokens, false, r.session_id, &cached_fk);
+                        if (cached_idx >= 0) {
+                            cached_len = prefix_cache.slots[size_t(cached_idx)].tokens.size();
+                        }
+                    }
+
+                    if (best_donor >= 0 && best_live_len >= 16 && best_live_len >= cached_len) {
+                        llama_memory_seq_cp(mem, slots[size_t(best_donor)].seq_id, st.seq_id, 0, (llama_pos)best_live_len);
+                        reused_tokens = best_live_len;
+                        prefix_fork_kind = "live_seq_cp";
+                    } else if (prefix_cache.budget_bytes > 0 && req_tokens.size() >= 17) {
+                        while (true) {
+                            const char * fk = "cold";
+                            const int match_idx = prefix_cache.find_best(req_tokens, false, r.session_id, &fk);
+                            if (match_idx < 0) break;
+                            auto & cslot = prefix_cache.slots[size_t(match_idx)];
+                            if (llama_state_seq_set_data(ctx, cslot.state.data(), cslot.state.size(), st.seq_id) == cslot.state.size()) {
+                                reused_tokens = cslot.tokens.size();
+                                prefix_fork_kind = fk ? fk : "turn_boundary";
+                                prefix_cache.touch(match_idx);
+                                break;
+                            } else {
+                                if (mem) llama_memory_seq_rm(mem, st.seq_id, -1, -1);
+                                prefix_cache.erase(match_idx);
+                            }
+                        }
+                        if (reused_tokens == 0) {
+                            std::vector<uint8_t> l2_state;
+                            std::vector<uint8_t> l2_spec;
+                            bool from_l1 = false;
+                            const size_t l2_matched = seq_state_cache.find_longest_prefix(req_tokens, 1, l2_state, l2_spec, from_l1);
+                            if (l2_matched >= 16 && l2_matched < req_tokens.size() && !l2_state.empty()) {
+                                if (llama_state_seq_set_data(ctx, l2_state.data(), l2_state.size(), st.seq_id) == l2_state.size()) {
+                                    reused_tokens = l2_matched;
+                                    prefix_fork_kind = from_l1 ? "hybrid_l1" : "hybrid_l2";
+                                    std::vector<llama_token> l2_toks(req_tokens.begin(), req_tokens.begin() + l2_matched);
+                                    prefix_cache.store(std::move(l2_toks), std::move(l2_state), {}, {}, true, true, r.session_id);
+                                } else if (mem) {
+                                    llama_memory_seq_rm(mem, st.seq_id, -1, -1);
+                                }
+                            }
+                        }
+                        if (reused_tokens > 0 && is_pure_kv_mem && mem) {
+                            llama_memory_seq_rm(mem, st.seq_id, (llama_pos)reused_tokens, -1);
+                        }
+                    }
+
+                    // Identify shared root & turn-boundary checkpoint positions
+                    size_t root_end = 0;
+                    size_t stable_end = 0;
+                    const size_t n_prefill_tokens = req_tokens.size();
+                    if (cfg.prompt_cache_mb > 0 && n_prefill_tokens >= 16) {
+                        const size_t assistant_start = r.prompt.rfind("<|im_start|>assistant");
+                        if (assistant_start != std::string::npos) {
+                            const auto prefix = common_tokenize(ctx, r.prompt.substr(0, assistant_start), add_bos, true);
+                            while (stable_end < prefix.size() && stable_end < n_prefill_tokens &&
+                                   prefix[stable_end] == req_tokens[stable_end]) ++stable_end;
+                            stable_end = (stable_end / size_t(n_batch)) * size_t(n_batch);
+                            if (stable_end >= n_prefill_tokens) stable_end = 0;
+                        }
+                    }
+                    if (cfg.prompt_cache_mb > 0 && n_prefill_tokens >= 256) {
+                        const size_t first_user = r.prompt.find("<|im_start|>user");
+                        if (first_user != std::string::npos && first_user > 0) {
+                            const auto sys_prefix = common_tokenize(ctx, r.prompt.substr(0, first_user), add_bos, true);
+                            while (root_end < sys_prefix.size() && root_end < n_prefill_tokens &&
+                                   sys_prefix[root_end] == req_tokens[root_end]) ++root_end;
+                            if (root_end < 128 || root_end >= n_prefill_tokens) root_end = 0;
+                        }
+                    }
+
+                    common_params_sampling sparams;
+                    sparams.temp = r.temp;
+                    sparams.top_p = (r.temp <= 0.01f) ? 1.0f : r.top_p;
+                    sparams.top_k = (r.temp <= 0.01f) ? 1 : (r.top_k > 0 ? r.top_k : 40);
+                    sparams.min_p = (r.temp <= 0.01f) ? 0.0f : r.min_p;
+                    if (r.temp <= 0.01f) {
+                        sparams.penalty_repeat = 1.0f;
+                        sparams.penalty_last_n = 0;
+                        sparams.penalty_freq = 0.0f;
+                        sparams.penalty_present = 0.0f;
+                        sparams.dry_multiplier = 0.0f;
+                        sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+                    } else {
+                        sparams.penalty_repeat = std::max(1.0f, r.repeat_penalty);
+                        sparams.penalty_last_n = std::max(0, r.repeat_last_n);
+                    }
+
+                    st.req = std::move(r);
+                    st.prompt_tokens = std::move(req_tokens);
+                    st.reused_tokens = reused_tokens;
+                    st.prefill_pos = reused_tokens;
+                    st.n_past = (int32_t)reused_tokens;
+                    st.root_end = root_end;
+                    st.stable_end = stable_end;
+                    st.root_saved = (root_end == 0 || reused_tokens >= root_end);
+                    st.stable_saved = (stable_end == 0 || reused_tokens >= stable_end);
+                    st.prefix_fork_kind = std::move(prefix_fork_kind);
+                    st.generated = 0;
+                    st.batch_logit_idx = -1;
+                    st.full_response.clear();
+                    st.smpl.reset(common_sampler_init(model, sparams));
+                    st.emitter = std::make_unique<SlotEmitter>(st.req.id, st.req.stop, slot_emit_fn);
+                    st.req_start = atlas::clock::now();
+                    st.ttft_ms = 0.0;
+                    st.prefill_compute_ms = 0.0;
+                    st.checkpoint_ms = 0.0;
+                    st.last_ping_elapsed_ms = 0.0;
+                    st.base_vram_hits = runtime.unified_cache.vram_hits();
+                    st.base_ram_hits = runtime.unified_cache.ram_hits();
+                    st.base_ram_misses = runtime.unified_cache.ram_misses();
+                    st.base_aexp_hits = atlas_global_direct_arena().hits();
+                    st.base_aexp_misses = atlas_global_direct_arena().misses();
+                    st.base_mm_vram = runtime.memory_manager.get_metrics().vram_hits;
+                    st.base_mm_ram = runtime.memory_manager.get_metrics().ram_hits;
+                    st.base_mm_nvme = runtime.memory_manager.get_metrics().nvme_misses;
+                    ggml_atlas_get_executed_experts(&st.base_exec_experts, &st.base_exec_layer_tokens);
+                    st.phase = SlotPhase::PREFILL;
+
+                    {
+                        std::lock_guard<std::mutex> ilk(active_id_mtx);
+                        slot_req_ids[size_t(free_s)] = st.req.id;
+                    }
+                    slot_cancel_flags[size_t(free_s)].store(false, std::memory_order_release);
+                    ++active_count;
+                    g_ipc_active_slots.store(active_count, std::memory_order_relaxed);
+                }
+
+                if (active_count == 0) continue;
+
+                // 4. Build unified llama_batch: DECODE slots first (1 token each), then fair-chunked PREFILL slots
+                shared_batch.n_tokens = 0;
+                std::array<int, 8> slot_prefill_taken{};
+                int n_decode_in_batch = 0;
+                int n_prefill_active = 0;
+                int total_kv_est = 0;
+                for (int s = 0; s < n_parallel_slots; ++s) {
+                    auto & st = slots[size_t(s)];
+                    st.batch_logit_idx = -1;
+                    if (st.phase == SlotPhase::IDLE) continue;
+                    total_kv_est += st.n_past;
+                    if (st.phase == SlotPhase::PREFILL) ++n_prefill_active;
+                }
+
+                for (int s = 0; s < n_parallel_slots; ++s) {
+                    auto & st = slots[size_t(s)];
+                    if (st.phase != SlotPhase::DECODE) continue;
+                    if (shared_batch.n_tokens >= n_batch) break;
+                    st.batch_logit_idx = shared_batch.n_tokens;
+                    common_batch_add(shared_batch, st.next_token, st.n_past, { st.seq_id }, true);
+                    ++n_decode_in_batch;
+                }
+
+                bool has_prefill_in_batch = false;
+                if (n_prefill_active > 0 && shared_batch.n_tokens < n_batch) {
+                    const int rem_batch = n_batch - shared_batch.n_tokens;
+                    const int per_slot_cap = std::max(1, rem_batch / n_prefill_active);
+                    int kv_budget = (n_decode_in_batch > 0)
+                        ? std::max(0, n_ctx_total - total_kv_est - n_decode_in_batch - 8)
+                        : rem_batch;
+                    for (int s = 0; s < n_parallel_slots; ++s) {
+                        auto & st = slots[size_t(s)];
+                        if (st.phase != SlotPhase::PREFILL) continue;
+                        const int space_left = n_batch - shared_batch.n_tokens;
+                        if (space_left <= 0) break;
+                        size_t target_end = st.prompt_tokens.size();
+                        if (!st.root_saved && st.root_end > st.prefill_pos && st.root_end < target_end) {
+                            target_end = st.root_end;
+                        } else if (!st.stable_saved && st.stable_end > st.prefill_pos && st.stable_end < target_end) {
+                            target_end = st.stable_end;
+                        }
+                        const size_t rem_toks = target_end - st.prefill_pos;
+                        int take = (int)std::min<size_t>(rem_toks, size_t(std::min(space_left, per_slot_cap)));
+                        if (n_decode_in_batch > 0 && take > kv_budget) {
+                            take = kv_budget;
+                        }
+                        if (take <= 0) continue;
+                        for (int k = 0; k < take; ++k) {
+                            const size_t pos = st.prefill_pos + size_t(k);
+                            const bool want_logits = (pos + 1 == st.prompt_tokens.size());
+                            common_batch_add(shared_batch, st.prompt_tokens[pos], (llama_pos)pos, { st.seq_id }, want_logits);
+                            if (want_logits) {
+                                st.batch_logit_idx = shared_batch.n_tokens - 1;
+                            }
+                        }
+                        slot_prefill_taken[size_t(s)] = take;
+                        kv_budget -= take;
+                        has_prefill_in_batch = true;
+                    }
+                }
+
+                if (shared_batch.n_tokens <= 0) continue;
+
+                g_ipc_phase.store(has_prefill_in_batch ? 1 : 2);
+                atlas::atlas_set_all_decode_flags(has_prefill_in_batch ? 0 : 1);
+
+                // 5. Execute single shared llama_decode across all batched slots
+                const auto t_step0 = atlas::clock::now();
+                int dec_rc = llama_decode(ctx, shared_batch);
+                if (dec_rc == 1 && has_prefill_in_batch && n_decode_in_batch > 0) {
+                    // Unified KV cache temporarily full: retry decode-only step so active decode slots drain & free KV
+                    shared_batch.n_tokens = 0;
+                    slot_prefill_taken.fill(0);
+                    has_prefill_in_batch = false;
+                    for (int s = 0; s < n_parallel_slots; ++s) {
+                        auto & st = slots[size_t(s)];
+                        st.batch_logit_idx = -1;
+                        if (st.phase == SlotPhase::DECODE && shared_batch.n_tokens < n_batch) {
+                            st.batch_logit_idx = shared_batch.n_tokens;
+                            common_batch_add(shared_batch, st.next_token, st.n_past, { st.seq_id }, true);
+                        }
+                    }
+                    g_ipc_phase.store(2);
+                    atlas::atlas_set_all_decode_flags(1);
+                    dec_rc = llama_decode(ctx, shared_batch);
+                }
+                const double step_ms = atlas::elapsed_ms(t_step0, atlas::clock::now());
+                atlas::atlas_sync_unified_cache_after_step(runtime, runtime.n_cache_layers, !has_prefill_in_batch);
+
+                if (dec_rc != 0) {
+                    const std::string fail_reason = cancel_cur.load() ? "cancelled" : "error";
+                    for (int s = 0; s < n_parallel_slots; ++s) {
+                        if (slots[size_t(s)].phase != SlotPhase::IDLE) {
+                            finish_slot(slots[size_t(s)], fail_reason, fail_reason == "cancelled");
+                        }
+                    }
+                    cancel_cur.store(false);
+                    if (mem) {
+                        llama_synchronize(ctx);
+                        llama_memory_clear(mem, false);
+                        llama_synchronize(ctx);
+                    }
+                    continue;
+                }
+
+                // 6. Post-step per-slot sampling, token emission, checkpointing & completion (single pass per slot)
+                int total_gen_hb = 0;
+                int total_pf_pos_hb = 0;
+                int total_pf_tot_hb = 0;
+                const int batch_tokens_executed = std::max(1, (int)shared_batch.n_tokens);
+
+                for (int s = 0; s < n_parallel_slots; ++s) {
+                    auto & st = slots[size_t(s)];
+                    if (st.phase == SlotPhase::IDLE) continue;
+
+                    if (slot_cancel_flags[size_t(s)].load(std::memory_order_acquire)) {
+                        finish_slot(st, "cancelled", true);
+                        continue;
+                    }
+
+                    if (st.phase == SlotPhase::DECODE) {
+                        if (st.batch_logit_idx < 0) {
+                            total_gen_hb += st.generated;
+                            continue;
+                        }
+                        st.n_past += 1;
+                        const llama_token tok = sample_slot_token(st);
+                        const std::string piece = common_token_to_piece(ctx, tok);
+                        const bool is_eog = (tok == eos_tok || llama_vocab_is_eog(vocab, tok));
+                        ++st.generated;
+                        runtime.tokens_decoded++;
+
+                        if (st.emitter->push(tok, piece, is_eog, st.full_response)) {
+                            finish_slot(st, "stop", true);
+                        } else if (st.generated >= st.req.n_predict || st.n_past >= n_ctx_seq_lim - 1) {
+                            finish_slot(st, "length", true);
+                        } else {
+                            st.next_token = tok;
+                            total_gen_hb += st.generated;
+                        }
+                    } else if (st.phase == SlotPhase::PREFILL) {
+                        const int taken = slot_prefill_taken[size_t(s)];
+                        if (taken > 0) {
+                            st.prefill_pos += size_t(taken);
+                            st.n_past += taken;
+                            st.prefill_compute_ms += step_ms * (double(taken) / double(batch_tokens_executed));
+
+                            if (!st.root_saved && st.root_end > 0 && st.prefill_pos == st.root_end) {
+                                save_slot_prefix_checkpoint(st, st.root_end, true);
+                                st.root_saved = true;
+                            }
+                            if (!st.stable_saved && st.stable_end > 0 && st.prefill_pos == st.stable_end) {
+                                save_slot_prefix_checkpoint(st, st.stable_end, false);
+                                st.stable_saved = true;
+                            }
+                        }
+
+                        if (st.prefill_pos < st.prompt_tokens.size()) {
+                            const double el_ms = atlas::elapsed_ms(st.req_start, atlas::clock::now());
+                            if (el_ms - st.last_ping_elapsed_ms >= 1000.0) {
+                                st.last_ping_elapsed_ms = el_ms;
+                                ipc_emit({
+                                    {"event", "ping"},
+                                    {"id", st.req.id},
+                                    {"slot_id", (int)st.seq_id},
+                                    {"progress", (int)st.prefill_pos},
+                                    {"total", (int)st.prompt_tokens.size()}
+                                });
+                            }
+                            total_pf_pos_hb += (int)st.prefill_pos;
+                            total_pf_tot_hb += (int)st.prompt_tokens.size();
+                        } else if (st.batch_logit_idx >= 0) {
+                            if (st.req.n_predict <= 0) {
+                                finish_slot(st, "length", true);
+                            } else {
+                                const llama_token tok1 = sample_slot_token(st);
+                                const std::string piece = common_token_to_piece(ctx, tok1);
+                                const bool is_eog = (tok1 == eos_tok || llama_vocab_is_eog(vocab, tok1));
+                                st.ttft_ms = atlas::elapsed_ms(st.req_start, atlas::clock::now());
+                                st.generated = 1;
+                                runtime.saw_decode = true;
+                                runtime.tokens_decoded++;
+
+                                if (st.emitter->push(tok1, piece, is_eog, st.full_response)) {
+                                    finish_slot(st, "stop", true);
+                                } else if (st.generated >= st.req.n_predict || st.n_past >= n_ctx_seq_lim - 1) {
+                                    finish_slot(st, "length", true);
+                                } else {
+                                    st.next_token = tok1;
+                                    st.phase = SlotPhase::DECODE;
+                                    total_gen_hb += st.generated;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                g_ipc_generated.store(total_gen_hb);
+                g_ipc_prefill_pos.store(total_pf_pos_hb);
+                g_ipc_prefill_total.store(total_pf_tot_hb);
+            }
+
+            // Shutdown drain: cancel any remaining active slots and queued requests cleanly
+            for (int s = 0; s < n_parallel_slots; ++s) {
+                if (slots[size_t(s)].phase != SlotPhase::IDLE) {
+                    finish_slot(slots[size_t(s)], "cancelled", true);
+                }
+            }
+            for (const auto & pr : pending_reqs) {
+                ipc_emit({
+                    {"event", "done"},
+                    {"id", pr.id},
+                    {"finish_reason", "cancelled"},
+                    {"prompt_tokens", 0},
+                    {"completion_tokens", 0}
+                });
+            }
+            pending_reqs.clear();
+            llama_batch_free(shared_batch);
+            atlas::atlas_set_all_decode_flags(0);
+            atlas::atlas_reset_decode_step();
+        } else {
+        while (is_running.load() && !g_ipc_sig_exit.load(std::memory_order_relaxed)) {
             IpcReq r;
             {
                 std::unique_lock<std::mutex> lk(mtx);
-                cv.wait(lk, [&]() { return !q.empty() || !is_running.load(); });
-                if (!is_running.load() && q.empty()) break;
+                cv.wait_for(lk, std::chrono::milliseconds(100), [&]() {
+                    return !q.empty() || !is_running.load() || g_ipc_sig_exit.load(std::memory_order_relaxed);
+                });
+                if ((!is_running.load() || g_ipc_sig_exit.load(std::memory_order_relaxed)) && q.empty()) break;
+                if (q.empty()) continue;
                 r = std::move(q.front());
                 q.pop();
             }
@@ -5505,9 +7583,12 @@ int main(int argc, char ** argv) {
             runtime.token_active = false;
             runtime.moe_callback_active = false;
             std::memset(runtime.last_topk_tensor, 0, sizeof(runtime.last_topk_tensor));
-            for (int l = 0; l < 48; ++l) {
-                runtime.last_layer_experts[l].clear();
-                atlas::atlas_set_entropy_k(l, 0);
+            {
+                const int eff_layers = std::max(1, std::min<int>(runtime.n_model_layers, GGML_ATLAS_MAX_LAYERS));
+                for (int l = 0; l < eff_layers; ++l) {
+                    runtime.last_layer_experts[l].clear();
+                    atlas::atlas_set_entropy_k(l, 0);
+                }
             }
             if (runtime.tutti_pipeline) runtime.tutti_pipeline->clear();
             if (runtime.split_moe_cache) runtime.split_moe_cache->reset_stats();
@@ -5522,7 +7603,7 @@ int main(int argc, char ** argv) {
                 mm_metrics.total_cpu_expert_compute_ms = 0.0;
                 mm_metrics.moe_cache_hits = 0;
                 mm_metrics.moe_cache_misses = 0;
-                std::memset(runtime.current_token_layer_page_bytes, 0, sizeof(runtime.current_token_layer_page_bytes));
+                runtime.reset_token_layer_page_bytes();
             }
 
             std::vector<llama_token> req_tokens = common_tokenize(ctx, r.prompt, add_bos, true);
@@ -5566,6 +7647,17 @@ int main(int argc, char ** argv) {
                 r.n_predict = enable_ctx_shift ? 1000000 : remaining_ctx;
             }
 
+            // Snapshot per-request baseline counters for accurate per-request delta telemetry
+            const uint64_t req_vram_hits_base   = runtime.unified_cache.vram_hits();
+            const uint64_t req_ram_hits_base    = runtime.unified_cache.ram_hits();
+            const uint64_t req_ram_misses_base  = runtime.unified_cache.ram_misses();
+            const uint64_t req_aexp_hits_base   = atlas_global_direct_arena().hits();
+            const uint64_t req_aexp_misses_base = atlas_global_direct_arena().misses();
+            const uint64_t req_mm_vram_base     = runtime.memory_manager.get_metrics().vram_hits;
+            const uint64_t req_mm_ram_base      = runtime.memory_manager.get_metrics().ram_hits;
+            const uint64_t req_mm_nvme_base     = runtime.memory_manager.get_metrics().nvme_misses;
+            ggml_atlas_reset_executed_experts();
+
             size_t reused_tokens = 0;
             std::string prefix_fork_kind = "cold";
             std::vector<float> restored_logits;
@@ -5592,9 +7684,27 @@ int main(int argc, char ** argv) {
                         prefix_cache.erase(match_idx);
                     }
                 }
+                // L2 persistent AtlasHybridStateCache fallback for root_anchor / cross-restart prefix reuse
+                if (reused_tokens == 0) {
+                    std::vector<uint8_t> l2_state;
+                    std::vector<uint8_t> l2_spec;
+                    bool from_l1 = false;
+                    const size_t l2_matched = runtime.state_cache.find_longest_prefix(req_tokens, 1, l2_state, l2_spec, from_l1);
+                    if (l2_matched >= 16 && !l2_state.empty() &&
+                        llama_state_set_data(ctx, l2_state.data(), l2_state.size()) == l2_state.size()) {
+                        reused_tokens = l2_matched;
+                        prefix_fork_kind = from_l1 ? "hybrid_l1" : "hybrid_l2";
+                        if (spec && !l2_spec.empty()) {
+                            common_speculative_set_state(spec.get(), 0, l2_spec);
+                        }
+                        std::vector<llama_token> l2_toks(req_tokens.begin(), req_tokens.begin() + l2_matched);
+                        prefix_cache.store(std::move(l2_toks), std::move(l2_state), {}, std::move(l2_spec), true, true, r.session_id);
+                        atlas::atlas_reset_decode_step();
+                    }
+                }
             }
 
-            if (cfg.mtp_mode == "pld") {
+            if (cfg.mtp_mode == "pld" || cfg.mtp_mode == "hybrid") {
                 // Multi-turn incremental PLD indexing preserving common prefix (n_past)
                 runtime.pld_engine.ingest_prompt_tokens_incremental(req_tokens.data(), req_tokens.size(), reused_tokens);
             }
@@ -5667,20 +7777,40 @@ int main(int argc, char ** argv) {
                 std::vector<llama_token> lpf_stable_prompt;
                 std::vector<uint8_t> lpf_stable_state;
                 std::vector<uint8_t> lpf_stable_spec_state;
+                std::vector<llama_token> lpf_root_prompt;
+                std::vector<uint8_t> lpf_root_state;
+                std::vector<uint8_t> lpf_root_spec_state;
                 bool lpf_ok = runtime.execute_layer_wise_single_pass_prefill(
                     ctx, req_tokens, reused_tokens,
                     spec.get(), stable_end, &lpf_stable_prompt, &lpf_stable_state, &lpf_stable_spec_state,
                     prefix_cache.budget_bytes,
                     r.id,
-                    &cancel_cur);
+                    &cancel_cur,
+                    root_end, &lpf_root_prompt, &lpf_root_state, &lpf_root_spec_state);
                 if (lpf_ok) {
+                    if (!lpf_root_prompt.empty() && !lpf_root_state.empty()) {
+                        runtime.state_cache.put(
+                            lpf_root_prompt,
+                            lpf_root_state.data(), lpf_root_state.size(),
+                            lpf_root_spec_state.data(), lpf_root_spec_state.size());
+                        prefix_cache.store(
+                            std::move(lpf_root_prompt),
+                            std::move(lpf_root_state),
+                            {},
+                            std::move(lpf_root_spec_state),
+                            true,
+                            true,
+                            r.session_id);
+                    }
                     if (!lpf_stable_prompt.empty() && !lpf_stable_state.empty()) {
                         prefix_cache.store(
                             std::move(lpf_stable_prompt),
                             std::move(lpf_stable_state),
                             {},
                             std::move(lpf_stable_spec_state),
-                            true);
+                            true,
+                            false,
+                            r.session_id);
                     }
                     prefill_eval_ms = atlas::elapsed_ms(t_lpf_start, atlas::clock::now());
                     prompt_ok = true;
@@ -5748,6 +7878,10 @@ int main(int argc, char ** argv) {
                                 if (spec) {
                                     common_speculative_get_state(spec.get(), 0, r_spec);
                                 }
+                                runtime.state_cache.put(
+                                    r_prompt,
+                                    r_state.data(), r_state.size(),
+                                    r_spec.data(), r_spec.size());
                                 prefix_cache.store(std::move(r_prompt), std::move(r_state), {}, std::move(r_spec), true, true, r.session_id);
                             }
                         } catch (const std::bad_alloc &) {
@@ -5778,8 +7912,11 @@ int main(int argc, char ** argv) {
                 }
             }
 prefill_finished:;
-            for (int l = 0; l < 48; ++l) {
-                atlas::atlas_set_entropy_k(l, 0);
+            {
+                const int eff_layers = std::max(1, std::min<int>(runtime.n_model_layers, GGML_ATLAS_MAX_LAYERS));
+                for (int l = 0; l < eff_layers; ++l) {
+                    atlas::atlas_set_entropy_k(l, 0);
+                }
             }
             llama_batch_free(p_batch);
 
@@ -5814,14 +7951,11 @@ prefill_finished:;
             if (spec) {
                 prompt_tgt.assign(req_tokens.begin(), req_tokens.begin() + n_prefill_tokens);
                 common_speculative_begin(spec.get(), 0, prompt_tgt);
-                if (cfg.mtp_mode == "pld") {
-                    runtime.pld_engine.ingest_prompt_tokens_incremental(prompt_tgt.data(), prompt_tgt.size(), reused_tokens);
-                }
             }
 
             runtime.saw_decode = true;
             atlas::GlobalTracer::get().clear();
-            std::memset(runtime.current_token_layer_page_bytes, 0, sizeof(runtime.current_token_layer_page_bytes));
+            runtime.reset_token_layer_page_bytes();
             // Save the complete prefill state (KV + spec pending_h) for multi-turn cache reuse.
             // Both spec and non-spec paths benefit: spec mode skips full prefill on cache hit.
             if (prefix_cache.budget_bytes > 0 && req_tokens.size() >= 16 && reused_tokens != req_tokens.size()) {
@@ -5855,31 +7989,28 @@ prefill_finished:;
             const double prefill_loop_total_ms = atlas::elapsed_ms(t_prefill_loop_start, atlas::clock::now());
             double prefill_compute_ms = prefill_eval_ms;
             double prefill_io_ms = 0.0;
+            bool prefill_gpu_measured = false;
             double prefill_gpu_compute_ms = 0.0;
 
             if (req_tokens.size() > reused_tokens && prefill_eval_ms > 0.0) {
                 if (runtime.tutti_pipeline && runtime.tutti_pipeline->get_bytes_warmed() > 0) {
                     prefill_io_ms = runtime.tutti_pipeline->get_io_stall_ms();
                 }
-                if (!cfg.cpu_only && cfg.gpu_expert_layers > 0) {
-                    const size_t eval_tokens = req_tokens.size() - reused_tokens;
-                    const size_t k_val = (cfg.expert_k > 0) ? size_t(cfg.expert_k) : 10ULL;
-                    const double est_gpu_gemm_ms = eval_tokens * size_t(cfg.gpu_expert_layers) * k_val * runtime.cost_model.gpu_gemm_per_expert_ms;
-                    prefill_gpu_compute_ms = std::min(prefill_compute_ms, est_gpu_gemm_ms);
-                }
             }
 
             auto & prof = runtime.memory_manager.get_metrics().profiler;
             prof.total_nvme_ms += prefill_io_ms;
             prof.total_expert_compute_ms += prefill_compute_ms;
-            runtime.memory_manager.get_metrics().total_gpu_expert_compute_ms += prefill_gpu_compute_ms;
+            if (prefill_gpu_measured) {
+                runtime.memory_manager.get_metrics().total_gpu_expert_compute_ms += prefill_gpu_compute_ms;
+            }
             runtime.memory_manager.get_metrics().total_cpu_expert_compute_ms += std::max(0.0, prefill_compute_ms - prefill_gpu_compute_ms);
 
             runtime.last_moe_cb_layer = -1;
             runtime.tokens_decoded = 0;
             g_ipc_phase.store(2);
             g_ipc_prefill_pos.store(g_ipc_prefill_total.load());
-            atlas::atlas_sync_unified_cache_after_step(runtime, 48, true);
+            atlas::atlas_sync_unified_cache_after_step(runtime, runtime.n_cache_layers, true);
             atlas::atlas_set_all_decode_flags(1);
             atlas::atlas_reset_decode_step();
 
@@ -5900,6 +8031,8 @@ prefill_finished:;
             double req_draft_ms = 0.0;
             double req_verify_ms = 0.0;
             IpcTokenEmitter<decltype(ipc_emit)> token_emitter(r.id, r.stop, ipc_emit);
+            atlas::AtlasSyntaxGuard syntax_guard;
+            ggml_atlas_set_syntax_guard(0);
 
             if (spec) {
                 common_speculative_begin(spec.get(), 0, prompt_tgt);
@@ -5944,6 +8077,8 @@ prefill_finished:;
                 common_sampler_accept(smpl.get(), tok1, true);
 
                 std::string piece = common_token_to_piece(ctx, tok1);
+                syntax_guard.update(piece);
+                ggml_atlas_set_syntax_guard(syntax_guard.active() ? 1 : 0);
                 if (ttft_ms == 0.0) ttft_ms = atlas::elapsed_ms(request_start, atlas::clock::now());
                 ++generated;
                 g_ipc_generated.store(generated);
@@ -5976,7 +8111,7 @@ prefill_finished:;
                     runtime.streak_low_acceptance = 0;
 
                     while (generated < r.n_predict) {
-                        if (cancel_cur.load()) {
+                        if (cancel_cur.load() || g_ipc_sig_exit.load(std::memory_order_relaxed)) {
                             finish_reason = "cancelled";
                             break;
                         }
@@ -6024,12 +8159,36 @@ prefill_finished:;
                                 }
                             }
                             int tlep_k = runtime.slack_estimator.compute_dynamic_horizon(cfg.tlep_max_depth, acceptance_rates);
+                            if (!acceptance_rates.empty()) {
+                                runtime.mtp_horizon_ctrl.set_acceptance_probs(acceptance_rates);
+                                const int ev_k = runtime.mtp_horizon_ctrl.select_optimal_horizon(cfg.tlep_max_depth);
+                                if (ev_k > 0) {
+                                    tlep_k = std::min(tlep_k, ev_k);
+                                }
+                                // Enforce --atlas-tlep-conf minimum confidence threshold per depth
+                                if (cfg.tlep_conf_threshold > 0.0) {
+                                    int conf_k = 0;
+                                    for (size_t d = 0; d < acceptance_rates.size(); ++d) {
+                                        if (acceptance_rates[d] >= cfg.tlep_conf_threshold) {
+                                            conf_k = int(d) + 1;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    tlep_k = std::min(tlep_k, std::max(1, conf_k));
+                                }
+                            }
                             n_draft_max = std::min(n_draft_max, tlep_k);
                         } else {
                             n_draft_max = std::min(n_draft_max, runtime.current_draft_n);
                         }
-                        if (cfg.gpu_expert_layers == 0) {
-                            n_draft_max = std::min(n_draft_max, 2);
+                        if (rm_type_tgt == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                            n_draft_max = std::min(n_draft_max, std::max(0, int(llama_n_rs_seq(ctx))));
+                        } else if (llama_n_rs_seq(ctx) > 0) {
+                            n_draft_max = std::min(n_draft_max, int(llama_n_rs_seq(ctx)));
+                        }
+                        if (cfg.gpu_expert_layers == 0 && n_draft_max > 3) {
+                            n_draft_max = 3;
                         }
                         if (r.mtp_draft_n >= 0) {
                             n_draft_max = std::min(n_draft_max, r.mtp_draft_n);
@@ -6048,6 +8207,16 @@ prefill_finished:;
                                 /* .result   = */ &draft,
                             };
                             common_speculative_draft(spec.get());
+                            static const bool s_hybrid_pld_fallback = []() {
+                                const char * e = std::getenv("ATLAS_HYBRID_PLD_FALLBACK");
+                                return !(e && e[0] == '0');
+                            }();
+                            if (cfg.mtp_mode == "hybrid" && s_hybrid_pld_fallback && draft.empty() && n_draft_max > 0) {
+                                std::vector<llama_token> pld_ctx = prompt_tgt;
+                                pld_ctx.push_back(id_last);
+                                double pld_ms = 0.0;
+                                draft = runtime.pld_engine.draft(pld_ctx, std::min(n_draft_max, 3), pld_ms);
+                            }
                             const double d_ms = atlas::elapsed_ms(t_d0, atlas::clock::now());
                             req_draft_ms += d_ms;
                             req_drafted += draft.size();
@@ -6055,6 +8224,7 @@ prefill_finished:;
                                 int64_t d_us = static_cast<int64_t>(d_ms * 1000.0);
                                 int64_t per_tok_us = static_cast<int64_t>((d_ms * 1000.0) / std::max<size_t>(1, draft.size()));
                                 runtime.slack_estimator.record_draft_step(per_tok_us);
+                                runtime.mtp_horizon_ctrl.update_latencies(0.0, 0.0, double(per_tok_us) * 1e-3);
                                 runtime.tlep_metrics.total_draft_duration_us += d_us;
                                 runtime.tlep_metrics.speculative_gpu_us += d_us;
                             }
@@ -6092,12 +8262,13 @@ prefill_finished:;
                         runtime.current_lookahead_plan.deadline_us = atlas::now_us() + runtime.slack_estimator.get_safe_gpu_slack_budget_us();
                         runtime.current_lookahead_plan.predicted_experts.resize(draft.size());
                         runtime.current_lookahead_plan.expert_confidence.resize(draft.size());
+                        const int eff_layers = std::max(1, std::min<int>(runtime.n_model_layers, GGML_ATLAS_MAX_LAYERS));
                         for (size_t d = 0; d < draft.size(); ++d) {
-                            runtime.current_lookahead_plan.predicted_experts[d].resize(48);
-                            runtime.current_lookahead_plan.expert_confidence[d].resize(48);
-                            for (int l = 0; l < 48; ++l) {
+                            runtime.current_lookahead_plan.predicted_experts[d].resize(size_t(eff_layers));
+                            runtime.current_lookahead_plan.expert_confidence[d].resize(size_t(eff_layers));
+                            for (int l = 0; l < eff_layers; ++l) {
                                 auto cand = runtime.predictor.predict(l, runtime.expected_top_k);
-                                if (cand.empty() && l < 48 && !runtime.last_layer_experts[l].empty()) {
+                                if (cand.empty() && !runtime.last_layer_experts[l].empty()) {
                                     cand = runtime.last_layer_experts[l];
                                 }
                                 runtime.current_lookahead_plan.predicted_experts[d][l] = cand;
@@ -6120,6 +8291,7 @@ prefill_finished:;
                     }
 
                     // Target model evaluation over [id_last, draft[0], draft[1], ...]
+                    const llama_pos n_past_before = n_past;
                     common_batch_clear(batch_tgt);
                     common_batch_add(batch_tgt, id_last, n_past++, { 0 }, true);
                     for (size_t i = 0; i < draft.size(); ++i) {
@@ -6131,11 +8303,32 @@ prefill_finished:;
                     for (auto tok : draft) runtime.current_batch_tokens.push_back(tok);
 
                     const auto t_v0 = atlas::clock::now();
-                    if (llama_decode(ctx, batch_tgt) != 0 || cancel_cur.load()) {
+                    int dec_rc = 0;
+                    {
+                        struct SpecFlagGuard {
+                            explicit SpecFlagGuard(bool en) : active(en) {
+                                if (active) ggml_atlas_set_is_speculative(1);
+                            }
+                            ~SpecFlagGuard() {
+                                if (active) ggml_atlas_set_is_speculative(0);
+                            }
+                            bool active;
+                        } spec_guard(!draft.empty());
+                        dec_rc = llama_decode(ctx, batch_tgt);
+                    }
+                    if (dec_rc != 0 || cancel_cur.load()) {
+                        n_past = n_past_before;
+                        if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, n_past_before, -1) && use_ckpt_tgt) {
+                            ckpt.load_tgt(ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        }
+                        if (ctx_dft) {
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, n_past_before, -1);
+                        }
+                        draft.clear();
                         finish_reason = cancel_cur.load() ? "cancelled" : "error";
                         break;
                     }
-                    atlas::atlas_sync_unified_cache_after_step(runtime, 48, true);
+                    atlas::atlas_sync_unified_cache_after_step(runtime, runtime.n_cache_layers, true);
                     const double verify_ms = atlas::elapsed_ms(t_v0, atlas::clock::now());
                     req_verify_ms += verify_ms;
                     req_verify_steps++;
@@ -6148,6 +8341,14 @@ prefill_finished:;
                     }
 
                     if (!common_speculative_process(spec.get(), batch_tgt)) {
+                        n_past = n_past_before;
+                        if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, n_past_before, -1) && use_ckpt_tgt) {
+                            ckpt.load_tgt(ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        }
+                        if (ctx_dft) {
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, n_past_before, -1);
+                        }
+                        draft.clear();
                         finish_reason = cancel_cur.load() ? "cancelled" : "error";
                         break;
                     }
@@ -6158,62 +8359,23 @@ prefill_finished:;
                         smpl_save.reset(common_sampler_clone(smpl.get()));
                     }
 
-                    auto ids = common_sampler_sample_and_accept_n(smpl.get(), ctx, draft);
+                    auto ids = atlas_sample_and_accept_relaxed(smpl.get(), ctx, draft, cfg.relax_alpha, syntax_guard.active());
 
-
-                    // Adaptive Policy
-                    if (cfg.adaptive_fallback && n_draft > 0) {
-                        double batch_acc = double(ids.size() - 1) / double(n_draft);
-                        runtime.rolling_acceptance = 0.70 * runtime.rolling_acceptance + 0.30 * batch_acc;
-                        if (runtime.rolling_acceptance > 0.55 && runtime.current_draft_n < spec_n_max) {
-                            runtime.current_draft_n++;
-                            runtime.streak_low_acceptance = 0;
-                        } else if (runtime.rolling_acceptance < 0.25 && runtime.current_draft_n > 1) {
-                            runtime.streak_low_acceptance++;
-                            if (runtime.streak_low_acceptance >= 2) {
-                                runtime.current_draft_n = std::max(1, runtime.current_draft_n - 1);
-                                runtime.streak_low_acceptance = 0;
-                            }
-                        }
-                    }
-
-                    if (ids.size() - 1 < n_draft && cfg.enable_tlep) {
-                        size_t n_acc = ids.size() - 1;
-                        runtime.tlep_metrics.accepted_tokens += n_acc;
-                        runtime.tlep_metrics.rejected_tokens += (n_draft - n_acc);
-                        for (size_t d = 0; d < n_acc && d < 8; ++d) {
-                            runtime.tlep_metrics.accepted_by_depth[d]++;
-                        }
-                        runtime.current_lookahead_plan.accepted_prefix = (int)n_acc;
-                        runtime.current_lookahead_plan.rejected_from = (int)n_acc;
-                        runtime.current_lookahead_plan.is_committed = false;
-                        runtime.prefetch_scheduler.finish_token_cycle(runtime.tlep_metrics);
-                    }
-
-                    common_speculative_accept(spec.get(), 0, ids.size() - 1);
-                    n_past += ids.size() - 1;
-                    req_accepted += (ids.size() - 1);
-                    if (cfg.enable_tlep) {
-                        size_t n_acc = ids.size() - 1;
-                        runtime.tlep_metrics.accepted_tokens += n_acc;
-                        for (size_t d = 0; d < n_acc && d < 8; ++d) {
-                            runtime.tlep_metrics.accepted_by_depth[d]++;
-                        }
-                        runtime.current_lookahead_plan.accepted_prefix = (int)n_acc;
-                        runtime.current_lookahead_plan.is_committed = true;
-                        runtime.prefetch_scheduler.finish_token_cycle(runtime.tlep_metrics);
-                        runtime.tlep_metrics.token_parity_matches += ids.size();
-                    }
-
+                    // Emit tokens first (batched into single IPC flush per verify step) so early EOS / stop / n_predict never leaves unpublished tokens in n_past or KV/DeltaNet
                     bool should_stop = false;
+                    size_t n_emitted = 0;
+                    if (ids.size() > 1) token_emitter.begin_batch();
                     for (size_t i = 0; i < ids.size(); ++i) {
                         prompt_tgt.push_back(id_last);
                         id_last = ids[i];
                         ++generated;
+                        ++n_emitted;
                         session_tokens.push_back(id_last);
                         runtime.quality_estimator.record_token(id_last);
 
                         std::string piece = common_token_to_piece(ctx, id_last);
+                        syntax_guard.update(piece);
+                        ggml_atlas_set_syntax_guard(syntax_guard.active() ? 1 : 0);
                         if (ttft_ms == 0.0) ttft_ms = atlas::elapsed_ms(request_start, atlas::clock::now());
 
                         runtime.finish_token_timeline(generated, verify_ms / ids.size(), 0.1, 0.0);
@@ -6234,6 +8396,47 @@ prefill_finished:;
                             should_stop = true;
                             break;
                         }
+                    }
+                    token_emitter.end_batch();
+
+                    const size_t n_accepted = (n_emitted > 0) ? (n_emitted - 1) : 0;
+
+                    // Adaptive Policy
+                    if (cfg.adaptive_fallback && n_draft > 0) {
+                        double batch_acc = double(n_accepted) / double(n_draft);
+                        runtime.rolling_acceptance = 0.70 * runtime.rolling_acceptance + 0.30 * batch_acc;
+                        if (runtime.rolling_acceptance > 0.55 && runtime.current_draft_n < spec_n_max) {
+                            runtime.current_draft_n++;
+                            runtime.streak_low_acceptance = 0;
+                        } else if (runtime.rolling_acceptance < 0.25 && runtime.current_draft_n > 1) {
+                            runtime.streak_low_acceptance++;
+                            if (runtime.streak_low_acceptance >= 2) {
+                                runtime.current_draft_n = std::max(1, runtime.current_draft_n - 1);
+                                runtime.streak_low_acceptance = 0;
+                            }
+                        }
+                    }
+
+                    common_speculative_accept(spec.get(), 0, n_accepted);
+                    n_past = n_past_before + (llama_pos)n_emitted;
+                    req_accepted += n_accepted;
+                    if (cfg.enable_tlep) {
+                        runtime.tlep_metrics.accepted_tokens += n_accepted;
+                        if (n_accepted < n_draft) {
+                            runtime.tlep_metrics.rejected_tokens += (n_draft - n_accepted);
+                        }
+                        for (size_t d = 0; d < n_accepted && d < 8; ++d) {
+                            runtime.tlep_metrics.accepted_by_depth[d]++;
+                        }
+                        runtime.current_lookahead_plan.accepted_prefix = (int)n_accepted;
+                        if (n_accepted < n_draft) {
+                            runtime.current_lookahead_plan.rejected_from = (int)n_accepted;
+                            runtime.current_lookahead_plan.is_committed = false;
+                        } else {
+                            runtime.current_lookahead_plan.is_committed = true;
+                            runtime.tlep_metrics.token_parity_matches += n_emitted;
+                        }
+                        runtime.prefetch_scheduler.finish_token_cycle(runtime.tlep_metrics);
                     }
 
                     draft.clear();
@@ -6268,7 +8471,7 @@ prefill_finished:;
                 const int max_recent = std::max(0, r.repeat_last_n);
                 recent_gen.reserve(size_t(std::min(max_recent > 0 ? max_recent : 64, 512)));
                 while (generated < r.n_predict) {
-                    if (cancel_cur.load()) {
+                    if (cancel_cur.load() || g_ipc_sig_exit.load(std::memory_order_relaxed)) {
                         finish_reason = "cancelled";
                         break;
                     }
@@ -6402,6 +8605,8 @@ prefill_finished:;
                     }
 
                     std::string piece = common_token_to_piece(ctx, tok);
+                    syntax_guard.update(piece);
+                    ggml_atlas_set_syntax_guard(syntax_guard.active() ? 1 : 0);
                     ++generated;
                     session_tokens.push_back(tok);
                     if (max_recent > 0) {
@@ -6430,7 +8635,7 @@ prefill_finished:;
                     const auto t_dec0 = atlas::clock::now();
                     int decode_res = llama_decode(ctx, dec_batch);
                     const double decode_ms = atlas::elapsed_ms(t_dec0, atlas::clock::now());
-                    atlas::atlas_sync_unified_cache_after_step(runtime, 48, true);
+                    atlas::atlas_sync_unified_cache_after_step(runtime, runtime.n_cache_layers, true);
                     runtime.finish_token_timeline(generated, decode_ms, 0.0, 0.0);
                     if (cfg.gpu_first) {
                         runtime.execute_gpu_first_token(generated, runtime.last_layer_experts);
@@ -6446,6 +8651,62 @@ prefill_finished:;
 
 
             token_emitter.flush();
+            ggml_atlas_set_syntax_guard(0);
+
+            const double total_elapsed_ms = atlas::elapsed_ms(request_start, atlas::clock::now());
+            const double decode_ms = (generated > 1 && ttft_ms > 0.0 && total_elapsed_ms > ttft_ms)
+                ? (total_elapsed_ms - ttft_ms)
+                : std::max(0.1, total_elapsed_ms);
+            const double decode_tps = (generated > 1)
+                ? (double(generated - 1) / (decode_ms * 1e-3))
+                : ((generated == 1) ? (1.0 / (decode_ms * 1e-3)) : 0.0);
+            const double prefill_tps = (ttft_ms > 0.5 && !req_tokens.empty())
+                ? (double(req_tokens.size()) / (ttft_ms * 1e-3))
+                : 0.0;
+            const bool aexp_active = atlas_global_direct_arena().is_active();
+            const uint64_t delta_vram_hits   = runtime.unified_cache.vram_hits() - req_vram_hits_base;
+            const uint64_t delta_ram_hits    = runtime.unified_cache.ram_hits() - req_ram_hits_base;
+            const uint64_t delta_ram_misses  = runtime.unified_cache.ram_misses() - req_ram_misses_base;
+            const uint64_t delta_aexp_hits   = atlas_global_direct_arena().hits() - req_aexp_hits_base;
+            const uint64_t delta_aexp_misses = atlas_global_direct_arena().misses() - req_aexp_misses_base;
+            uint64_t t0_vram_hits = delta_vram_hits;
+            uint64_t t1_ram_hits = aexp_active
+                ? (delta_aexp_hits + delta_ram_hits)
+                : delta_ram_hits;
+            uint64_t t2_nvme_misses = aexp_active
+                ? delta_aexp_misses
+                : (runtime.unified_cache.has_real_ram() ? delta_ram_misses : 0ULL);
+            if (!aexp_active && !runtime.unified_cache.has_real_vram() && !runtime.unified_cache.has_real_ram() &&
+                t0_vram_hits == 0 && t1_ram_hits == 0 && t2_nvme_misses == 0) {
+                const auto & mm = runtime.memory_manager.get_metrics();
+                t0_vram_hits   = (mm.vram_hits >= req_mm_vram_base) ? (mm.vram_hits - req_mm_vram_base) : 0ULL;
+                t1_ram_hits    = (mm.ram_hits >= req_mm_ram_base) ? (mm.ram_hits - req_mm_ram_base) : 0ULL;
+                t2_nvme_misses = (mm.nvme_misses >= req_mm_nvme_base) ? (mm.nvme_misses - req_mm_nvme_base) : 0ULL;
+            }
+            const double aexp_arena_mb = aexp_active
+                ? (double(atlas_global_direct_arena().alloc_bytes()) / (1024.0 * 1024.0))
+                : 0.0;
+            uint64_t exec_experts = 0, exec_layer_tokens = 0;
+            ggml_atlas_get_executed_experts(&exec_experts, &exec_layer_tokens);
+            double effective_k = 0.0;
+            if (exec_layer_tokens > 0) {
+                effective_k = double(exec_experts) / double(exec_layer_tokens);
+            } else {
+                const int n_ml = std::max(1, llama_model_n_layer(model));
+                const int n_ids_act = std::max(1, llama_model_n_expert_used(model));
+                const int64_t n_as_exp = std::max<int64_t>(1, discovered_n_experts > 0 ? discovered_n_experts : 256);
+                const int is_122b = (llama_model_n_embd(model) == 3072) ? 1 : 0;
+                int64_t k_sum = 0;
+                for (int l = 0; l < n_ml; ++l) {
+                    k_sum += ggml_atlas_get_moe_keep_k(l, n_ids_act, n_as_exp, is_122b, 1, 0);
+                }
+                effective_k = double(k_sum) / double(n_ml);
+            }
+            const uint64_t real_cache_hits = t0_vram_hits + t1_ram_hits;
+            const uint64_t real_cache_misses = t2_nvme_misses;
+            const double real_cache_hit_rate = (real_cache_hits + real_cache_misses) > 0
+                ? double(real_cache_hits) / double(real_cache_hits + real_cache_misses)
+                : 0.0;
 
             nlohmann::json done_event = {
                 {"event", "done"},
@@ -6470,10 +8731,15 @@ prefill_finished:;
                 {"p2_gpu_binding", cfg.p2_expert_gpu_binding},
                 {"moe_cache_enabled", (cfg.moe_cache_mib > 0)},
                 {"moe_cache_mib", cfg.moe_cache_mib},
-                {"moe_cache_hits", runtime.split_moe_cache ? runtime.split_moe_cache->get_hits() : 0},
-                {"moe_cache_misses", runtime.split_moe_cache ? runtime.split_moe_cache->get_misses() : 0},
-                {"moe_cache_hit_rate", runtime.split_moe_cache ? runtime.split_moe_cache->get_hit_rate() : 0.0},
-                {"expert_wait_us", 0.0},
+                {"moe_cache_hits", real_cache_hits},
+                {"moe_cache_misses", real_cache_misses},
+                {"moe_cache_hit_rate", real_cache_hit_rate},
+                {"tier0_vram_hits", t0_vram_hits},
+                {"tier1_ram_hits", t1_ram_hits},
+                {"tier2_nvme_misses", t2_nvme_misses},
+                {"aexp_arena_mb", aexp_arena_mb},
+                {"effective_k", effective_k},
+                {"expert_wait_us", nullptr},
                 {"spec_draft_tokens", req_drafted},
                 {"spec_accepted_tokens", req_accepted},
                 {"spec_draft_time_ms", req_draft_ms},
@@ -6494,11 +8760,14 @@ prefill_finished:;
                 {"tlep_wasted_prefetch_bytes", runtime.tlep_metrics.wasted_prefetch_bytes},
                 {"tlep_max_depth", runtime.tlep_metrics.max_spec_depth},
                 {"ttft_ms", ttft_ms},
+                {"decode_ms", decode_ms},
+                {"decode_tps", decode_tps},
+                {"prefill_tps", prefill_tps},
                 {"prefill_io_ms", prefill_io_ms},
                 {"prefill_compute_ms", prefill_compute_ms},
                 {"checkpoint_ms", checkpoint_ms},
-                {"gpu_compute_ms", prefill_gpu_compute_ms},
-                {"elapsed_ms", atlas::elapsed_ms(request_start, atlas::clock::now())}
+                {"gpu_compute_ms", prefill_gpu_measured ? nlohmann::json(prefill_gpu_compute_ms) : nlohmann::json(nullptr)},
+                {"elapsed_ms", total_elapsed_ms}
             };
             static const bool done_include_text = (std::getenv("ATLAS_DONE_INCLUDE_TEXT") != nullptr &&
                                                    std::string(std::getenv("ATLAS_DONE_INCLUDE_TEXT")) == "1");
@@ -6530,6 +8799,7 @@ prefill_finished:;
                 active_req_id.clear();
             }
         }
+        } // end else (n_parallel_slots == 1)
 
         is_running.store(false);
         cv.notify_all();
@@ -6574,6 +8844,9 @@ prefill_finished:;
     if (spec) {
         prompt_tgt = tokens;
         common_speculative_begin(spec.get(), seq_id, prompt_tgt);
+        if (cfg.mtp_mode == "pld" || cfg.mtp_mode == "hybrid") {
+            runtime.pld_engine.ingest_prompt_tokens_incremental(prompt_tgt.data(), prompt_tgt.size(), 0);
+        }
     }
     llama_batch_free(batch_prompt);
     const auto t_prompt_end = atlas::clock::now();
@@ -6583,11 +8856,12 @@ prefill_finished:;
     runtime.saw_decode = true;
     runtime.last_moe_cb_layer = -1;
     runtime.tokens_decoded = 0;
-    atlas::atlas_sync_unified_cache_after_step(runtime, 48, true);
+    atlas::atlas_sync_unified_cache_after_step(runtime, runtime.n_model_layers, true);
     atlas::atlas_set_all_decode_flags(1);
     atlas::atlas_reset_decode_step();
+    ggml_atlas_reset_executed_experts();
     atlas::GlobalTracer::get().clear();
-    std::memset(runtime.current_token_layer_page_bytes, 0, sizeof(runtime.current_token_layer_page_bytes));
+    runtime.reset_token_layer_page_bytes();
 
     std::printf("\n[PROMPT]: %s\n[RESPONSE]: ", params.prompt.c_str());
     std::fflush(stdout);
@@ -6599,6 +8873,8 @@ prefill_finished:;
     auto last_output = t_gen_start;
     bool decode_failed = false;
     common_sampler_ptr smpl(common_sampler_init(model, params.sampling));
+    atlas::AtlasSyntaxGuard syntax_guard;
+    ggml_atlas_set_syntax_guard(0);
 
     if (spec) {
         // Emit Token 1 immediately from prefill logits to eliminate the speculative TTFT lag
@@ -6606,6 +8882,8 @@ prefill_finished:;
         common_sampler_accept(smpl.get(), tok1, true);
 
         std::string piece = common_token_to_piece(ctx, tok1);
+        syntax_guard.update(piece);
+        ggml_atlas_set_syntax_guard(syntax_guard.active() ? 1 : 0);
         std::fwrite(piece.data(), 1, piece.size(), stdout);
         std::fflush(stdout);
 
@@ -6657,12 +8935,35 @@ prefill_finished:;
                         }
                     }
                     int tlep_k = runtime.slack_estimator.compute_dynamic_horizon(cfg.tlep_max_depth, acceptance_rates);
+                    if (!acceptance_rates.empty()) {
+                        runtime.mtp_horizon_ctrl.set_acceptance_probs(acceptance_rates);
+                        const int ev_k = runtime.mtp_horizon_ctrl.select_optimal_horizon(cfg.tlep_max_depth);
+                        if (ev_k > 0) {
+                            tlep_k = std::min(tlep_k, ev_k);
+                        }
+                        if (cfg.tlep_conf_threshold > 0.0) {
+                            int conf_k = 0;
+                            for (size_t d = 0; d < acceptance_rates.size(); ++d) {
+                                if (acceptance_rates[d] >= cfg.tlep_conf_threshold) {
+                                    conf_k = int(d) + 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            tlep_k = std::min(tlep_k, std::max(1, conf_k));
+                        }
+                    }
                     n_draft_max = std::min(n_draft_max, tlep_k);
                 } else {
                     n_draft_max = std::min(n_draft_max, runtime.current_draft_n);
                 }
-                if (cfg.gpu_expert_layers == 0) {
-                    n_draft_max = std::min(n_draft_max, 2);
+                if (rm_type_tgt == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                    n_draft_max = std::min(n_draft_max, std::max(0, int(llama_n_rs_seq(ctx))));
+                } else if (llama_n_rs_seq(ctx) > 0) {
+                    n_draft_max = std::min(n_draft_max, int(llama_n_rs_seq(ctx)));
+                }
+                if (cfg.gpu_expert_layers == 0 && n_draft_max > 3) {
+                    n_draft_max = 3;
                 }
                 n_draft_max = std::min(n_draft_max, params.n_predict - generated - 1);
                 n_draft_max = std::max(n_draft_max, 0);
@@ -6678,6 +8979,12 @@ prefill_finished:;
                         /* .result   = */ &draft,
                     };
                     common_speculative_draft(spec.get());
+                    if (cfg.mtp_mode == "hybrid" && draft.empty() && n_draft_max > 0) {
+                        std::vector<llama_token> pld_ctx = prompt_tgt;
+                        pld_ctx.push_back(id_last);
+                        double pld_ms = 0.0;
+                        draft = runtime.pld_engine.draft(pld_ctx, std::min(n_draft_max, 3), pld_ms);
+                    }
                     const double d_ms = atlas::elapsed_ms(t_d0, atlas::clock::now());
                     total_draft_ms += d_ms;
                     total_drafted += draft.size();
@@ -6722,12 +9029,13 @@ prefill_finished:;
                 runtime.current_lookahead_plan.deadline_us = atlas::now_us() + runtime.slack_estimator.get_safe_gpu_slack_budget_us();
                 runtime.current_lookahead_plan.predicted_experts.resize(draft.size());
                 runtime.current_lookahead_plan.expert_confidence.resize(draft.size());
+                const int eff_layers = std::max(1, std::min<int>(runtime.n_model_layers, GGML_ATLAS_MAX_LAYERS));
                 for (size_t d = 0; d < draft.size(); ++d) {
-                    runtime.current_lookahead_plan.predicted_experts[d].resize(48);
-                    runtime.current_lookahead_plan.expert_confidence[d].resize(48);
-                    for (int l = 0; l < 48; ++l) {
+                    runtime.current_lookahead_plan.predicted_experts[d].resize(size_t(eff_layers));
+                    runtime.current_lookahead_plan.expert_confidence[d].resize(size_t(eff_layers));
+                    for (int l = 0; l < eff_layers; ++l) {
                         auto cand = runtime.predictor.predict(l, runtime.expected_top_k);
-                        if (cand.empty() && l < 48 && !runtime.last_layer_experts[l].empty()) {
+                        if (cand.empty() && !runtime.last_layer_experts[l].empty()) {
                             cand = runtime.last_layer_experts[l];
                         }
                         runtime.current_lookahead_plan.predicted_experts[d][l] = cand;
@@ -6750,6 +9058,7 @@ prefill_finished:;
             }
 
             // Target model evaluation over [id_last, draft[0], draft[1], ...]
+            const llama_pos n_past_before = n_past;
             common_batch_clear(batch_tgt);
             common_batch_add(batch_tgt, id_last, n_past++, { seq_id }, true);
             for (size_t i = 0; i < draft.size(); ++i) {
@@ -6770,11 +9079,32 @@ prefill_finished:;
                 }
             }
             const auto t_v0 = atlas::clock::now();
-            if (llama_decode(ctx, batch_tgt) != 0) {
+            int dec_rc = 0;
+            {
+                struct SpecFlagGuard {
+                    explicit SpecFlagGuard(bool en) : active(en) {
+                        if (active) ggml_atlas_set_is_speculative(1);
+                    }
+                    ~SpecFlagGuard() {
+                        if (active) ggml_atlas_set_is_speculative(0);
+                    }
+                    bool active;
+                } spec_guard(!draft.empty());
+                dec_rc = llama_decode(ctx, batch_tgt);
+            }
+            if (dec_rc != 0) {
+                n_past = n_past_before;
+                if (!llama_memory_seq_rm(llama_get_memory(ctx), seq_id, n_past_before, -1) && use_ckpt_tgt) {
+                    ckpt.load_tgt(ctx, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                }
+                if (ctx_dft) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, n_past_before, -1);
+                }
+                draft.clear();
                 decode_failed = true;
                 break;
             }
-            atlas::atlas_sync_unified_cache_after_step(runtime, 48, true);
+            atlas::atlas_sync_unified_cache_after_step(runtime, runtime.n_cache_layers, true);
             const double verify_ms = atlas::elapsed_ms(t_v0, atlas::clock::now());
             total_verify_ms += verify_ms;
             if (cfg.enable_tlep) {
@@ -6793,6 +9123,14 @@ prefill_finished:;
             }
 
             if (!common_speculative_process(spec.get(), batch_tgt)) {
+                n_past = n_past_before;
+                if (!llama_memory_seq_rm(llama_get_memory(ctx), seq_id, n_past_before, -1) && use_ckpt_tgt) {
+                    ckpt.load_tgt(ctx, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                }
+                if (ctx_dft) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, n_past_before, -1);
+                }
+                draft.clear();
                 decode_failed = true;
                 break;
             }
@@ -6803,49 +9141,7 @@ prefill_finished:;
             }
 
             const size_t n_draft = draft.size();
-            auto ids = common_sampler_sample_and_accept_n(smpl.get(), ctx, draft);
-
-            // Adaptive Policy check (Sections 15, 23 & 37)
-            if (cfg.adaptive_fallback && n_draft > 0) {
-                double batch_acc = double(ids.size() - 1) / double(n_draft);
-                runtime.rolling_acceptance = 0.70 * runtime.rolling_acceptance + 0.30 * batch_acc;
-                if (runtime.rolling_acceptance > 0.55 && runtime.current_draft_n < spec_n_max) {
-                    runtime.current_draft_n++;
-                    runtime.streak_low_acceptance = 0;
-                } else if (runtime.rolling_acceptance < 0.25 && runtime.current_draft_n > 1) {
-                    runtime.streak_low_acceptance++;
-                    if (runtime.streak_low_acceptance >= 2) {
-                        runtime.current_draft_n = std::max(1, runtime.current_draft_n - 1);
-                        runtime.streak_low_acceptance = 0;
-                    }
-                }
-            }
-
-            if (ids.size() - 1 < n_draft && cfg.enable_tlep) {
-                size_t n_acc = ids.size() - 1;
-                runtime.tlep_metrics.accepted_tokens += n_acc;
-                runtime.tlep_metrics.rejected_tokens += (n_draft - n_acc);
-                for (size_t d = 0; d < n_acc && d < 8; ++d) {
-                    runtime.tlep_metrics.accepted_by_depth[d]++;
-                }
-                runtime.current_lookahead_plan.accepted_prefix = (int)n_acc;
-                runtime.current_lookahead_plan.rejected_from = (int)n_acc;
-                runtime.current_lookahead_plan.is_committed = false;
-                runtime.prefetch_scheduler.finish_token_cycle(runtime.tlep_metrics);
-            }
-
-            common_speculative_accept(spec.get(), seq_id, ids.size() - 1);
-            if (cfg.enable_tlep) {
-                size_t n_acc = ids.size() - 1;
-                runtime.tlep_metrics.accepted_tokens += n_acc;
-                for (size_t d = 0; d < n_acc && d < 8; ++d) {
-                    runtime.tlep_metrics.accepted_by_depth[d]++;
-                }
-                runtime.current_lookahead_plan.accepted_prefix = (int)n_acc;
-                runtime.current_lookahead_plan.is_committed = true;
-                runtime.prefetch_scheduler.finish_token_cycle(runtime.tlep_metrics);
-                runtime.tlep_metrics.token_parity_matches += ids.size();
-            }
+            auto ids = atlas_sample_and_accept_relaxed(smpl.get(), ctx, draft, cfg.relax_alpha, syntax_guard.active());
 
             if (cfg.verify_batch) {
                 if (llama_state_set_data(ctx, diagnostic_before.data(), diagnostic_before.size()) != diagnostic_before.size()) {
@@ -6875,17 +9171,18 @@ prefill_finished:;
                 if (decode_failed) break;
             }
 
-            n_past += ids.size() - 1;
-            total_accepted += (ids.size() - 1);
-
+            size_t n_emitted = 0;
             for (size_t i = 0; i < ids.size(); ++i) {
                 prompt_tgt.push_back(id_last);
                 id_last = ids[i];
                 ++generated;
+                ++n_emitted;
 
                 runtime.quality_estimator.record_token(id_last);
 
                 std::string piece = common_token_to_piece(ctx, id_last);
+                syntax_guard.update(piece);
+                ggml_atlas_set_syntax_guard(syntax_guard.active() ? 1 : 0);
                 std::fwrite(piece.data(), 1, piece.size(), stdout);
                 std::fflush(stdout);
 
@@ -6899,13 +9196,55 @@ prefill_finished:;
                 if ((!params.sampling.ignore_eos && (id_last == eos || llama_vocab_is_eog(vocab, id_last))) || generated >= params.n_predict) break;
             }
 
+            const size_t n_accepted = (n_emitted > 0) ? (n_emitted - 1) : 0;
+
+            // Adaptive Policy check (Sections 15, 23 & 37)
+            if (cfg.adaptive_fallback && n_draft > 0) {
+                double batch_acc = double(n_accepted) / double(n_draft);
+                runtime.rolling_acceptance = 0.70 * runtime.rolling_acceptance + 0.30 * batch_acc;
+                if (runtime.rolling_acceptance > 0.55 && runtime.current_draft_n < spec_n_max) {
+                    runtime.current_draft_n++;
+                    runtime.streak_low_acceptance = 0;
+                } else if (runtime.rolling_acceptance < 0.25 && runtime.current_draft_n > 1) {
+                    runtime.streak_low_acceptance++;
+                    if (runtime.streak_low_acceptance >= 2) {
+                        runtime.current_draft_n = std::max(1, runtime.current_draft_n - 1);
+                        runtime.streak_low_acceptance = 0;
+                    }
+                }
+            }
+
+            common_speculative_accept(spec.get(), seq_id, n_accepted);
+            n_past = n_past_before + (llama_pos)n_emitted;
+            total_accepted += n_accepted;
+            if (cfg.enable_tlep) {
+                runtime.tlep_metrics.accepted_tokens += n_accepted;
+                if (n_accepted < n_draft) {
+                    runtime.tlep_metrics.rejected_tokens += (n_draft - n_accepted);
+                }
+                for (size_t d = 0; d < n_accepted && d < 8; ++d) {
+                    runtime.tlep_metrics.accepted_by_depth[d]++;
+                }
+                runtime.current_lookahead_plan.accepted_prefix = (int)n_accepted;
+                if (n_accepted < n_draft) {
+                    runtime.current_lookahead_plan.rejected_from = (int)n_accepted;
+                    runtime.current_lookahead_plan.is_committed = false;
+                } else {
+                    runtime.current_lookahead_plan.is_committed = true;
+                    runtime.tlep_metrics.token_parity_matches += n_emitted;
+                }
+                runtime.prefetch_scheduler.finish_token_cycle(runtime.tlep_metrics);
+            }
+
             draft.clear();
 
-            if (!llama_memory_seq_rm(llama_get_memory(ctx), seq_id, n_past, -1) ||
-                (ctx_dft && !llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, n_past, -1))) {
-                std::fprintf(stderr, "[ATLAS] speculative state rollback failed\n");
-                decode_failed = true;
-                break;
+            if (n_draft > 0) {
+                if (!llama_memory_seq_rm(llama_get_memory(ctx), seq_id, n_past, -1) ||
+                    (ctx_dft && !llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, n_past, -1))) {
+                    std::fprintf(stderr, "[ATLAS] speculative state rollback failed\n");
+                    decode_failed = true;
+                    break;
+                }
             }
 
             if (!params.sampling.ignore_eos && (id_last == eos || llama_vocab_is_eog(vocab, id_last))) break;
@@ -6932,6 +9271,8 @@ prefill_finished:;
             const double sample_ms = atlas::elapsed_ms(t_sample0, atlas::clock::now());
 
             std::string piece = common_token_to_piece(ctx, tok);
+            syntax_guard.update(piece);
+            ggml_atlas_set_syntax_guard(syntax_guard.active() ? 1 : 0);
             std::fwrite(piece.data(), 1, piece.size(), stdout);
             std::fflush(stdout);
             ++generated;
@@ -6947,7 +9288,7 @@ prefill_finished:;
             const auto t_dec0 = atlas::clock::now();
             int decode_res = llama_decode(ctx, batch);
             const double decode_ms = atlas::elapsed_ms(t_dec0, atlas::clock::now());
-            atlas::atlas_sync_unified_cache_after_step(runtime, 48, true);
+            atlas::atlas_sync_unified_cache_after_step(runtime, runtime.n_cache_layers, true);
 
             runtime.finish_token_timeline(generated, decode_ms, sample_ms, 0.0);
             if (cfg.gpu_first) {
@@ -6962,7 +9303,29 @@ prefill_finished:;
     }
 
     const auto t_gen_end = atlas::clock::now();
+    ggml_atlas_set_syntax_guard(0);
     const double gen_sec = std::chrono::duration<double>(t_gen_end - t_gen_start).count();
+    const double decode_span_ms = (generated > 1) ? atlas::elapsed_ms(first_output, last_output) : (gen_sec * 1000.0);
+    const double cli_decode_tps = (generated > 1 && decode_span_ms > 0.0)
+        ? (double(generated - 1) / (decode_span_ms * 1e-3))
+        : (generated == 1 ? (1.0 / std::max(gen_sec, 1e-6)) : 0.0);
+    uint64_t cli_exec_exp = 0, cli_exec_lt = 0;
+    ggml_atlas_get_executed_experts(&cli_exec_exp, &cli_exec_lt);
+    const double cli_eff_k = (cli_exec_lt > 0)
+        ? (double(cli_exec_exp) / double(cli_exec_lt))
+        : double(std::max(1, llama_model_n_expert_used(model)));
+    const bool cli_aexp = atlas_global_direct_arena().is_active();
+    const uint64_t cli_t0_hits = runtime.unified_cache.vram_hits();
+    const uint64_t cli_t1_hits = cli_aexp
+        ? (atlas_global_direct_arena().hits() + runtime.unified_cache.ram_hits())
+        : runtime.unified_cache.ram_hits();
+    const uint64_t cli_t2_misses = cli_aexp
+        ? atlas_global_direct_arena().misses()
+        : (runtime.unified_cache.has_real_ram() ? runtime.unified_cache.ram_misses() : 0ULL);
+    const uint64_t cli_cache_hits = cli_t0_hits + cli_t1_hits;
+    const double cli_cache_hit_rate = (cli_cache_hits + cli_t2_misses) > 0
+        ? (double(cli_cache_hits) / double(cli_cache_hits + cli_t2_misses))
+        : 0.0;
 
     auto & m = runtime.memory_manager.get_metrics();
     m.tokens_generated   = uint64_t(generated);
@@ -6974,7 +9337,9 @@ prefill_finished:;
         {"prompt_tokens", tokens.size()}, {"generated_tokens", generated},
         {"ttft_ms", generated > 0 ? atlas::elapsed_ms(t_prompt_start, first_output) : 0.0},
         {"request_ms", atlas::elapsed_ms(t_prompt_start, t_gen_end)},
-        {"decode_span_ms", atlas::elapsed_ms(first_output, last_output)},
+        {"decode_span_ms", decode_span_ms},
+        {"decode_tps", cli_decode_tps},
+        {"effective_k", cli_eff_k},
         {"draft_tokens", m.spec_draft_tokens}, {"accepted_tokens", m.spec_accepted_tokens},
         {"draft_ms", m.spec_draft_time_ms}, {"verify_ms", m.spec_verify_time_ms},
         {"tlep_enabled", cfg.enable_tlep},
@@ -6988,12 +9353,15 @@ prefill_finished:;
         {"tlep_max_depth", runtime.tlep_metrics.max_spec_depth},
         {"moe_cache_enabled", (cfg.moe_cache_mib > 0)},
         {"moe_cache_mib", cfg.moe_cache_mib},
-        {"moe_cache_hits", runtime.split_moe_cache ? runtime.split_moe_cache->get_hits() : 0},
-        {"moe_cache_misses", runtime.split_moe_cache ? runtime.split_moe_cache->get_misses() : 0},
-        {"moe_cache_hit_rate", runtime.split_moe_cache ? runtime.split_moe_cache->get_hit_rate() : 0.0},
+        {"moe_cache_hits", cli_cache_hits},
+        {"moe_cache_misses", cli_t2_misses},
+        {"moe_cache_hit_rate", cli_cache_hit_rate},
+        {"tier0_vram_hits", cli_t0_hits},
+        {"tier1_ram_hits", cli_t1_hits},
+        {"tier2_nvme_misses", cli_t2_misses},
         {"dma_promoted", runtime.unified_cache.get_dma_promoted()},
         {"active_vram_layer_mask", runtime.active_vram_layer_mask},
-        {"expert_wait_us", 0.0},
+        {"expert_wait_us", nullptr},
         {"diagnostic_run", cfg.verify_batch},
         {"native_k", llama_model_n_expert_used(model)}, {"failed", decode_failed}
     };
@@ -7007,8 +9375,8 @@ prefill_finished:;
     std::printf("[ATLAS] Startup:  %.1f ms\n", m.startup_time_ms);
     std::printf("[ATLAS] Prompt:   %zu tokens / %.3f s = %.2f TPS\n",
         tokens.size(), prompt_sec, tokens.size() / std::max(prompt_sec, 1e-9));
-    std::printf("[ATLAS] Generate: %d tokens / %.3f s = %.2f TPS\n",
-        generated, gen_sec, generated / std::max(gen_sec, 1e-9));
+    std::printf("[ATLAS] Generate: %d tokens / %.3f s = %.2f TPS (decode_tps=%.2f, eff_k=%.2f)\n",
+        generated, gen_sec, generated / std::max(gen_sec, 1e-9), cli_decode_tps, cli_eff_k);
     std::printf("[ATLAS] Router events: %" PRIu64 " decode / %" PRIu64 " warmup\n",
         m.decode_router_events, m.warmup_events);
 

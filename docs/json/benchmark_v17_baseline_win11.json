@@ -1,0 +1,65 @@
+{
+  "timestamp": "2026-11-22T01:22:47",
+  "runs": [
+    {
+      "label": "baseline_v016_3",
+      "load_sec": 3.58,
+      "ctx_size": 65536,
+      "threads": 8,
+      "boost_level": 2,
+      "temp": 0.6,
+      "mtp": "off",
+      "extra_args": [],
+      "prompt_tokens": 111,
+      "completion_tokens": 1024,
+      "finish_reason": "length",
+      "ttft_ms": 10444.68,
+      "decode_tps": 10.63,
+      "ms_per_tok": 94.06,
+      "total_sec": 106.66,
+      "vram_peak_mb": 6130.0,
+      "rss_peak_mb": 8055.7,
+      "repetition_loop": false,
+      "spec_draft_tokens": 0,
+      "spec_accepted_tokens": 0,
+      "spec_acceptance_rate": 0.0,
+      "preview_head": "# 3-Tier MoE Inference Runtime for Consumer Laptops: A Technical Design\n\n## Executive Summary\n\nThis document outlines a comprehensive architecture for deploying sparse Mixture-of-Experts (MoE) models on resource-constrained consumer laptops",
+      "preview_tail": ", moving from FP16 to INT4 can double effective throughput.\n\n### 1.3 Three-Tier Memory Hierarchy\n\n```\n��─────────────────────────────────────────────────────��\n│ Tier 1: VRAM (8 GB)                                 │\n│ • Dense weights (embed"
+    },
+    {
+      "label": "baseline_v016_3_tool_json",
+      "load_sec": 6.45,
+      "ctx_size": 65536,
+      "threads": 8,
+      "boost_level": 2,
+      "temp": 0.0,
+      "mtp": "off",
+      "extra_args": [],
+      "prompt_tokens": 106,
+      "completion_tokens": 60,
+      "finish_reason": "stop",
+      "ttft_ms": 7973.09,
+      "decode_tps": 7.34,
+      "ms_per_tok": 136.32,
+      "total_sec": 16.02,
+      "vram_peak_mb": 6127.0,
+      "rss_peak_mb": 9113.1,
+      "repetition_loop": false,
+      "spec_draft_tokens": 0,
+      "spec_accepted_tokens": 0,
+      "spec_acceptance_rate": 0.0,
+      "preview_head": "```json\n{\n  \"tool\": \"run_benchmark\",\n  \"model\": \"qwen3.8\",\n  \"ctx_size\": 65536,\n  \"boost_level\": 2,\n  \"threads\": 8\n}\n```",
+      "preview_tail": "```json\n{\n  \"tool\": \"run_benchmark\",\n  \"model\": \"qwen3.8\",\n  \"ctx_size\": 65536,\n  \"boost_level\": 2,\n  \"threads\": 8\n}\n```",
+      "tool_json_check": {
+        "valid_json": true,
+        "parsed": {
+          "tool": "run_benchmark",
+          "model": "qwen3.8",
+          "ctx_size": 65536,
+          "boost_level": 2,
+          "threads": 8
+        }
+      }
+    }
+  ]
+}

@@ -189,9 +189,10 @@ def generate_physical_map(
     print(f"Saved physical map to {output_path} ({os.path.getsize(output_path)} bytes)")
 
 if __name__ == "__main__":
-    model = r"C:\Users\Ali\.cache\huggingface\hub\models--unsloth--Qwen3.6-35B-A3B-GGUF\snapshots\a483e9e6cbd595906af30beda3187c2663a1118c\Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf"
-    out1 = r"config\atlas_physical_map_35b.json"
-    out2 = r"config\atlas_physical_map.json"
-    log_map = r"config\atlas_map_35b.json"
+    model = os.environ.get(
+        "TENDOU_MODEL_PATH",
+        str(Path.home() / ".cache/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-GGUF/snapshots/a483e9e6cbd595906af30beda3187c2663a1118c/Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf"),
+    )
+    out1 = str(Path("config") / "atlas_physical_map_35b.json")
+    log_map = str(Path("config") / "atlas_map_35b.json")
     generate_physical_map(model, out1, log_map)
-    generate_physical_map(model, out2, log_map)

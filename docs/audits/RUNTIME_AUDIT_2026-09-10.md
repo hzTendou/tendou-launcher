@@ -1,6 +1,6 @@
 # OD-MoE / SPICE / Tutti audit (2026-09-10)
 
-The updated project is in `C:/Users/Ali/WebProjects/tendou-launcher`; the old
+The updated project is in `<repo-root>`; the old
 `atlas-engine-v1` directory is absent. RAM was rechecked: 16,421,978,112 bytes
 (15.29 GiB); GPU: RTX 5060 Laptop, 8,151 MiB.
 
