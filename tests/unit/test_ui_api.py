@@ -550,10 +550,31 @@ def test_36b_preset_alias_and_cross_model_sanitization(tmp_path):
         assert pre_map["overdrive_max"]["overrides"]["mtp_path"] is None
 
 
-def test_36b_embedded_mtp_gguf_presets_and_sanitization(tmp_path):
+def test_36b_embedded_mtp_gguf_presets_and_sanitization(tmp_path, monkeypatch):
     import struct
+    from src.atlas import autotune as _autotune
+    from src.atlas import server as _server
+    from src.atlas.autotune import HardwareProfile
     from src.atlas.server import AtlasSubprocessBackend
     from src.atlas.ui_config import gguf_has_embedded_mtp, sanitize_settings_for_model
+
+    _rtx5060_hw = HardwareProfile(
+        has_gpu=True,
+        gpu_name="NVIDIA GeForce RTX 5060 Laptop GPU",
+        vram_total_mb=8151.0,
+        vram_free_mb=7100.0,
+        cpu_cores_physical=8,
+        cpu_cores_logical=16,
+        has_avx512_vnni=True,
+        has_avx512_vbmi=True,
+        has_avx2=True,
+        ram_total_gb=16.0,
+        ram_avail_gb=10.0,
+        is_windows=False,
+        directstorage_supported=False,
+    )
+    monkeypatch.setattr(_autotune, "probe_hardware", lambda: _rtx5060_hw)
+    monkeypatch.setattr(_server, "probe_hardware", lambda: _rtx5060_hw)
 
     def _wstr(s: str) -> bytes:
         b = s.encode("utf-8")

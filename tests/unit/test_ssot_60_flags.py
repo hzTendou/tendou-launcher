@@ -73,9 +73,14 @@ def test_ssot_60_flags_model_to_cli_and_cpp_parser() -> None:
     assert "--atlas-parallel" in cmd
     assert cmd[cmd.index("--atlas-parallel") + 1] == "2"
 
-    # Extract every --flag emitted by _build_cmd() and verify atlas-engine.cpp or llama.cpp/common/arg.cpp parses it
+    # Extract every --flag emitted by _build_cmd() and verify atlas-engine.cpp or common/arg.cpp parses it
     cpp_src = (ROOT / "src" / "atlas" / "atlas-engine.cpp").read_text(encoding="utf-8", errors="ignore")
-    arg_src = (ROOT / "llama.cpp" / "common" / "arg.cpp").read_text(encoding="utf-8", errors="ignore")
+    arg_cpp_path = ROOT / "llama.cpp" / "common" / "arg.cpp"
+    if not arg_cpp_path.is_file():
+        release_args = sorted(ROOT.glob("releases/*/source/llama.cpp/common/arg.cpp"), reverse=True)
+        assert release_args, "Expected llama.cpp/common/arg.cpp or releases/*/source/llama.cpp/common/arg.cpp"
+        arg_cpp_path = release_args[0]
+    arg_src = arg_cpp_path.read_text(encoding="utf-8", errors="ignore")
     combined_src = cpp_src + "\n" + arg_src
 
     emitted_flags = [tok for tok in cmd[1:] if tok.startswith("--")]
