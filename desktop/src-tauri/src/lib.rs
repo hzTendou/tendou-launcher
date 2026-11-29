@@ -158,15 +158,30 @@ fn find_project_root() -> Option<PathBuf> {
     None
 }
 
+fn is_runnable_python(path: &Path) -> bool {
+    let mut cmd = Command::new(path);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
 fn resolve_python_executable(root: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let venv_audit = root.join(".venv-audit").join("Scripts").join("python.exe");
-        if venv_audit.is_file() {
+        if venv_audit.is_file() && is_runnable_python(&venv_audit) {
             return venv_audit;
         }
         let venv = root.join(".venv").join("Scripts").join("python.exe");
-        if venv.is_file() {
+        if venv.is_file() && is_runnable_python(&venv) {
             return venv;
         }
         PathBuf::from("python.exe")
@@ -174,11 +189,11 @@ fn resolve_python_executable(root: &Path) -> PathBuf {
     #[cfg(not(windows))]
     {
         let venv_audit = root.join(".venv-audit").join("bin").join("python");
-        if venv_audit.is_file() {
+        if venv_audit.is_file() && is_runnable_python(&venv_audit) {
             return venv_audit;
         }
         let venv = root.join(".venv").join("bin").join("python");
-        if venv.is_file() {
+        if venv.is_file() && is_runnable_python(&venv) {
             return venv;
         }
         PathBuf::from("python3")
@@ -300,6 +315,22 @@ fn spawn_backend_if_needed() -> ManagedBackend {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut dll_dirs: Vec<PathBuf> = [
+            root.join("releases").join("tendou-v0.17.1-stable").join("bin"),
+            root.join("llama.cpp").join("build").join("bin").join("Release"),
+            root.join(".cuda-win").join("toolkit").join("bin"),
+        ]
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .collect();
+        if !dll_dirs.is_empty() {
+            if let Some(existing_path) = std::env::var_os("PATH") {
+                dll_dirs.extend(std::env::split_paths(&existing_path));
+            }
+            if let Ok(joined) = std::env::join_paths(dll_dirs) {
+                cmd.env("PATH", joined);
+            }
+        }
     }
 
     match cmd.spawn() {

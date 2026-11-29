@@ -153,23 +153,57 @@ def resolve_model_preset(model_key: str) -> Optional[tuple[str, str]]:
     k = model_key.lower().strip()
     if k in ("35b", "36b", "qwen3.6-35b", "qwen3.6", "35", "36"):
         user_home = os.path.expanduser("~")
-        candidates = [
-            "/mnt/Ortak/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/5bc3e238d916f48a861bac2f8a1990a0e9b7e98d/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
-            os.path.join(user_home, ".cache", "huggingface", "hub", "models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF", "snapshots", "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d", "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"),
-            r"C:\Users\Ali\.cache\huggingface\hub\models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF\snapshots\5bc3e238d916f48a861bac2f8a1990a0e9b7e98d\Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
-            "/mnt/Ortak/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-GGUF/snapshots/a483e9e6cbd595906af30beda3187c2663a1118c/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
-            os.path.join(user_home, ".cache", "huggingface", "hub", "models--unsloth--Qwen3.6-35B-A3B-GGUF", "snapshots", "a483e9e6cbd595906af30beda3187c2663a1118c", "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"),
-            r"C:\Users\Ali\.cache\huggingface\hub\models--unsloth--Qwen3.6-35B-A3B-GGUF\snapshots\a483e9e6cbd595906af30beda3187c2663a1118c\Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
-        ]
-        for hub_root in (
-            "/mnt/Ortak/huggingface/hub/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots",
-            os.path.join(user_home, ".cache", "huggingface", "hub", "models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF", "snapshots"),
-        ):
-            if os.path.isdir(hub_root):
-                for snap in sorted(os.listdir(hub_root), reverse=True):
-                    cand = os.path.join(hub_root, snap, "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
-                    if cand not in candidates:
-                        candidates.insert(0, cand)
+        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        hub_bases: List[str] = []
+        hf_hub_cache = os.environ.get("HF_HUB_CACHE")
+        if hf_hub_cache:
+            hub_bases.append(hf_hub_cache)
+        hf_home = os.environ.get("HF_HOME")
+        if hf_home:
+            hub_bases.append(os.path.join(hf_home, "hub"))
+            hub_bases.append(hf_home)
+        if os.name == "nt":
+            drive, _ = os.path.splitdrive(repo_root)
+            if drive:
+                hub_bases.append(os.path.join(drive + os.sep, "huggingface", "hub"))
+        else:
+            hub_bases.append("/mnt/Ortak/huggingface/hub")
+        hub_bases.append(os.path.join(user_home, ".cache", "huggingface", "hub"))
+
+        seen_bases: set[str] = set()
+        unique_bases: List[str] = []
+        for hb in hub_bases:
+            norm = os.path.normcase(os.path.abspath(hb))
+            if norm not in seen_bases:
+                seen_bases.add(norm)
+                unique_bases.append(hb)
+
+        candidates: List[str] = []
+        model_repos = (
+            ("models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF", ("5bc3e238d916f48a861bac2f8a1990a0e9b7e98d",)),
+            ("models--unsloth--Qwen3.6-35B-A3B-GGUF", ("a483e9e6cbd595906af30beda3187c2663a1118c",)),
+        )
+        for hb in unique_bases:
+            for repo_dir, known_snaps in model_repos:
+                snap_root = os.path.join(hb, repo_dir, "snapshots")
+                for ks in known_snaps:
+                    candidates.append(os.path.join(snap_root, ks, "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"))
+                if os.path.isdir(snap_root):
+                    try:
+                        for snap in sorted(os.listdir(snap_root), reverse=True):
+                            snap_dir = os.path.join(snap_root, snap)
+                            if not os.path.isdir(snap_dir):
+                                continue
+                            preferred = os.path.join(snap_dir, "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
+                            if preferred not in candidates:
+                                candidates.append(preferred)
+                            for fname in sorted(os.listdir(snap_dir)):
+                                if fname.lower().endswith(".gguf"):
+                                    any_gguf = os.path.join(snap_dir, fname)
+                                    if any_gguf not in candidates:
+                                        candidates.append(any_gguf)
+                    except OSError:
+                        pass
         for c in candidates:
             if os.path.exists(c):
                 return c, "qwen3.6-35b"

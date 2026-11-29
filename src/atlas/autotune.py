@@ -978,7 +978,8 @@ def scan_local_models(
 ) -> List[Dict[str, Any]]:
     """
     Discovers local GGUF models across repo models/, HuggingFace cache (Linux & Windows),
-    shared NTFS /mnt/Ortak/huggingface/hub, and optional user-specified directories.
+    shared NTFS (<drive>:\\huggingface\\hub on Windows, /mnt/Ortak/huggingface/hub on Linux),
+    and optional user-specified directories.
     Deduplicates multi-shard GGUF files (reporting shard 1 with aggregated size).
     Enforces max_depth <= 4, followlinks=False, and visited inode tracking against symlink/DoS loops.
     """
@@ -994,8 +995,14 @@ def scan_local_models(
         userprofile = os.environ.get("USERPROFILE")
         if userprofile:
             search_dirs.append(Path(userprofile) / ".cache" / "huggingface" / "hub")
+        if root.anchor:
+            search_dirs.append(Path(root.anchor) / "huggingface" / "hub")
     else:
         search_dirs.append(Path("/mnt/Ortak/huggingface/hub"))
+
+    hf_hub_cache = os.environ.get("HF_HUB_CACHE")
+    if hf_hub_cache:
+        search_dirs.append(Path(hf_hub_cache))
 
     hf_home = os.environ.get("HF_HOME")
     if hf_home:
@@ -1380,10 +1387,28 @@ if __name__ == "__main__":
     m_path = args.model_path or os.environ.get("TENDOU_MODEL_PATH")
     if not m_path or not os.path.exists(m_path):
         repo_root = Path(__file__).resolve().parents[2]
-        p_linux = repo_root / "models" / "qwen3.8-gsq-rco-iq3_xxs" / "IQ3_XXS" / "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
-        p1 = Path(r"C:\Users\Ali\WebProjects\tendou-launcher\models\qwen3.8-gsq-rco-iq3_xxs\IQ3_XXS\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf")
-        p2 = Path(r"C:\Users\Ali\.cache\huggingface\hub\models--unsloth--Qwen3.6-35B-A3B-GGUF\snapshots\a483e9e6cbd595906af30beda3187c2663a1118c\Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
-        m_path = str(p_linux if p_linux.exists() else (p1 if p1.exists() else p2))
+        p_repo_38b = repo_root / "models" / "qwen3.8-gsq-rco-iq3_xxs" / "IQ3_XXS" / "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+        hub_candidates = [
+            Path(repo_root.anchor) / "huggingface" / "hub" if repo_root.anchor else None,
+            Path("/mnt/Ortak/huggingface/hub"),
+            Path.home() / ".cache" / "huggingface" / "hub",
+        ]
+        p_35b = None
+        for hb in hub_candidates:
+            if hb and hb.is_dir():
+                for repo_dir in ("models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF", "models--unsloth--Qwen3.6-35B-A3B-GGUF"):
+                    snaps = hb / repo_dir / "snapshots"
+                    if snaps.is_dir():
+                        for snap in sorted(snaps.iterdir(), reverse=True):
+                            cand = snap / "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"
+                            if cand.exists():
+                                p_35b = cand
+                                break
+                    if p_35b is not None:
+                        break
+            if p_35b is not None:
+                break
+        m_path = str(p_repo_38b if p_repo_38b.exists() else (p_35b if p_35b is not None else p_repo_38b))
 
     if os.path.exists(m_path):
         print(f"\nTarget Model : {m_path}")

@@ -358,7 +358,16 @@ public:
             if (ram_budget_mib > 0) {
                 target_bytes = ram_budget_mib * 1024ULL * 1024ULL;
             } else {
+#if defined(_WIN32)
+                // Windows has a dynamic pagefile and GlobalMemoryStatusEx().ullAvailPhys already excludes
+                // active working sets; on 16 GiB Windows 11 (avail ~5.5-6.5 GiB), a 2.0 GiB guard shrinks
+                // the arena to ~4.1 GiB and causes heavy NVMe thrashing. Keep a 1.0 GiB floor when avail < 8 GiB.
+                const size_t os_guard = (avail_ram_snap < (size_t(8192ULL) * 1024ULL * 1024ULL))
+                    ? (size_t(1024ULL) * 1024ULL * 1024ULL)
+                    : (size_t(1536ULL) * 1024ULL * 1024ULL);
+#else
                 const size_t os_guard = size_t(2048ULL) * 1024ULL * 1024ULL;
+#endif
                 const size_t cap_auto = size_t(9600ULL) * 1024ULL * 1024ULL;
                 if (avail_ram_snap > os_guard + size_t(512ULL) * 1024ULL * 1024ULL) {
                     target_bytes = std::min(cap_auto, avail_ram_snap - os_guard);
@@ -1215,21 +1224,29 @@ private:
         uint8_t * dst = slot_ptr(slot);
         const size_t len = size_t(ent.span_4k);
 #if defined(_WIN32)
+        struct WinTlsEvent {
+            HANDLE ev = nullptr;
+            WinTlsEvent() { ev = CreateEventW(nullptr, TRUE, FALSE, nullptr); }
+            ~WinTlsEvent() { if (ev) CloseHandle(ev); }
+            WinTlsEvent(const WinTlsEvent &) = delete;
+            WinTlsEvent & operator=(const WinTlsEvent &) = delete;
+        };
         OVERLAPPED ov{};
         ov.Offset     = DWORD(ent.file_offset & 0xFFFFFFFFULL);
         ov.OffsetHigh = DWORD(ent.file_offset >> 32);
-        HANDLE ev = (worker_idx >= 0 && worker_idx < kWorkers && win_events_[worker_idx])
-            ? win_events_[worker_idx]
-            : CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE ev = nullptr;
+        if (worker_idx >= 0 && worker_idx < kWorkers && win_events_[worker_idx]) {
+            ev = win_events_[worker_idx];
+        } else {
+            thread_local WinTlsEvent tls_ev;
+            ev = tls_ev.ev;
+        }
         if (ev) ResetEvent(ev);
         ov.hEvent = ev;
         DWORD got = 0;
         BOOL ok = ReadFile(h_file_, dst, DWORD(len), &got, &ov);
         if (!ok && GetLastError() == ERROR_IO_PENDING) {
             ok = GetOverlappedResult(h_file_, &ov, &got, TRUE);
-        }
-        if (ev && (worker_idx < 0 || worker_idx >= kWorkers || ev != win_events_[worker_idx])) {
-            CloseHandle(ev);
         }
         if (!ok || got < len) return false;
         bytes_read_.fetch_add(got, std::memory_order_relaxed);

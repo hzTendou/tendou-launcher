@@ -594,6 +594,7 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
 
     is_36b = (family == "qwen3.6-35b")
     is_36b_emb_mtp = is_36b and gguf_has_embedded_mtp(model_path)
+    _default_cuda_sched = "spin" if os.name == "nt" else "yield"
     edge_note = "Rank-0 ve L0/L1/L38/L39 katmanları kilitli" if is_36b else "Rank-0 ve L0/L1/L46/L47 katmanları kilitli"
     lossless_hw = (
         "Zero-Copy Hot-RAM mmap + AVX-512/AVX2 x4 + PLE LRU"
@@ -654,7 +655,7 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
                 "fp8_kv": None,
                 "cache_type_k": None,
                 "cache_type_v": None,
-                "cuda_sched": "yield",
+                "cuda_sched": _default_cuda_sched,
                 "boost": True,
                 "boost_level": 2,
                 "expert_k": 5,
@@ -695,7 +696,7 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
                 "fp8_kv": None,
                 "cache_type_k": None,
                 "cache_type_v": None,
-                "cuda_sched": "yield",
+                "cuda_sched": _default_cuda_sched,
                 "boost": True,
                 "boost_level": 2,
                 "expert_k": 5,
@@ -748,7 +749,7 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
                 "fp8_kv": None,
                 "cache_type_k": None,
                 "cache_type_v": None,
-                "cuda_sched": "yield",
+                "cuda_sched": _default_cuda_sched,
                 "boost": True,
                 "boost_level": 2,
                 "expert_k": 5,
@@ -791,7 +792,7 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
                 "fp8_kv": None,
                 "cache_type_k": None,
                 "cache_type_v": None,
-                "cuda_sched": "yield",
+                "cuda_sched": _default_cuda_sched,
                 "boost": True,
                 "boost_level": 2,
                 "expert_k": 5,

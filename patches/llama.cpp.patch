@@ -1,5 +1,5 @@
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 2669cacd6c87708224df3e12b637934caf549319..d4682891fbfaae86f2c9edd47c184f2e3356e055 100644
+index 2669cacd6..d4682891f 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -305,6 +305,7 @@ const std::vector<ggml_type> kv_cache_types = {
@@ -11,7 +11,7 @@ index 2669cacd6c87708224df3e12b637934caf549319..d4682891fbfaae86f2c9edd47c184f2e
      GGML_TYPE_Q4_0,
      GGML_TYPE_Q4_1,
 diff --git a/common/common.cpp b/common/common.cpp
-index d162a38800e0a4c00397b94d98f15317d424fbe1..16d3bb014b3ef6b294f04540711e4e586ef442ab 100644
+index d162a3880..16d3bb014 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -1306,6 +1306,7 @@ common_init_result::common_init_result(common_params & params, bool model_only)
@@ -32,7 +32,7 @@ index d162a38800e0a4c00397b94d98f15317d424fbe1..16d3bb014b3ef6b294f04540711e4e58
      return mparams;
  }
 diff --git a/common/fit.cpp b/common/fit.cpp
-index c601fe405ea5f6b629bcc62801d5791e74dafbdf..7baf4f019a2a4483f99e60e2b6093e6bb7f3146d 100644
+index c601fe405..7baf4f019 100644
 --- a/common/fit.cpp
 +++ b/common/fit.cpp
 @@ -4,6 +4,7 @@
@@ -127,7 +127,7 @@ index c601fe405ea5f6b629bcc62801d5791e74dafbdf..7baf4f019a2a4483f99e60e2b6093e6b
                  // the extra model is optional, fit the main model alone rather than giving up
                  LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index ee74497f1ee09bb685a6b6248b7a876732cac0a0..66c674020586f13d06b44fe25db5b47cdd7efa2e 100644
+index ee74497f1..66c674020 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -1401,6 +1401,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -551,7 +551,7 @@ index ee74497f1ee09bb685a6b6248b7a876732cac0a0..66c674020586f13d06b44fe25db5b47c
      }
  
 diff --git a/examples/atlas-engine/CMakeLists.txt b/examples/atlas-engine/CMakeLists.txt
-index b302fe2c28cfd36f82c84b88f060740a3edd9395..706bbe5674eb60b3a0896c96f9b293236cce488d 100644
+index b302fe2c2..706bbe567 100644
 --- a/examples/atlas-engine/CMakeLists.txt
 +++ b/examples/atlas-engine/CMakeLists.txt
 @@ -1,5 +1,16 @@
@@ -574,10 +574,10 @@ index b302fe2c28cfd36f82c84b88f060740a3edd9395..706bbe5674eb60b3a0896c96f9b29323
  target_compile_features(${TARGET} PRIVATE cxx_std_17)
 diff --git a/examples/atlas-engine/atlas-direct-arena.h b/examples/atlas-engine/atlas-direct-arena.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..18b7a78296c811b46ba4439755f397372b184cc5
+index 000000000..a71514f11
 --- /dev/null
 +++ b/examples/atlas-engine/atlas-direct-arena.h
-@@ -0,0 +1,1376 @@
+@@ -0,0 +1,1393 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -938,7 +938,16 @@ index 0000000000000000000000000000000000000000..18b7a78296c811b46ba4439755f39737
 +            if (ram_budget_mib > 0) {
 +                target_bytes = ram_budget_mib * 1024ULL * 1024ULL;
 +            } else {
++#if defined(_WIN32)
++                // Windows has a dynamic pagefile and GlobalMemoryStatusEx().ullAvailPhys already excludes
++                // active working sets; on 16 GiB Windows 11 (avail ~5.5-6.5 GiB), a 2.0 GiB guard shrinks
++                // the arena to ~4.1 GiB and causes heavy NVMe thrashing. Keep a 1.0 GiB floor when avail < 8 GiB.
++                const size_t os_guard = (avail_ram_snap < (size_t(8192ULL) * 1024ULL * 1024ULL))
++                    ? (size_t(1024ULL) * 1024ULL * 1024ULL)
++                    : (size_t(1536ULL) * 1024ULL * 1024ULL);
++#else
 +                const size_t os_guard = size_t(2048ULL) * 1024ULL * 1024ULL;
++#endif
 +                const size_t cap_auto = size_t(9600ULL) * 1024ULL * 1024ULL;
 +                if (avail_ram_snap > os_guard + size_t(512ULL) * 1024ULL * 1024ULL) {
 +                    target_bytes = std::min(cap_auto, avail_ram_snap - os_guard);
@@ -1795,21 +1804,29 @@ index 0000000000000000000000000000000000000000..18b7a78296c811b46ba4439755f39737
 +        uint8_t * dst = slot_ptr(slot);
 +        const size_t len = size_t(ent.span_4k);
 +#if defined(_WIN32)
++        struct WinTlsEvent {
++            HANDLE ev = nullptr;
++            WinTlsEvent() { ev = CreateEventW(nullptr, TRUE, FALSE, nullptr); }
++            ~WinTlsEvent() { if (ev) CloseHandle(ev); }
++            WinTlsEvent(const WinTlsEvent &) = delete;
++            WinTlsEvent & operator=(const WinTlsEvent &) = delete;
++        };
 +        OVERLAPPED ov{};
 +        ov.Offset     = DWORD(ent.file_offset & 0xFFFFFFFFULL);
 +        ov.OffsetHigh = DWORD(ent.file_offset >> 32);
-+        HANDLE ev = (worker_idx >= 0 && worker_idx < kWorkers && win_events_[worker_idx])
-+            ? win_events_[worker_idx]
-+            : CreateEventW(nullptr, TRUE, FALSE, nullptr);
++        HANDLE ev = nullptr;
++        if (worker_idx >= 0 && worker_idx < kWorkers && win_events_[worker_idx]) {
++            ev = win_events_[worker_idx];
++        } else {
++            thread_local WinTlsEvent tls_ev;
++            ev = tls_ev.ev;
++        }
 +        if (ev) ResetEvent(ev);
 +        ov.hEvent = ev;
 +        DWORD got = 0;
 +        BOOL ok = ReadFile(h_file_, dst, DWORD(len), &got, &ov);
 +        if (!ok && GetLastError() == ERROR_IO_PENDING) {
 +            ok = GetOverlappedResult(h_file_, &ov, &got, TRUE);
-+        }
-+        if (ev && (worker_idx < 0 || worker_idx >= kWorkers || ev != win_events_[worker_idx])) {
-+            CloseHandle(ev);
 +        }
 +        if (!ok || got < len) return false;
 +        bytes_read_.fetch_add(got, std::memory_order_relaxed);
@@ -1955,7 +1972,7 @@ index 0000000000000000000000000000000000000000..18b7a78296c811b46ba4439755f39737
 +
 +} // namespace atlas
 diff --git a/examples/atlas-engine/atlas-engine.cpp b/examples/atlas-engine/atlas-engine.cpp
-index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a90cd12ead 100644
+index c3ca858db..643b1be98 100644
 --- a/examples/atlas-engine/atlas-engine.cpp
 +++ b/examples/atlas-engine/atlas-engine.cpp
 @@ -1,4 +1,7 @@
@@ -3910,7 +3927,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
  Runtime::Runtime(const Config & c) :
      cfg(c),
      memory_manager(c),
-@@ -1550,24 +2790,56 @@ Runtime::Runtime(const Config & c) :
+@@ -1550,24 +2790,59 @@ Runtime::Runtime(const Config & c) :
      prefetcher(c, memory_manager),
      mtws_planner(c, memory_manager, predictor, prefetcher),
      current_draft_n(c.mtp_draft_n),
@@ -3962,17 +3979,20 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
 -        page_prefetcher = new PagePrefetcher();
 +    const bool need_page_prefetcher =
 +        cfg.page_prefetch &&
++        cfg.aexp_path.empty() &&
 +        (cfg.simulate_placement || !cfg.trace_output_path.empty() || cfg.enable_odmoe || cfg.enable_tutti);
 +    if (need_page_prefetcher) {
 +        page_prefetcher = new PagePrefetcher(&memory_manager);
          std::printf("[ATLAS] PagePrefetcher: ENABLED (batched PrefetchVirtualMemory mode)\n");
++    } else if (!cfg.aexp_path.empty()) {
++        std::printf("[ATLAS] PagePrefetcher: DISABLED (direct .aexp arena active)\n");
      } else {
 -        std::printf("[ATLAS] PagePrefetcher: DISABLED (residency-only mode)\n");
 +        std::printf("[ATLAS] PagePrefetcher: DISABLED (lazy/residency-only mode)\n");
      }
      if (!cfg.trace_output_path.empty()) {
          trace_file = std::fopen(cfg.trace_output_path.c_str(), "w");
-@@ -1575,29 +2847,222 @@ Runtime::Runtime(const Config & c) :
+@@ -1575,29 +2850,222 @@ Runtime::Runtime(const Config & c) :
              std::printf("[ATLAS] Warning: failed to open trace file: %s\n",
                  cfg.trace_output_path.c_str());
      }
@@ -4210,7 +4230,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
  void Runtime::record_trace_line(const char * phase, long long call_idx, int layer, int k, int n_tok, const int * expert_ids) {
      if (!trace_file) return;
      std::fprintf(trace_file, "ATLAS_MOE phase=%s call=%lld layer=%d n_used=%d n_tok=%d vals=",
-@@ -1644,11 +3109,157 @@ void Runtime::finish_token_timeline(int token_idx, double total_decode_ms, doubl
+@@ -1644,11 +3112,157 @@ void Runtime::finish_token_timeline(int token_idx, double total_decode_ms, doubl
      prof.total_token_ms += current_timeline.total_token_ms;
      prof.token_count++;
      tokens_decoded++;
@@ -4368,7 +4388,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
      current_timeline = TokenTimeline{};
  }
  
-@@ -1711,7 +3322,7 @@ void Runtime::print_mtws_report() const {
+@@ -1711,7 +3325,7 @@ void Runtime::print_mtws_report() const {
      std::printf("MTP Mode:            %s (%s, placed in %s)\n",
          m.mtp_mode.c_str(), m.mtp_quant.c_str(), m.mtp_location.c_str());
      std::printf("Draft Length N:      %d\n", m.mtp_draft_n);
@@ -4377,7 +4397,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
      std::printf("Acceptance Rate:     %" PRIu64 " / %" PRIu64 " (%.1f%%)\n",
          m.spec_accepted_tokens, m.spec_draft_tokens, acc_rate);
      std::printf("Draft Latency:       %.1f ms\n", m.spec_draft_time_ms);
-@@ -1749,12 +3360,55 @@ void Runtime::print_mtws_report() const {
+@@ -1749,12 +3363,55 @@ void Runtime::print_mtws_report() const {
      std::printf("=================================================================\n\n");
  }
  
@@ -4434,7 +4454,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
          std::vector<int> active_exps;
          if (layer_experts && !layer_experts[l].empty()) {
              active_exps = layer_experts[l];
-@@ -1791,6 +3445,10 @@ void Runtime::execute_gpu_first_token(int token_idx, const std::vector<int> * la
+@@ -1791,6 +3448,10 @@ void Runtime::execute_gpu_first_token(int token_idx, const std::vector<int> * la
                      grouped_pipeline.dispatch_token_group(l, token_idx, &exp, 1);
                  } else {
                      // Fallback to CPU AVX2
@@ -4445,7 +4465,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
                      m.cpu_expert_computes++;
                      m.total_cpu_expert_compute_ms += cost_model.cpu_gemm_per_expert_ms;
                      m.ram_hits++;
-@@ -1806,11 +3464,11 @@ void Runtime::execute_gpu_first_token(int token_idx, const std::vector<int> * la
+@@ -1806,11 +3467,11 @@ void Runtime::execute_gpu_first_token(int token_idx, const std::vector<int> * la
  
      // Prefetch scheduler: launch asynchronous prefetching for predicted next-layer experts
      const int lead = cfg.prefetch_lead > 0 ? cfg.prefetch_lead : 1;
@@ -4461,7 +4481,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
              }
          }
      }
-@@ -1858,9 +3516,10 @@ void Runtime::execute_odmoe_spice_prefetch(int current_layer, const std::vector<
+@@ -1858,9 +3519,10 @@ void Runtime::execute_odmoe_spice_prefetch(int current_layer, const std::vector<
      const int k = std::max(expected_top_k > 0 ? expected_top_k : 10, cfg.max_candidates_per_layer);
      auto & m = memory_manager.get_metrics();
  
@@ -4473,7 +4493,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
          auto preds = predictor.predict_layer_lead_with_confidence(current_layer, tgt_layer, active_experts, k);
          m.odmoe_prefetch_dispatches += preds.size();
  
-@@ -1875,21 +3534,41 @@ void Runtime::execute_odmoe_spice_prefetch(int current_layer, const std::vector<
+@@ -1875,21 +3537,41 @@ void Runtime::execute_odmoe_spice_prefetch(int current_layer, const std::vector<
  
              if (!cfg.enable_spice) {
                  if (tutti_pipeline && pe) tutti_pipeline->enqueue_read(tgt_layer, pred.expert, pe);
@@ -4517,7 +4537,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
              } else {
                  m.spice_nvme_left++;
              }
-@@ -1900,7 +3579,8 @@ void Runtime::execute_odmoe_spice_prefetch(int current_layer, const std::vector<
+@@ -1900,7 +3582,8 @@ void Runtime::execute_odmoe_spice_prefetch(int current_layer, const std::vector<
  
  void Runtime::execute_odmoe_quick_evict(int completed_layer) {
      if (!cfg.simulate_placement || !cfg.enable_odmoe || !cfg.odmoe_quick_evict) return;
@@ -4527,7 +4547,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
      if (completed_layer < cfg.gpu_expert_layers) return; // Never evict GPU anchor layers
      // Expert IDs are scoped to a layer; future-layer IDs cannot protect this layer.
      std::unordered_set<int> keep_experts;
-@@ -1911,6 +3591,246 @@ void Runtime::execute_odmoe_quick_evict(int completed_layer) {
+@@ -1911,6 +3594,246 @@ void Runtime::execute_odmoe_quick_evict(int completed_layer) {
      memory_manager.quick_evict_layer_except(completed_layer, keep_experts, &current_timeline);
  }
  
@@ -4774,7 +4794,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
  
  void Runtime::print_gpu_first_report() const {
      const auto & m = memory_manager.get_metrics();
-@@ -1997,28 +3917,26 @@ static inline int fast_parse_int(const char * s) {
+@@ -1997,28 +3920,26 @@ static inline int fast_parse_int(const char * s) {
  static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_data) {
      auto * rt = static_cast<atlas::Runtime *>(user_data);
  
@@ -4810,7 +4830,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
              if (rt->cfg.gpu_first || rt->cfg.fast_cb) {
                  const int ri = rt->cfg.readback_interval;
                  const bool is_readback_tok =
-@@ -2031,110 +3949,12 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
+@@ -2031,110 +3952,12 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
          return false;
      }
  
@@ -4923,7 +4943,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
          rt->last_topk_tensor[layer] = t;
      }
  
-@@ -2160,7 +3980,7 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
+@@ -2160,7 +3983,7 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
      auto mark_seen = [&](int exp) { if (exp >= 0 && exp < 512) seen_bits[exp >> 6] |= (1ULL << (exp & 63)); };
  
      // Pull tensor data to host with zero-alloc thread-local buffer
@@ -4932,7 +4952,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
      thread_local std::vector<uint8_t> tl_readback_buf;
      const uint8_t * data = nullptr;
      if (t->data && t->buffer && ggml_backend_buffer_is_host(t->buffer)) {
-@@ -2171,14 +3991,26 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
+@@ -2171,14 +3994,26 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
          ggml_backend_tensor_get(t, tl_readback_buf.data(), 0, nb);
          data = tl_readback_buf.data();
      }
@@ -4960,7 +4980,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
          return true;
      }
  
-@@ -2225,6 +4057,10 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
+@@ -2225,6 +4060,10 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
              if (rt->cfg.enable_mtws && rt->current_plan.prefetch_done) {
                  rt->mtws_planner.record_demand(rt->current_plan, layer, exp_id, !is_seen(exp_id));
              }
@@ -4971,7 +4991,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
          }
  
          std::vector<int> actual_token(actual_token_buf, actual_token_buf + actual_k);
-@@ -2242,7 +4078,27 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
+@@ -2242,7 +4081,27 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
          }
  
          if (n_tok == 1) rt->predictor.observe(layer, actual_token);
@@ -5000,7 +5020,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
              auto plan = rt->binding_plan->plan_binding(layer, actual_token);
              if (!plan.gpu.empty()) {
                  rt->grouped_pipeline.dispatch_token_group(layer, tok_idx, plan.gpu.data(), (int)plan.gpu.size());
-@@ -2252,11 +4108,31 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
+@@ -2252,11 +4111,31 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
              if (!plan.cpu.empty()) {
                  metrics.cpu_expert_computes += plan.cpu.size();
                  metrics.total_cpu_expert_compute_ms += plan.cpu.size() * rt->cost_model.cpu_gemm_per_expert_ms;
@@ -5034,7 +5054,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
              rt->last_layer_experts[layer] = std::move(actual_token);
          }
      }
-@@ -2300,8 +4176,9 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
+@@ -2300,8 +4179,9 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
      // For single-token mode (when MTWS is off or single token decode): predict and prefetch next token experts
      if (!rt->cfg.fast_cb && (!rt->cfg.enable_mtws || n_tok == 1)) {
          const auto t_pred0 = atlas::clock::now();
@@ -5045,7 +5065,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
              const auto candidates = rt->predictor.predict(target_layer, int(k));
              metrics.predicted_candidates += candidates.size();
              if (!candidates.empty()) {
-@@ -2336,71 +4213,358 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
+@@ -2336,71 +4216,358 @@ static bool atlas_eval_callback(struct ggml_tensor * t, bool ask, void * user_da
      return true;
  }
  
@@ -5443,7 +5463,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
          } else if (arg == "--atlas-mtp-p-min" && i + 1 < argc) {
              cfg.mtp_p_min = std::stof(argv[++i]);
          } else if ((arg == "--atlas-k" || arg == "--atlas-adaptive-k") && i + 1 < argc) {
-@@ -2418,6 +4582,8 @@ int main(int argc, char ** argv) {
+@@ -2418,6 +4585,8 @@ int main(int argc, char ** argv) {
              const int mb = std::stoi(argv[++i]);
              if (mb < 0 || mb > 4096) return 1;
              cfg.prompt_cache_mb = size_t(mb);
@@ -5452,7 +5472,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
          } else if (arg == "--atlas-gpu-layers" && i + 1 < argc) {
              cfg.gpu_expert_layers = std::stoi(argv[++i]);
              user_set_gpu_layers = true;
-@@ -2452,6 +4618,7 @@ int main(int argc, char ** argv) {
+@@ -2452,6 +4621,7 @@ int main(int argc, char ** argv) {
                  cfg.p2_expert_gpu_binding = (std::stoi(argv[++i]) != 0);
              }
          } else if (arg == "--atlas-p2-vram-budget-mib" && i + 1 < argc) {
@@ -5460,7 +5480,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
              cfg.p2_vram_budget_mib = std::stoull(argv[++i]);
          } else if (arg == "--atlas-p3-async-transfer" || arg == "--atlas-p3-transfer") {
              cfg.p3_async_transfer = true;
-@@ -2469,6 +4636,7 @@ int main(int argc, char ** argv) {
+@@ -2469,6 +4639,7 @@ int main(int argc, char ** argv) {
              user_set_dynamic_k = true;
          } else if (arg == "--atlas-dynamic-k-start" && i + 1 < argc) {
              cfg.dynamic_k_start = std::stoi(argv[++i]);
@@ -5468,7 +5488,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
          } else if (arg == "--atlas-dynamic-k-end" && i + 1 < argc) {
              cfg.dynamic_k_end = std::stoi(argv[++i]);
              user_set_dynamic_k_end = true;
-@@ -2494,7 +4662,10 @@ int main(int argc, char ** argv) {
+@@ -2494,7 +4665,10 @@ int main(int argc, char ** argv) {
              if (i + 1 < argc && (std::string(argv[i+1]) == "0" || std::string(argv[i+1]) == "1")) {
                  cfg.boost_mode = (std::stoi(argv[++i]) != 0);
              }
@@ -5479,7 +5499,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
              cfg.gpu_first = true;
              if (i + 1 < argc && (std::string(argv[i+1]) == "0" || std::string(argv[i+1]) == "1")) {
                  cfg.gpu_first = (std::stoi(argv[++i]) != 0);
-@@ -2505,6 +4676,15 @@ int main(int argc, char ** argv) {
+@@ -2505,6 +4679,15 @@ int main(int argc, char ** argv) {
              cfg.gpu_expert_layers = 0;
          } else if (arg == "--atlas-vram-cache" && i + 1 < argc) {
              cfg.vram_cache_mb = std::stoi(argv[++i]);
@@ -5495,7 +5515,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
          } else if (arg == "--atlas-heterogeneous" && i + 1 < argc) {
              cfg.heterogeneous_exec = (std::stoi(argv[++i]) != 0);
          } else if (arg == "--atlas-gpu-residency-thresh" && i + 1 < argc) {
-@@ -2518,6 +4698,8 @@ int main(int argc, char ** argv) {
+@@ -2518,6 +4701,8 @@ int main(int argc, char ** argv) {
          } else if (arg == "--atlas-ipc" || arg == "--ipc" || arg == "--server-ipc") {
              cfg.ipc_mode = true;
          } else if (arg == "--atlas-ngram" || arg == "--atlas-spec") {
@@ -5504,7 +5524,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
              std::string st = "ngram-simple";
              if (i + 1 < argc && argv[i+1][0] != '-') {
                  std::string val = argv[++i];
-@@ -2538,14 +4720,237 @@ int main(int argc, char ** argv) {
+@@ -2538,14 +4723,237 @@ int main(int argc, char ** argv) {
              char * st_buf = new char[st.size() + 1];
              std::strcpy(st_buf, st.c_str());
              llama_argv.push_back(st_buf);
@@ -5744,7 +5764,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
          return 1;
      }
      if (cfg.mtp_draft_n < 1 || cfg.mtp_draft_n > 8 || !std::isfinite(cfg.mtp_p_min) ||
-@@ -2560,41 +4965,140 @@ int main(int argc, char ** argv) {
+@@ -2560,41 +4968,140 @@ int main(int argc, char ** argv) {
          return 1;
      }
  
@@ -5909,7 +5929,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
  #if defined(GGML_USE_CUDA)
          size_t free_vram = 0, total_vram = 0;
          ggml_backend_cuda_get_device_memory(0, &free_vram, &total_vram);
-@@ -2603,13 +5107,23 @@ int main(int argc, char ** argv) {
+@@ -2603,13 +5110,23 @@ int main(int argc, char ** argv) {
  #else
          cfg.mtp_location = "ram";
  #endif
@@ -5936,7 +5956,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
      // Ensure optimal CPU MoE prefill threshold is active if not set by user environment
      if (!std::getenv("GGML_OP_OFFLOAD_MIN_BATCH")) {
  #if defined(_WIN32)
-@@ -2619,11 +5133,20 @@ int main(int argc, char ** argv) {
+@@ -2619,11 +5136,20 @@ int main(int argc, char ** argv) {
  #endif
      }
  
@@ -5959,7 +5979,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
          cfg.fast_cb = true;                          // Ensure non-blocking sampled readbacks
          if (!user_set_readback_interval) {
              cfg.readback_interval = 64;              // Sampled readback: eliminate GPU syncs during decode
-@@ -2631,14 +5154,8 @@ int main(int argc, char ** argv) {
+@@ -2631,14 +5157,8 @@ int main(int argc, char ** argv) {
          if (!user_set_dynamic_k && cfg.dynamic_k_thresh <= 0.0f) {
              cfg.dynamic_k_thresh = 0.55f;            // Calibrated high-speed confidence threshold
          }
@@ -5975,7 +5995,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
          }
          if (!user_set_dynamic_k_min_weight) {
              cfg.dynamic_k_min_weight = 0.10f;        // Prune noisy tail experts (<10% weight)
-@@ -2646,7 +5163,14 @@ int main(int argc, char ** argv) {
+@@ -2646,7 +5166,14 @@ int main(int argc, char ** argv) {
          if (!user_set_readback_warmup) {
              cfg.readback_warmup = 0;                 // Eliminate initial token GPU readback stalls in boost mode
          }
@@ -5991,7 +6011,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
      }
  
      if (cfg.cpu_only) {
-@@ -2654,39 +5178,45 @@ int main(int argc, char ** argv) {
+@@ -2654,39 +5181,45 @@ int main(int argc, char ** argv) {
          cfg.gpu_expert_layers = 0;
          cfg.vram_cap_mb = 0;
      } else {
@@ -6047,7 +6067,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
      for (int i = 0; i < (int)llama_argv.size(); ++i) {
          if (std::string(llama_argv[i]) == "-ngl" || std::string(llama_argv[i]) == "--n-gpu-layers") {
              user_set_ngl = true;
-@@ -2694,23 +5224,45 @@ int main(int argc, char ** argv) {
+@@ -2694,23 +5227,45 @@ int main(int argc, char ** argv) {
          if (std::string(llama_argv[i]) == "-c" || std::string(llama_argv[i]) == "--ctx-size") {
              user_set_ctx = true;
          }
@@ -6094,7 +6114,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
      if (spec_draft_n_cli > 0) {
          params.speculative.draft.n_max = spec_draft_n_cli;
          params.speculative.ngram_simple.size_m = spec_draft_n_cli;
-@@ -2724,20 +5276,57 @@ int main(int argc, char ** argv) {
+@@ -2724,20 +5279,57 @@ int main(int argc, char ** argv) {
      // Speculation and sampling must be explicit. Unused rollback slots waste recurrent memory in IPC.
  
      if (cfg.gpu_first && !cfg.cpu_only) {
@@ -6159,7 +6179,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
      // Configure ngram-simple to safe bounds for hybrid recurrent MoE on 8GB VRAM
      for (auto st : params.speculative.types) {
          if (st == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) {
-@@ -2753,86 +5342,314 @@ int main(int argc, char ** argv) {
+@@ -2753,86 +5345,314 @@ int main(int argc, char ** argv) {
          }
      }
  
@@ -6513,7 +6533,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
  
      atlas::Runtime runtime(cfg);
      params.cb_eval_user_data = &runtime;
-@@ -2841,25 +5658,102 @@ int main(int argc, char ** argv) {
+@@ -2841,25 +5661,102 @@ int main(int argc, char ** argv) {
      llama_backend_init();
      llama_numa_init(params.numa);
  
@@ -6619,7 +6639,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
      }
      const auto t_end_init = atlas::clock::now();
      runtime.memory_manager.get_metrics().startup_time_ms =
-@@ -2871,18 +5765,86 @@ int main(int argc, char ** argv) {
+@@ -2871,18 +5768,86 @@ int main(int argc, char ** argv) {
      llama_context * ctx_dft = nullptr;
  
      if (has_spec_type) {
@@ -6718,7 +6738,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
          if (spec) {
              std::printf("[ATLAS] Speculative Engine ACTIVE: types=%s draft_n=%d mtws=%d dft_ctx=%s\n",
                  common_speculative_type_name_str(params.speculative.types).c_str(),
-@@ -2892,8 +5854,689 @@ int main(int argc, char ** argv) {
+@@ -2892,8 +5857,689 @@ int main(int argc, char ** argv) {
          }
      }
  
@@ -7174,7 +7194,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
 +                // Reserve compute/cuBLAS workspace & graph activation headroom so post-draft CUDA ops never OOM.
 +                const bool has_gpu_mtp_draft = (use_embedded_mtp || cfg.mtp_mode == "vram" || cfg.mtp_mode == "hybrid");
 +#if defined(_WIN32)
-+                const size_t vram_guard = (has_gpu_mtp_draft ? 768ULL : 512ULL) * 1024ULL * 1024ULL;
++                const size_t vram_guard = (has_gpu_mtp_draft ? 576ULL : 384ULL) * 1024ULL * 1024ULL;
 +#else
 +                const size_t vram_guard = (has_gpu_mtp_draft ? 640ULL : 384ULL) * 1024ULL * 1024ULL;
 +#endif
@@ -7410,7 +7430,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
      char desc[256] = {};
      llama_model_desc(model, desc, sizeof(desc));
      std::printf("[ATLAS] ====================================================\n");
-@@ -2922,41 +6565,111 @@ int main(int argc, char ** argv) {
+@@ -2922,41 +6568,111 @@ int main(int argc, char ** argv) {
      llama_seq_id seq_id = 0;
      std::vector<llama_token> prompt_tgt;
  
@@ -7534,7 +7554,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
  
          std::thread reader([&]() {
              std::string line;
-@@ -2970,22 +6683,70 @@ int main(int argc, char ** argv) {
+@@ -2970,22 +6686,70 @@ int main(int argc, char ** argv) {
                      std::string c = j.value("cmd", "");
                      if (c == "cancel") {
                          std::string cancel_id = j.value("id", "");
@@ -7609,7 +7629,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
                          if (j.contains("stop") && j["stop"].is_array()) {
                              for (const auto & s : j["stop"]) {
                                  r.stop.push_back(s.get<std::string>());
-@@ -2999,47 +6760,861 @@ int main(int argc, char ** argv) {
+@@ -2999,47 +6763,861 @@ int main(int argc, char ** argv) {
                      std::fprintf(stderr, "[ATLAS-IPC] Exception reading line: %s\n", e.what());
                  }
              }
@@ -8503,7 +8523,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
                  {
                      std::lock_guard<std::mutex> lk(active_id_mtx);
                      active_req_id.clear();
-@@ -3052,123 +7627,319 @@ int main(int argc, char ** argv) {
+@@ -3052,123 +7630,319 @@ int main(int argc, char ** argv) {
                  nlohmann::json err_res = {
                      {"event", "error"},
                      {"id", r.id},
@@ -8881,7 +8901,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
                  {
                      std::lock_guard<std::mutex> lk(active_id_mtx);
                      active_req_id.clear();
-@@ -3176,220 +7947,767 @@ int main(int argc, char ** argv) {
+@@ -3176,220 +7950,767 @@ int main(int argc, char ** argv) {
                  continue;
              }
  
@@ -9820,7 +9840,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
              nlohmann::json done_event = {
                  {"event", "done"},
                  {"id", r.id},
-@@ -3397,38 +8715,98 @@ int main(int argc, char ** argv) {
+@@ -3397,38 +8718,98 @@ int main(int argc, char ** argv) {
                  {"prompt_tokens", (int)req_tokens.size()},
                  {"completion_tokens", generated},
                  {"cached_prompt_tokens", reused_tokens},
@@ -9928,7 +9948,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
          if (reader.joinable()) {
              reader.detach();
          }
-@@ -3441,36 +8819,49 @@ int main(int argc, char ** argv) {
+@@ -3441,36 +8822,49 @@ int main(int argc, char ** argv) {
  #endif
      }
  
@@ -9994,7 +10014,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
  
      std::printf("\n[PROMPT]: %s\n[RESPONSE]: ", params.prompt.c_str());
      std::fflush(stdout);
-@@ -3482,25 +8873,49 @@ int main(int argc, char ** argv) {
+@@ -3482,25 +8876,49 @@ int main(int argc, char ** argv) {
      auto last_output = t_gen_start;
      bool decode_failed = false;
      common_sampler_ptr smpl(common_sampler_init(model, params.sampling));
@@ -10054,7 +10074,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
              if (draft.empty()) {
                  ckpt.update_pos(
                      prompt_tgt.size(),
-@@ -3512,7 +8927,44 @@ int main(int argc, char ** argv) {
+@@ -3512,7 +8930,44 @@ int main(int argc, char ** argv) {
                  }
  
                  int n_draft_max = (int) llama_n_batch(ctx) - 2;
@@ -10100,7 +10120,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
                  n_draft_max = std::min(n_draft_max, params.n_predict - generated - 1);
                  n_draft_max = std::max(n_draft_max, 0);
  
-@@ -3527,8 +8979,22 @@ int main(int argc, char ** argv) {
+@@ -3527,8 +8982,22 @@ int main(int argc, char ** argv) {
                          /* .result   = */ &draft,
                      };
                      common_speculative_draft(spec.get());
@@ -10124,7 +10144,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
                  }
  
                  if (!draft.empty() && use_ckpt_tgt) {
-@@ -3552,7 +9018,47 @@ int main(int argc, char ** argv) {
+@@ -3552,7 +9021,47 @@ int main(int argc, char ** argv) {
                  runtime.memory_manager.get_metrics().total_prefetch_ms += atlas::elapsed_ms(t_plan0, atlas::clock::now());
              }
  
@@ -10172,7 +10192,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
              common_batch_clear(batch_tgt);
              common_batch_add(batch_tgt, id_last, n_past++, { seq_id }, true);
              for (size_t i = 0; i < draft.size(); ++i) {
-@@ -3573,12 +9079,40 @@ int main(int argc, char ** argv) {
+@@ -3573,12 +9082,40 @@ int main(int argc, char ** argv) {
                  }
              }
              const auto t_v0 = atlas::clock::now();
@@ -10214,7 +10234,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
  
              std::vector<std::vector<float>> diagnostic_logits;
              if (cfg.verify_batch) {
-@@ -3589,6 +9123,14 @@ int main(int argc, char ** argv) {
+@@ -3589,6 +9126,14 @@ int main(int argc, char ** argv) {
              }
  
              if (!common_speculative_process(spec.get(), batch_tgt)) {
@@ -10229,7 +10249,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
                  decode_failed = true;
                  break;
              }
-@@ -3599,42 +9141,7 @@ int main(int argc, char ** argv) {
+@@ -3599,42 +9144,7 @@ int main(int argc, char ** argv) {
              }
  
              const size_t n_draft = draft.size();
@@ -10273,7 +10293,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
  
              if (cfg.verify_batch) {
                  if (llama_state_set_data(ctx, diagnostic_before.data(), diagnostic_before.size()) != diagnostic_before.size()) {
-@@ -3664,17 +9171,18 @@ int main(int argc, char ** argv) {
+@@ -3664,17 +9174,18 @@ int main(int argc, char ** argv) {
                  if (decode_failed) break;
              }
  
@@ -10295,7 +10315,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
                  std::fwrite(piece.data(), 1, piece.size(), stdout);
                  std::fflush(stdout);
  
-@@ -3688,19 +9196,62 @@ int main(int argc, char ** argv) {
+@@ -3688,19 +9199,62 @@ int main(int argc, char ** argv) {
                  if ((!params.sampling.ignore_eos && (id_last == eos || llama_vocab_is_eog(vocab, id_last))) || generated >= params.n_predict) break;
              }
  
@@ -10363,7 +10383,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
  
          auto & m = runtime.memory_manager.get_metrics();
          m.mtp_mode = cfg.mtp_mode;
-@@ -3720,6 +9271,8 @@ int main(int argc, char ** argv) {
+@@ -3720,6 +9274,8 @@ int main(int argc, char ** argv) {
              const double sample_ms = atlas::elapsed_ms(t_sample0, atlas::clock::now());
  
              std::string piece = common_token_to_piece(ctx, tok);
@@ -10372,7 +10392,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
              std::fwrite(piece.data(), 1, piece.size(), stdout);
              std::fflush(stdout);
              ++generated;
-@@ -3735,6 +9288,7 @@ int main(int argc, char ** argv) {
+@@ -3735,6 +9291,7 @@ int main(int argc, char ** argv) {
              const auto t_dec0 = atlas::clock::now();
              int decode_res = llama_decode(ctx, batch);
              const double decode_ms = atlas::elapsed_ms(t_dec0, atlas::clock::now());
@@ -10380,7 +10400,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
  
              runtime.finish_token_timeline(generated, decode_ms, sample_ms, 0.0);
              if (cfg.gpu_first) {
-@@ -3749,7 +9303,29 @@ int main(int argc, char ** argv) {
+@@ -3749,7 +9306,29 @@ int main(int argc, char ** argv) {
      }
  
      const auto t_gen_end = atlas::clock::now();
@@ -10410,7 +10430,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
  
      auto & m = runtime.memory_manager.get_metrics();
      m.tokens_generated   = uint64_t(generated);
-@@ -3761,20 +9337,46 @@ int main(int argc, char ** argv) {
+@@ -3761,20 +9340,46 @@ int main(int argc, char ** argv) {
          {"prompt_tokens", tokens.size()}, {"generated_tokens", generated},
          {"ttft_ms", generated > 0 ? atlas::elapsed_ms(t_prompt_start, first_output) : 0.0},
          {"request_ms", atlas::elapsed_ms(t_prompt_start, t_gen_end)},
@@ -10461,7 +10481,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
      std::printf("[ATLAS] Router events: %" PRIu64 " decode / %" PRIu64 " warmup\n",
          m.decode_router_events, m.warmup_events);
  
-@@ -3797,7 +9399,8 @@ int main(int argc, char ** argv) {
+@@ -3797,7 +9402,8 @@ int main(int argc, char ** argv) {
      std::printf("MoE Layer Stride:      %d (Active MoE: %s)\n",
          cfg.moe_stride, (cfg.moe_stride > 1 ? "INTERLEAVED SPARSE + SHARED EXPERT" : "FULL 48 LAYERS"));
      if (cfg.boost_mode) {
@@ -10471,7 +10491,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
      }
      std::printf("Prefetch Lead / Horiz: %d layers\n", cfg.prefetch_lead);
      if (cfg.dynamic_k_thresh > 0.0f) {
-@@ -3823,7 +9426,19 @@ int main(int argc, char ** argv) {
+@@ -3823,7 +9429,19 @@ int main(int argc, char ** argv) {
      std::printf("Entropy Score:         %.1f%%\n", runtime.quality_estimator.compute_entropy_score() * 100.0);
      }
      std::printf("Quality Floor Status:  NOT_EVALUATED (requires external task accuracy >= %.1f%%)\n", cfg.quality_target * 100.0);
@@ -10493,7 +10513,7 @@ index c3ca858db1b439d6451f70790f02ee9128f4df94..257e68bb34417d5c45747c1f2d63d6a9
          std::printf("OD-MoE Predictor Policy: (Lead=%d layers, Quick-Evict=%s | Dispatches=%" PRIu64 ", Lead Hits=%" PRIu64 ", Quick Evictions=%" PRIu64 ")\n",
              cfg.odmoe_layer_lead, cfg.odmoe_quick_evict ? "ON" : "OFF",
 diff --git a/examples/atlas-engine/atlas-engine.h b/examples/atlas-engine/atlas-engine.h
-index 27cbadfeee26738c40bf46bafc565580eac1fd50..8bcf4e44175c78840decab27b4cdd876c42695d6 100644
+index 27cbadfee..8bcf4e441 100644
 --- a/examples/atlas-engine/atlas-engine.h
 +++ b/examples/atlas-engine/atlas-engine.h
 @@ -2,8 +2,10 @@
@@ -14109,7 +14129,7 @@ index 27cbadfeee26738c40bf46bafc565580eac1fd50..8bcf4e44175c78840decab27b4cdd876
  } // namespace atlas
 diff --git a/examples/atlas-engine/atlas-iouring-dma.h b/examples/atlas-engine/atlas-iouring-dma.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..9a12571951b1199305f424578c27f1420474f3ce
+index 000000000..9a1257195
 --- /dev/null
 +++ b/examples/atlas-engine/atlas-iouring-dma.h
 @@ -0,0 +1,949 @@
@@ -15064,7 +15084,7 @@ index 0000000000000000000000000000000000000000..9a12571951b1199305f424578c27f142
 +} // namespace atlas
 diff --git a/examples/atlas-engine/atlas-moe-cache.h b/examples/atlas-engine/atlas-moe-cache.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..4bcd96fc3f4147c3b4d14bbbbc2a9867bd59a658
+index 000000000..4bcd96fc3
 --- /dev/null
 +++ b/examples/atlas-engine/atlas-moe-cache.h
 @@ -0,0 +1,1900 @@
@@ -16970,7 +16990,7 @@ index 0000000000000000000000000000000000000000..4bcd96fc3f4147c3b4d14bbbbc2a9867
 +} // namespace atlas
 diff --git a/examples/atlas-engine/atlas-ple-cache.h b/examples/atlas-engine/atlas-ple-cache.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..b36f85c139bbd5b2f1d62eca829ee167c099846c
+index 000000000..b36f85c13
 --- /dev/null
 +++ b/examples/atlas-engine/atlas-ple-cache.h
 @@ -0,0 +1,731 @@
@@ -17707,7 +17727,7 @@ index 0000000000000000000000000000000000000000..b36f85c139bbd5b2f1d62eca829ee167
 +} // namespace atlas
 diff --git a/ggml/include/ggml-atlas.h b/ggml/include/ggml-atlas.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..dfbf8764044329e69ded72b659bd69f640104d51
+index 000000000..dfbf87640
 --- /dev/null
 +++ b/ggml/include/ggml-atlas.h
 @@ -0,0 +1,89 @@
@@ -17801,7 +17821,7 @@ index 0000000000000000000000000000000000000000..dfbf8764044329e69ded72b659bd69f6
 +}
 +#endif
 diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
-index dc6453c6eaa16667f720f987659ad42d03a403a2..1e81247b47489196a9b0ae591d8245574dedf5b3 100644
+index dc6453c6e..1e81247b4 100644
 --- a/ggml/include/ggml-cpu.h
 +++ b/ggml/include/ggml-cpu.h
 @@ -146,6 +146,21 @@ extern "C" {
@@ -17827,7 +17847,7 @@ index dc6453c6eaa16667f720f987659ad42d03a403a2..1e81247b47489196a9b0ae591d824557
  #ifdef __cplusplus
  }
 diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
-index 1cd81eeaebcdf4abcd46c87ba1a9a46e275aa12b..3deaecceb8115b3cfe9cbb1ed580a64eeb2b41f0 100644
+index 1cd81eeae..3deaecceb 100644
 --- a/ggml/include/ggml-cuda.h
 +++ b/ggml/include/ggml-cuda.h
 @@ -42,6 +42,27 @@ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
@@ -17859,7 +17879,7 @@ index 1cd81eeaebcdf4abcd46c87ba1a9a46e275aa12b..3deaecceb8115b3cfe9cbb1ed580a64e
  }
  #endif
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index b88b7e54a5ea627f4a7a2a10b66b19ebe2070f9a..6544fb1be55e4dc70dd5965620a31322b7176c41 100644
+index b88b7e54a..6544fb1be 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -381,6 +381,13 @@ extern "C" {
@@ -17907,7 +17927,7 @@ index b88b7e54a5ea627f4a7a2a10b66b19ebe2070f9a..6544fb1be55e4dc70dd5965620a31322
  }
  #endif
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 0e7930b8467b28e0c8ac6c9ae00c3daf6b1816a0..a7f76436c9313a93c33312565897d46544c9e4c7 100644
+index 0e7930b84..a7f76436c 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -644,6 +644,41 @@ bool ggml_backend_dev_supports_buft(ggml_backend_dev_t device, ggml_backend_buff
@@ -18815,7 +18835,7 @@ index 0e7930b8467b28e0c8ac6c9ae00c3daf6b1816a0..a7f76436c9313a93c33312565897d465
      }
  
 diff --git a/ggml/src/ggml-cpu/arch-fallback.h b/ggml/src/ggml-cpu/arch-fallback.h
-index 152e0bac99b047ce14cdd0377b705d3ea17c0f7a..1d66f1cc2e78be5c8d1ed132caf9187f18381904 100644
+index 152e0bac9..1d66f1cc2 100644
 --- a/ggml/src/ggml-cpu/arch-fallback.h
 +++ b/ggml/src/ggml-cpu/arch-fallback.h
 @@ -82,8 +82,6 @@
@@ -18899,7 +18919,7 @@ index 152e0bac99b047ce14cdd0377b705d3ea17c0f7a..1d66f1cc2e78be5c8d1ed132caf9187f
 +#undef ATLAS_DEFINE_NRC_FALLBACK
 +#endif
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
-index ea54cfe44ce403fe06c8b4aa10b5a882779e7e71..90dd9e923781bbf632fd677b35455963e4c653cc 100644
+index ea54cfe44..90dd9e923 100644
 --- a/ggml/src/ggml-cpu/arch/x86/quants.c
 +++ b/ggml/src/ggml-cpu/arch/x86/quants.c
 @@ -14,6 +14,13 @@
@@ -21551,7 +21571,7 @@ index ea54cfe44ce403fe06c8b4aa10b5a882779e7e71..90dd9e923781bbf632fd677b35455963
 +}
 +
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index b9337e11287d59f248acfca079467932d0c23318..0a8b00c68adadc08aaa29ef2f6b8971f8308675d 100644
+index b9337e112..0a8b00c68 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -8,6 +8,7 @@
@@ -25296,7 +25316,7 @@ index b9337e11287d59f248acfca079467932d0c23318..0a8b00c68adadc08aaa29ef2f6b8971f
 +
 +
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index 8cece71f186f9c99d5f5a110241e6e3b890c1581..36e46b6a328bb99f405c458b38f38c3f0b099140 100644
+index 8cece71f1..36e46b6a3 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
 @@ -161,6 +161,9 @@ static void ggml_backend_cpu_graph_plan_free(ggml_backend_t backend, ggml_backen
@@ -25320,7 +25340,7 @@ index 8cece71f186f9c99d5f5a110241e6e3b890c1581..36e46b6a328bb99f405c458b38f38c3f
  
      struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 266261c5e5a4e0501c6ecb43573f46a2c42ef3c9..1a561b6c1f2c253c5626126abf56fbeccd640e2d 100644
+index 266261c5e..1a561b6c1 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -14,6 +14,20 @@
@@ -25466,7 +25486,7 @@ index 266261c5e5a4e0501c6ecb43573f46a2c42ef3c9..1a561b6c1f2c253c5626126abf56fbec
              {
                  GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-cpu/quants.h b/ggml/src/ggml-cpu/quants.h
-index 93ea7eeffe5b00ad2c612aac49b7983c12949525..3e32c54bd1a4263c35992004f3f40cfe99e57492 100644
+index 93ea7eeff..3e32c54bd 100644
 --- a/ggml/src/ggml-cpu/quants.h
 +++ b/ggml/src/ggml-cpu/quants.h
 @@ -4,6 +4,7 @@
@@ -25531,7 +25551,7 @@ index 93ea7eeffe5b00ad2c612aac49b7983c12949525..3e32c54bd1a4263c35992004f3f40cfe
  // Generic implementation
  void quantize_row_q8_0_generic(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);
 diff --git a/ggml/src/ggml-cuda/CMakeLists.txt b/ggml/src/ggml-cuda/CMakeLists.txt
-index d3953eee962e7cdc8cd39e6e8c062bced167e200..74d17ddbe752291fe1b1609611e03dc7ebfeb261 100644
+index d3953eee9..74d17ddbe 100644
 --- a/ggml/src/ggml-cuda/CMakeLists.txt
 +++ b/ggml/src/ggml-cuda/CMakeLists.txt
 @@ -121,7 +121,9 @@ if (CUDAToolkit_FOUND)
@@ -25547,7 +25567,7 @@ index d3953eee962e7cdc8cd39e6e8c062bced167e200..74d17ddbe752291fe1b1609611e03dc7
      ggml_add_backend_library(ggml-cuda
 diff --git a/ggml/src/ggml-cuda/atlas-hc.cu b/ggml/src/ggml-cuda/atlas-hc.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..55ba920cf8940d9a055863fa32744b8925618876
+index 000000000..55ba920cf
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/atlas-hc.cu
 @@ -0,0 +1,251 @@
@@ -25804,7 +25824,7 @@ index 0000000000000000000000000000000000000000..55ba920cf8940d9a055863fa32744b89
 +}
 diff --git a/ggml/src/ggml-cuda/atlas-hc.cuh b/ggml/src/ggml-cuda/atlas-hc.cuh
 new file mode 100644
-index 0000000000000000000000000000000000000000..3d99972e4fe718666c487eda0163ac473fb4fbf2
+index 000000000..3d99972e4
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/atlas-hc.cuh
 @@ -0,0 +1,42 @@
@@ -25852,7 +25872,7 @@ index 0000000000000000000000000000000000000000..3d99972e4fe718666c487eda0163ac47
 +#endif
 diff --git a/ggml/src/ggml-cuda/atlas-moe-cache.cu b/ggml/src/ggml-cuda/atlas-moe-cache.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..c0a6c6eb0baf51e6ca424a703eab64bc90bd9817
+index 000000000..c0a6c6eb0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/atlas-moe-cache.cu
 @@ -0,0 +1,1543 @@
@@ -27401,7 +27421,7 @@ index 0000000000000000000000000000000000000000..c0a6c6eb0baf51e6ca424a703eab64bc
 +} // extern "C"
 diff --git a/ggml/src/ggml-cuda/atlas-moe-cache.cuh b/ggml/src/ggml-cuda/atlas-moe-cache.cuh
 new file mode 100644
-index 0000000000000000000000000000000000000000..96cff7805b7d534802ab274a4e1ae8adfb1eecdb
+index 000000000..96cff7805
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/atlas-moe-cache.cuh
 @@ -0,0 +1,29 @@
@@ -27435,7 +27455,7 @@ index 0000000000000000000000000000000000000000..96cff7805b7d534802ab274a4e1ae8ad
 +void ggml_cuda_op_atlas_moe_renorm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 +void ggml_cuda_op_atlas_moe_car_select(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
-index 360c614a4403bd97ee638764dd5f5351706495d1..6bb9414e4f9612762fab243ff1d130e3fcef9296 100644
+index 360c614a4..6bb9414e4 100644
 --- a/ggml/src/ggml-cuda/convert.cu
 +++ b/ggml/src/ggml-cuda/convert.cu
 @@ -507,6 +507,8 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
@@ -27493,7 +27513,7 @@ index 360c614a4403bd97ee638764dd5f5351706495d1..6bb9414e4f9612762fab243ff1d130e3
              return nullptr;
      }
 diff --git a/ggml/src/ggml-cuda/convert.cuh b/ggml/src/ggml-cuda/convert.cuh
-index f5d37c7b99874b13a04dd2b5d3a1532fc3d5612c..61e63ef0d1c19ea40df6712bf7d8943e8d3f7331 100644
+index f5d37c7b9..61e63ef0d 100644
 --- a/ggml/src/ggml-cuda/convert.cuh
 +++ b/ggml/src/ggml-cuda/convert.cuh
 @@ -31,10 +31,146 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type);
@@ -27644,7 +27664,7 @@ index f5d37c7b99874b13a04dd2b5d3a1532fc3d5612c..61e63ef0d1c19ea40df6712bf7d8943e
          return __float2bfloat16(float(x));
      } else if constexpr(std::is_same_v<src_t, nv_bfloat16>) {
 diff --git a/ggml/src/ggml-cuda/cpy.cu b/ggml/src/ggml-cuda/cpy.cu
-index fd7ffc0bc55758a119e995f614937b755c8e3c9a..4d8d25cce586c8aa0690134d134e122a2d2dc253 100644
+index fd7ffc0bc..4d8d25cce 100644
 --- a/ggml/src/ggml-cuda/cpy.cu
 +++ b/ggml/src/ggml-cuda/cpy.cu
 @@ -581,6 +581,62 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
@@ -27711,7 +27731,7 @@ index fd7ffc0bc55758a119e995f614937b755c8e3c9a..4d8d25cce586c8aa0690134d134e122a
          if (can_be_transposed) {
              ggml_cpy_scalar_cuda<int32_t, int32_t, true>
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index 7442bc22af20b142518db041c07b53a0635545e3..d0195bd657ea5e9edf9c9668310ff2423d07f0be 100644
+index 7442bc22a..d0195bd65 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
 @@ -145,6 +145,36 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_bf16(
@@ -27799,7 +27819,7 @@ index 7442bc22af20b142518db041c07b53a0635545e3..d0195bd657ea5e9edf9c9668310ff242
          static_assert(type_V == -1, "bad type");
          return nullptr;
 diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
-index 519b36b9ff495fd1bc1bc870f59d2e52da913da1..b8fa7a99091809443a3ba0aea008e089342c714a 100644
+index 519b36b9f..b8fa7a990 100644
 --- a/ggml/src/ggml-cuda/fattn-vec.cuh
 +++ b/ggml/src/ggml-cuda/fattn-vec.cuh
 @@ -84,17 +84,23 @@ static __global__ void flash_attn_ext_vec(
@@ -27944,7 +27964,7 @@ index 519b36b9ff495fd1bc1bc870f59d2e52da913da1..b8fa7a99091809443a3ba0aea008e089
  EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_BF16)
 +EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_F8_E4M3)
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index ae217fbd9df1a624e9966d81dcc99afbbd97fce1..9f11136828ad8f1936160874883ffd246976bc24 100644
+index ae217fbd9..9f1113682 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -182,7 +182,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
@@ -28196,7 +28216,7 @@ index ae217fbd9df1a624e9966d81dcc99afbbd97fce1..9f11136828ad8f1936160874883ffd24
 +
 +} // extern "C"
 diff --git a/ggml/src/ggml-cuda/getrows.cu b/ggml/src/ggml-cuda/getrows.cu
-index 6b36b8fbc18c8f257b1b1c208951fa1c38e985ca..5e9f2e8fa6c68145828d86899b7132e930adf59a 100644
+index 6b36b8fbc..5e9f2e8fa 100644
 --- a/ggml/src/ggml-cuda/getrows.cu
 +++ b/ggml/src/ggml-cuda/getrows.cu
 @@ -316,6 +316,10 @@ static void ggml_cuda_get_rows_switch_src0_type(
@@ -28222,7 +28242,7 @@ index 6b36b8fbc18c8f257b1b1c208951fa1c38e985ca..5e9f2e8fa6c68145828d86899b7132e9
              GGML_ABORT("%s: unsupported dst type: %s\n", __func__, ggml_type_name(dst_type));
              break;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index d104660073ed4e048449cb099e80b044763a7277..9a6267b6ecdf8517b233fb1aae9b932907cc6bb3 100644
+index d10466007..9a6267b6e 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -6,6 +6,8 @@
@@ -28457,7 +28477,7 @@ index d104660073ed4e048449cb099e80b044763a7277..9a6267b6ecdf8517b233fb1aae9b9329
  
      return get_op_batch_size(op) >= dev_ctx->op_offload_min_batch_size;
 diff --git a/ggml/src/ggml-cuda/mmf.cu b/ggml/src/ggml-cuda/mmf.cu
-index 646a5899c803bd337f0e5c05d239af02898da865..ddf231ed2e56bf0e194528089092c8bf8027f9f0 100644
+index 646a5899c..ddf231ed2 100644
 --- a/ggml/src/ggml-cuda/mmf.cu
 +++ b/ggml/src/ggml-cuda/mmf.cu
 @@ -51,11 +51,17 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
@@ -28534,7 +28554,7 @@ index 646a5899c803bd337f0e5c05d239af02898da865..ddf231ed2e56bf0e194528089092c8bf
      if (src0_ne[0] % (warp_size * (4/ts)) != 0) {
          return false;
 diff --git a/ggml/src/ggml-cuda/mmf.cuh b/ggml/src/ggml-cuda/mmf.cuh
-index d55cc1ec7b52bca49883d0f44230408a3d11c8b0..360abbf82d6623ce78ea89f5374cd3382ab3c826 100644
+index d55cc1ec7..360abbf82 100644
 --- a/ggml/src/ggml-cuda/mmf.cuh
 +++ b/ggml/src/ggml-cuda/mmf.cuh
 @@ -33,12 +33,32 @@ static constexpr __device__ int mmf_get_padding() {
@@ -28733,7 +28753,7 @@ index d55cc1ec7b52bca49883d0f44230408a3d11c8b0..360abbf82d6623ce78ea89f5374cd338
              (x, y, ids, dst, ncols_x, cols_per_block, nchannels_dst, stride_row, stride_col_y, stride_col_dst,
               stride_col_id, stride_row_id, channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
 diff --git a/ggml/src/ggml-cuda/mmq-config-blackwell.cuh b/ggml/src/ggml-cuda/mmq-config-blackwell.cuh
-index 9fbe32b6972b706baee8e9218dcf1570419d9f20..14271bb4251e970a6a82a43df8b0bc3e6515715a 100644
+index 9fbe32b69..14271bb42 100644
 --- a/ggml/src/ggml-cuda/mmq-config-blackwell.cuh
 +++ b/ggml/src/ggml-cuda/mmq-config-blackwell.cuh
 @@ -1,37 +1,50 @@
@@ -28820,7 +28840,7 @@ index 9fbe32b6972b706baee8e9218dcf1570419d9f20..14271bb4251e970a6a82a43df8b0bc3e
      return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
  }
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index 7fb4401489c92dc3f8d074398f0c7d311d98b406..aedb9325b92aad32f6a9a4f3b8b95199053df60d 100644
+index 7fb440148..aedb9325b 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
 @@ -82,6 +82,83 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
@@ -28959,7 +28979,7 @@ index 7fb4401489c92dc3f8d074398f0c7d311d98b406..aedb9325b92aad32f6a9a4f3b8b95199
 +    return ggml_cuda_should_use_mmq(type, cc, n_tokens, n_experts);
 +}
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
-index b4a747720f77aab39bd12b059773ea9aabd0f09b..4c086470eb084bb3aee53080a1c8ac589f5aa784 100644
+index b4a747720..4c086470e 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh
 +++ b/ggml/src/ggml-cuda/mmq.cuh
 @@ -100,6 +100,39 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
@@ -29926,7 +29946,7 @@ index b4a747720f77aab39bd12b059773ea9aabd0f09b..4c086470eb084bb3aee53080a1c8ac58
 +
 +bool ggml_cuda_mul_mat_id_should_use_few_row(enum ggml_type type, int cc, int64_t n_tokens, int64_t n_experts);
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index bd5c5d421a4c9acef77dff6070c5463b1a319b01..f6c4636eedc5a82a5f6a2505da7268ff9f7ac605 100644
+index bd5c5d421..f6c4636ee 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
 @@ -4,7 +4,18 @@
@@ -30308,7 +30328,7 @@ index bd5c5d421a4c9acef77dff6070c5463b1a319b01..f6c4636eedc5a82a5f6a2505da7268ff
 +    return true;
 +}
 diff --git a/ggml/src/ggml-cuda/mmvf.cuh b/ggml/src/ggml-cuda/mmvf.cuh
-index a50f7c02180132079f81baa5a63d886b795f52c1..ba9ab4d1f33255bdac36c925ffbef1e63f1ef2ca 100644
+index a50f7c021..ba9ab4d1f 100644
 --- a/ggml/src/ggml-cuda/mmvf.cuh
 +++ b/ggml/src/ggml-cuda/mmvf.cuh
 @@ -12,3 +12,5 @@ void ggml_cuda_op_mul_mat_vec_f(
@@ -30318,7 +30338,7 @@ index a50f7c02180132079f81baa5a63d886b795f52c1..ba9ab4d1f33255bdac36c925ffbef1e6
 +
 +bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, const ggml_tensor * src0, const ggml_tensor * src1, int64_t ne11);
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 2be2f249108516015bc0288a738bbcf40fa97988..bac0d50ed5691e4c31a782305105430e2967882a 100644
+index 2be2f2491..bac0d50ed 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -545,7 +545,7 @@ template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false,
@@ -30469,7 +30489,7 @@ index 2be2f249108516015bc0288a738bbcf40fa97988..bac0d50ed5691e4c31a782305105430e
                   sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
                   dims.first, dims.second, 0, ids_stride, stream);
 diff --git a/ggml/src/ggml-cuda/rope.cu b/ggml/src/ggml-cuda/rope.cu
-index e546fb6553ce9495cc2aed3a77f583423b320d89..0d8c983a72e5a83facab82d4315a17683198d70e 100644
+index e546fb655..0d8c983a7 100644
 --- a/ggml/src/ggml-cuda/rope.cu
 +++ b/ggml/src/ggml-cuda/rope.cu
 @@ -92,6 +92,12 @@ static __global__ void rope_norm(const T *            x,
@@ -30538,7 +30558,7 @@ index e546fb6553ce9495cc2aed3a77f583423b320d89..0d8c983a72e5a83facab82d4315a1768
          GGML_ABORT("fatal error");
      }
 diff --git a/ggml/src/ggml-cuda/set-rows.cu b/ggml/src/ggml-cuda/set-rows.cu
-index 4659970651e59538842d72cfb4d30815c1fd7f25..736aa97cc58768162da4a1f91bcc1c53c99554c8 100644
+index 465997065..736aa97cc 100644
 --- a/ggml/src/ggml-cuda/set-rows.cu
 +++ b/ggml/src/ggml-cuda/set-rows.cu
 @@ -257,6 +257,16 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
@@ -30607,7 +30627,7 @@ index 4659970651e59538842d72cfb4d30815c1fd7f25..736aa97cc58768162da4a1f91bcc1c53
      if (src0->type == GGML_TYPE_F32) {
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-bf16-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-bf16-f8_e4m3.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..ae9672a9e56770c03f2fae1d822d9997144eb9b0
+index 000000000..ae9672a9e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-bf16-f8_e4m3.cu
 @@ -0,0 +1,7 @@
@@ -30620,7 +30640,7 @@ index 0000000000000000000000000000000000000000..ae9672a9e56770c03f2fae1d822d9997
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f16-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f16-f8_e4m3.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..2afaefa838bdc1cd4d7f350d36675dd1ce7e6519
+index 000000000..2afaefa83
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f16-f8_e4m3.cu
 @@ -0,0 +1,7 @@
@@ -30633,7 +30653,7 @@ index 0000000000000000000000000000000000000000..2afaefa838bdc1cd4d7f350d36675dd1
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_F16, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-bf16.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-bf16.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..9dfb9c45e7a9e010145c45c1dacf31dbcf71fb94
+index 000000000..9dfb9c45e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-bf16.cu
 @@ -0,0 +1,7 @@
@@ -30646,7 +30666,7 @@ index 0000000000000000000000000000000000000000..9dfb9c45e7a9e010145c45c1dacf31db
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_F8_E4M3, GGML_TYPE_BF16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-f16.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-f16.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..9e7570d36fee3ebb739fdcab4f11f0b581558338
+index 000000000..9e7570d36
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-f16.cu
 @@ -0,0 +1,7 @@
@@ -30659,7 +30679,7 @@ index 0000000000000000000000000000000000000000..9e7570d36fee3ebb739fdcab4f11f0b5
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_F8_E4M3, GGML_TYPE_F16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-f8_e4m3.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..6c380e54c8d8fc3d4761991a520455b2c6a948cc
+index 000000000..6c380e54c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-f8_e4m3.cu
 @@ -0,0 +1,7 @@
@@ -30672,7 +30692,7 @@ index 0000000000000000000000000000000000000000..6c380e54c8d8fc3d4761991a520455b2
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-q4_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-q4_0.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..fe22bb964257c5688bd7014176867097bdafd78e
+index 000000000..fe22bb964
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-q4_0.cu
 @@ -0,0 +1,7 @@
@@ -30685,7 +30705,7 @@ index 0000000000000000000000000000000000000000..fe22bb964257c5688bd7014176867097
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_F8_E4M3, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-q4_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-q4_1.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..317273afc206ed956228598ff077561919f73437
+index 000000000..317273afc
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-q4_1.cu
 @@ -0,0 +1,7 @@
@@ -30698,7 +30718,7 @@ index 0000000000000000000000000000000000000000..317273afc206ed956228598ff0775619
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_F8_E4M3, GGML_TYPE_Q4_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-q5_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-q5_0.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..e05b1ee381ab690aba53ba1997d89019a9933b91
+index 000000000..e05b1ee38
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-q5_0.cu
 @@ -0,0 +1,7 @@
@@ -30711,7 +30731,7 @@ index 0000000000000000000000000000000000000000..e05b1ee381ab690aba53ba1997d89019
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_F8_E4M3, GGML_TYPE_Q5_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-q5_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-q5_1.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..6cc6386873cce9396ca8f0cbdbe5dc9250bff586
+index 000000000..6cc638687
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-q5_1.cu
 @@ -0,0 +1,7 @@
@@ -30724,7 +30744,7 @@ index 0000000000000000000000000000000000000000..6cc6386873cce9396ca8f0cbdbe5dc92
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_F8_E4M3, GGML_TYPE_Q5_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-q8_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-q8_0.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..0a88e240b0ce0d938255a8f65ffc6aa2a417cbdb
+index 000000000..0a88e240b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f8_e4m3-q8_0.cu
 @@ -0,0 +1,7 @@
@@ -30737,7 +30757,7 @@ index 0000000000000000000000000000000000000000..0a88e240b0ce0d938255a8f65ffc6aa2
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_F8_E4M3, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q4_0-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q4_0-f8_e4m3.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..44b4d4fc9dc99be1af53d7108d6c0a08e3b1e29c
+index 000000000..44b4d4fc9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q4_0-f8_e4m3.cu
 @@ -0,0 +1,7 @@
@@ -30750,7 +30770,7 @@ index 0000000000000000000000000000000000000000..44b4d4fc9dc99be1af53d7108d6c0a08
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_Q4_0, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q4_1-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q4_1-f8_e4m3.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..f16490953e448fa24da717817972083d8d840663
+index 000000000..f16490953
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q4_1-f8_e4m3.cu
 @@ -0,0 +1,7 @@
@@ -30763,7 +30783,7 @@ index 0000000000000000000000000000000000000000..f16490953e448fa24da717817972083d
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_Q4_1, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q5_0-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q5_0-f8_e4m3.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..6dab7b408a6879285a9bae672970af903628396d
+index 000000000..6dab7b408
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q5_0-f8_e4m3.cu
 @@ -0,0 +1,7 @@
@@ -30776,7 +30796,7 @@ index 0000000000000000000000000000000000000000..6dab7b408a6879285a9bae672970af90
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_Q5_0, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q5_1-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q5_1-f8_e4m3.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..2cdaa289f39c355b41b5d35b3eaa0612eabdb004
+index 000000000..2cdaa289f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q5_1-f8_e4m3.cu
 @@ -0,0 +1,7 @@
@@ -30789,7 +30809,7 @@ index 0000000000000000000000000000000000000000..2cdaa289f39c355b41b5d35b3eaa0612
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_Q5_1, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-f8_e4m3.cu b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-f8_e4m3.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..2556c8c82a3a902b447a4230ab152f5aa9926ec1
+index 000000000..2556c8c82
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-f8_e4m3.cu
 @@ -0,0 +1,7 @@
@@ -30801,7 +30821,7 @@ index 0000000000000000000000000000000000000000..2556c8c82a3a902b447a4230ab152f5a
 +DECL_FATTN_VEC_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_F8_E4M3);
 +DECL_FATTN_VEC_CASE(256, GGML_TYPE_Q8_0, GGML_TYPE_F8_E4M3);
 diff --git a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py b/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
-index d7cd271675e07d23ae5acd278e8c57f781bf23e7..509351d6d5857a593a69509ce75b63ef92955be3 100755
+index d7cd27167..509351d6d 100755
 --- a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
 +++ b/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
 @@ -8,7 +8,7 @@ HEAD_SIZES_KQ = [40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576]
@@ -30814,7 +30834,7 @@ index d7cd271675e07d23ae5acd278e8c57f781bf23e7..509351d6d5857a593a69509ce75b63ef
  SOURCE_FATTN_TILE = """// This file has been autogenerated by generate_cu_files.py, do not edit manually.
  
 diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
-index c7a0c831788df8547ffd86c8a68e6d53aff61130..ff9fa32b93faf6ee4b7e3d30d800c1970e055507 100644
+index c7a0c8317..ff9fa32b9 100644
 --- a/ggml/src/ggml-cuda/top-k.cu
 +++ b/ggml/src/ggml-cuda/top-k.cu
 @@ -48,9 +48,16 @@ static int next_power_of_2(int x) {
@@ -30929,7 +30949,7 @@ index c7a0c831788df8547ffd86c8a68e6d53aff61130..ff9fa32b93faf6ee4b7e3d30d800c197
      const size_t shared_mem     = ncols_pad * sizeof(int);
      const size_t max_shared_mem = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
 diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
-index 1ebc50a763f16db909de37090da38cc8c0fdde94..2c62964898194f9403e9a0f5686b76822317a2e1 100644
+index 1ebc50a76..2c6296489 100644
 --- a/ggml/src/ggml-quants.c
 +++ b/ggml/src/ggml-quants.c
 @@ -5406,6 +5406,31 @@ static bool validate_e_e8m0(uint8_t e, size_t i) {
@@ -30984,7 +31004,7 @@ index 1ebc50a763f16db909de37090da38cc8c0fdde94..2c62964898194f9403e9a0f5686b7682
              {
                  int nans = 0;
 diff --git a/ggml/src/ggml-quants.h b/ggml/src/ggml-quants.h
-index 75188f1af180e3592f3c94bc4077989fb817c359..97d69eb2aa81cb1197dcd047a1aea6dfb706e4fb 100644
+index 75188f1af..97d69eb2a 100644
 --- a/ggml/src/ggml-quants.h
 +++ b/ggml/src/ggml-quants.h
 @@ -105,6 +105,10 @@ GGML_API size_t quantize_q8_0(const float * GGML_RESTRICT src, void * GGML_RESTR
@@ -30999,7 +31019,7 @@ index 75188f1af180e3592f3c94bc4077989fb817c359..97d69eb2aa81cb1197dcd047a1aea6df
  GGML_API void iq2xs_free_impl(enum ggml_type type);
  GGML_API void iq3xs_init_impl(int grid_size);
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 2d5fdb7c103d100fbabfbf5e2e3b4641f4a1418a..e280a83b0c77a8464acf515c27404baeb77691e1 100644
+index 2d5fdb7c1..e280a83b0 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -6,6 +6,7 @@
@@ -32143,7 +32163,7 @@ index 2d5fdb7c103d100fbabfbf5e2e3b4641f4a1418a..e280a83b0c77a8464acf515c27404bae
 +    }
 +}
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 3cc27717ece85613b074648afde2994bd5cfb2f4..a86f16fcca7c52905a72296afc7796e5776ef659 100644
+index 3cc27717e..a86f16fcc 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,6 +1,10 @@
@@ -32607,7 +32627,7 @@ index 3cc27717ece85613b074648afde2994bd5cfb2f4..a86f16fcca7c52905a72296afc7796e5
  }
  
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index b592de18c79470243ece446cb7db1ca00b0b803b..b69a1c71d9a0de040b94be2e4f39f776b7426c71 100644
+index b592de18c..b69a1c71d 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
 @@ -20,6 +20,10 @@ struct llama_cparams {
@@ -32622,7 +32642,7 @@ index b592de18c79470243ece446cb7db1ca00b0b803b..b69a1c71d9a0de040b94be2e4f39f776
      float rope_freq_base;
      float rope_freq_scale;
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index 92a759b7a0ae0b7f6b9dc9f08230f6008ae13207..b6426c8fd38e22e8e942e9852465bfbf1bc487f7 100644
+index 92a759b7a..b6426c8fd 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
 @@ -132,3 +132,7 @@ LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_mode
@@ -32634,7 +32654,7 @@ index 92a759b7a0ae0b7f6b9dc9f08230f6008ae13207..b6426c8fd38e22e8e942e9852465bfbf
 +LLAMA_API bool llama_model_alias_embeddings(struct llama_model * model_dft, const struct llama_model * model_tgt);
 +
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 6b7eec14fafed1c96656e527d6a1169e3ae97748..57a73354da59193f1dac3eb2bc1ef5beaf07722b 100644
+index 6b7eec14f..57a73354d 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -1,4 +1,8 @@
@@ -33951,7 +33971,7 @@ index 6b7eec14fafed1c96656e527d6a1169e3ae97748..57a73354da59193f1dac3eb2bc1ef5be
  
  ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index dddfdac7b51e8e0e958a6cc6ef798b3adaf3f115..ba13dbbb14d9aca17786564f78561d68e2c8442a 100644
+index dddfdac7b..ba13dbbb1 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -276,9 +276,11 @@ public:
@@ -34035,7 +34055,7 @@ index dddfdac7b51e8e0e958a6cc6ef798b3adaf3f115..ba13dbbb14d9aca17786564f78561d68
      llm_graph_input_rs * build_rs_inp() const;
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index f22054c3d6a71e4ec3f609194128e808a3b88e5e..bb8d92e7ff31194829eda80e3f1bb7d47b64983f 100644
+index f22054c3d..bb8d92e7f 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -180,7 +180,7 @@ llama_kv_cache::llama_kv_cache(
@@ -34127,7 +34147,7 @@ index f22054c3d6a71e4ec3f609194128e808a3b88e5e..bb8d92e7ff31194829eda80e3f1bb7d4
          tmp = ggml_cpy(ctx, tmp, cur);
      } else {
 diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
-index 93b468784a336bdba7fb05033ee0b52a86a15780..4052b74588c1f140c419c7fecfee6ec31fa8188b 100644
+index 93b468784..4052b7458 100644
 --- a/src/llama-memory-hybrid-idx.cpp
 +++ b/src/llama-memory-hybrid-idx.cpp
 @@ -50,6 +50,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
@@ -34301,7 +34321,7 @@ index 93b468784a336bdba7fb05033ee0b52a86a15780..4052b74588c1f140c419c7fecfee6ec3
      std::fill(dst_blk_pos, dst_blk_pos + 4*n_blocks*n_ns, 0);
  
 diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
-index 4d183cbc9c453bc742305712cf47b2344e7dfe59..47222c6b81b300fac685581d5f99c76f278e881b 100644
+index 4d183cbc9..47222c6b8 100644
 --- a/src/llama-mmap.cpp
 +++ b/src/llama-mmap.cpp
 @@ -34,6 +34,7 @@
@@ -34476,7 +34496,7 @@ index 4d183cbc9c453bc742305712cf47b2344e7dfe59..47222c6b81b300fac685581d5f99c76f
          GGML_ASSERT(addr == NULL && size == 0);
          addr = ptr;
 diff --git a/src/llama-mmap.h b/src/llama-mmap.h
-index cc28c8a73fa5ca4b861d28b2ef5fe858389f0765..bfd4d52c316cfa725869ef418c8697fb5365d5e9 100644
+index cc28c8a73..bfd4d52c3 100644
 --- a/src/llama-mmap.h
 +++ b/src/llama-mmap.h
 @@ -36,6 +36,7 @@ struct llama_file {
@@ -34496,7 +34516,7 @@ index cc28c8a73fa5ca4b861d28b2ef5fe858389f0765..bfd4d52c316cfa725869ef418c8697fb
      void unmap_fragment(size_t first, size_t last);
  
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 1ba21fa0d2e6ee3a4f80a00ccd734e66b0fdb794..eae8a466430bd1bd7f03b4c3be13fcaba4fede53 100644
+index 1ba21fa0d..eae8a4664 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -13,6 +13,19 @@
@@ -34852,7 +34872,7 @@ index 1ba21fa0d2e6ee3a4f80a00ccd734e66b0fdb794..eae8a466430bd1bd7f03b4c3be13fcab
  
                          ++buffer_idx;
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 38d71f902571ef693aa9620786cf050ad18c2639..e9f5a6f0267ed85cc9fe4ee40f99bf4167452750 100644
+index 38d71f902..e9f5a6f02 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -1135,7 +1135,11 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
@@ -35054,7 +35074,7 @@ index 38d71f902571ef693aa9620786cf050ad18c2639..e9f5a6f0267ed85cc9fe4ee40f99bf41
 +}
 +
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 2e4885a5377103614ce853197f5780000603a1cc..886fa0afd1d5384489330a99d2b3c9abe6cc0b04 100644
+index 2e4885a53..886fa0afd 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -750,6 +750,7 @@ struct llama_model {
@@ -35073,7 +35093,7 @@ index 2e4885a5377103614ce853197f5780000603a1cc..886fa0afd1d5384489330a99d2b3c9ab
 +LLAMA_API const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
 +LLAMA_API bool llama_internal_get_tensor_file_span(const llama_model * model, const char * tensor_name, char * out_path, size_t out_path_cap, uint64_t * out_offset, uint64_t * out_nbytes);
 diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
-index 34a7988262ea4cb1d93a44e7c9cbdc464081dd42..59d03a9a71e325997c3998d534bd442638779949 100644
+index 34a798826..59d03a9a7 100644
 --- a/src/llama-sampler.cpp
 +++ b/src/llama-sampler.cpp
 @@ -1086,6 +1086,17 @@ static void llama_sampler_greedy_backend_apply(
@@ -35111,7 +35131,7 @@ index 34a7988262ea4cb1d93a44e7c9cbdc464081dd42..59d03a9a71e325997c3998d534bd4426
          struct ggml_tensor * candidates_rows = ggml_reshape_2d(ctx, data->candidates, 1, data->candidates->ne[0]);
          data->candidates = ggml_get_rows(ctx, candidates_rows, top_k);
 diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
-index ad66126477369412c0b77d13044be9fa909f906c..67c43b130dbbbcfab10c10e4754137a5b674f7de 100644
+index ad6612647..67c43b130 100644
 --- a/src/models/delta-net-base.cpp
 +++ b/src/models/delta-net-base.cpp
 @@ -471,6 +471,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
@@ -35199,7 +35219,7 @@ index ad66126477369412c0b77d13044be9fa909f906c..67c43b130dbbbcfab10c10e4754137a5
      ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
      if (n_seq_tokens > 1) {
 diff --git a/src/models/qwen3next.cpp b/src/models/qwen3next.cpp
-index b2b8809c7fdf4adfa88fde91e28ade9fe09a7dc6..7286c8550d88ad31173e9134524d1136e75dd6bb 100644
+index b2b8809c7..7286c8550 100644
 --- a/src/models/qwen3next.cpp
 +++ b/src/models/qwen3next.cpp
 @@ -168,7 +168,9 @@ llama_model_qwen3next::graph::graph(const llama_model & model, const llm_graph_p
@@ -35294,7 +35314,7 @@ index b2b8809c7fdf4adfa88fde91e28ade9fe09a7dc6..7286c8550d88ad31173e9134524d1136
              cb(cur, "ffn_out", il);
          } else {
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 2ed06ee9a57683a9150dfd6bf07d2f8cd7fe27d6..3f1654a73702828d2897519a8f78027a4eb6bf2e 100644
+index 2ed06ee9a..3f1654a73 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -5,6 +5,61 @@

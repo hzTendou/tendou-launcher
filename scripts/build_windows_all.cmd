@@ -93,7 +93,7 @@ copy /y "src\atlas\CMakeLists.txt"       "llama.cpp\examples\atlas-engine\CMakeL
 set "USE_NINJA=0"
 where ninja >nul 2>&1 && set "USE_NINJA=1"
 
-echo [3/6] Configuring CMake (GGML_CUDA=ON, GGML_OPENMP=ON, GGML_CUDA_FA_ALL_QUANTS=ON, GGML_NATIVE=ON, sm_%TENDOU_CUDA_ARCHS%)...
+echo [3/6] Configuring CMake (GGML_CUDA=ON, GGML_OPENMP=OFF [native ggml_threadpool], GGML_CUDA_FA_ALL_QUANTS=ON, GGML_NATIVE=ON, sm_%TENDOU_CUDA_ARCHS%)...
 if "%USE_NINJA%"=="1" (
     set "BUILD_DIR=llama.cpp\build-win"
     set "BIN_OUT=llama.cpp\build-win\bin"
@@ -103,7 +103,7 @@ if "%USE_NINJA%"=="1" (
         -DGGML_CUDA=ON ^
         -DGGML_CUDA_FA_ALL_QUANTS=ON ^
         -DGGML_CUDA_COMPRESSION_MODE=size ^
-        -DGGML_OPENMP=ON ^
+        -DGGML_OPENMP=OFF ^
         -DGGML_NATIVE=ON ^
         -DGGML_AVX512=ON ^
         -DGGML_AVX512_VNNI=ON ^
@@ -124,7 +124,7 @@ if "%USE_NINJA%"=="1" (
         -DGGML_CUDA=ON ^
         -DGGML_CUDA_FA_ALL_QUANTS=ON ^
         -DGGML_CUDA_COMPRESSION_MODE=size ^
-        -DGGML_OPENMP=ON ^
+        -DGGML_OPENMP=OFF ^
         -DGGML_NATIVE=ON ^
         -DGGML_AVX512=ON ^
         -DGGML_AVX512_VNNI=ON ^

@@ -301,3 +301,81 @@ def test_sanitize_settings_clears_cross_model_physical_map():
     assert cleaned["mtp_path"] is None
     assert cleaned["mtp_aexp_path"] is None
 
+
+def test_scan_local_models_windows_shared_drive_hub(tmp_path, monkeypatch):
+    import os
+    import struct
+    from src.atlas import autotune as at
+
+    drive_root = tmp_path / "drive"
+    repo_root = drive_root / "WebProjects" / "tendou-launcher"
+    (repo_root / "models").mkdir(parents=True)
+    shared_hub = drive_root / "huggingface" / "hub" / "models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF" / "snapshots" / "snap1"
+    shared_hub.mkdir(parents=True)
+    gguf_shared = shared_hub / "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"
+    gguf_shared.write_bytes(struct.pack("<4sIQQ", b"GGUF", 3, 753, 0))
+
+    hf_cache_dir = tmp_path / "custom_hf_hub" / "models--custom--35b" / "snapshots" / "snap2"
+    hf_cache_dir.mkdir(parents=True)
+    gguf_env = hf_cache_dir / "Custom-35B-Q4_0.gguf"
+    gguf_env.write_bytes(struct.pack("<4sIQQ", b"GGUF", 3, 500, 0))
+
+    class FakeWinPath(type(Path())):
+        @property
+        def anchor(self):
+            if str(self) == str(repo_root):
+                return str(drive_root) + os.sep
+            return super().anchor
+
+    monkeypatch.setattr(at, "os", os)
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "custom_hf_hub"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "empty_user"))
+    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path / "empty_user"))
+
+    hw = HardwareProfile(
+        has_gpu=True, gpu_name="RTX 5060", vram_total_mb=8151.0, vram_free_mb=7100.0,
+        cpu_cores_physical=8, cpu_cores_logical=16, has_avx512_vnni=True,
+        has_avx512_vbmi=True, has_avx2=True, ram_total_gb=16.0, ram_avail_gb=8.0,
+        is_windows=True, directstorage_supported=True,
+    )
+
+    # Verify HF_HUB_CACHE discovery directly and <root.anchor>/huggingface/hub via FakeWinPath
+    found_env = at.scan_local_models(base_dir=repo_root, hw=hw)
+    assert any(m["filename"] == "Custom-35B-Q4_0.gguf" for m in found_env)
+
+    class AnchorPatchedPath(type(Path())):
+        @property
+        def anchor(self):
+            if str(self) == str(repo_root):
+                return str(drive_root) + os.sep
+            return super().anchor
+
+        @classmethod
+        def home(cls):
+            return tmp_path / "empty_user"
+
+    monkeypatch.setattr(at, "Path", AnchorPatchedPath)
+    found_anchor = at.scan_local_models(base_dir=repo_root, hw=hw)
+    assert any(m["filename"] == "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf" for m in found_anchor)
+
+
+def test_resolve_model_preset_35b_via_hf_hub_cache(tmp_path, monkeypatch):
+    import struct
+    from src.atlas.server import resolve_model_preset
+
+    snap_dir = tmp_path / "hf_hub" / "models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF" / "snapshots" / "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d"
+    snap_dir.mkdir(parents=True)
+    gguf_file = snap_dir / "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"
+    gguf_file.write_bytes(struct.pack("<4sIQQ", b"GGUF", 3, 1, 0))
+
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hf_hub"))
+    monkeypatch.delenv("HF_HOME", raising=False)
+
+    resolved = resolve_model_preset("35b")
+    assert resolved is not None
+    assert Path(resolved[0]) == gguf_file
+    assert resolved[1] == "qwen3.6-35b"
+
+

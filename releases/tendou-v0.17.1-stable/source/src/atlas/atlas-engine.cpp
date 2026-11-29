@@ -2834,10 +2834,13 @@ Runtime::Runtime(const Config & c) :
     }
     const bool need_page_prefetcher =
         cfg.page_prefetch &&
+        cfg.aexp_path.empty() &&
         (cfg.simulate_placement || !cfg.trace_output_path.empty() || cfg.enable_odmoe || cfg.enable_tutti);
     if (need_page_prefetcher) {
         page_prefetcher = new PagePrefetcher(&memory_manager);
         std::printf("[ATLAS] PagePrefetcher: ENABLED (batched PrefetchVirtualMemory mode)\n");
+    } else if (!cfg.aexp_path.empty()) {
+        std::printf("[ATLAS] PagePrefetcher: DISABLED (direct .aexp arena active)\n");
     } else {
         std::printf("[ATLAS] PagePrefetcher: DISABLED (lazy/residency-only mode)\n");
     }
@@ -6304,7 +6307,7 @@ int main(int argc, char ** argv) {
                 // Reserve compute/cuBLAS workspace & graph activation headroom so post-draft CUDA ops never OOM.
                 const bool has_gpu_mtp_draft = (use_embedded_mtp || cfg.mtp_mode == "vram" || cfg.mtp_mode == "hybrid");
 #if defined(_WIN32)
-                const size_t vram_guard = (has_gpu_mtp_draft ? 768ULL : 512ULL) * 1024ULL * 1024ULL;
+                const size_t vram_guard = (has_gpu_mtp_draft ? 576ULL : 384ULL) * 1024ULL * 1024ULL;
 #else
                 const size_t vram_guard = (has_gpu_mtp_draft ? 640ULL : 384ULL) * 1024ULL * 1024ULL;
 #endif
