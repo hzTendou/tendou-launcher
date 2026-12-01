@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -56,6 +57,15 @@ public:
     static constexpr int MAX_EXPERTS = 512;
     static constexpr size_t kAlign4K = 4096ULL;
     static constexpr int kWorkers    = 8;
+
+    struct PrefetchStats {
+        uint64_t submitted        = 0;
+        uint64_t skipped_resident = 0;
+        uint64_t skipped_inflight = 0;
+        uint64_t hits_used        = 0;
+        uint64_t wasted_evicted   = 0;
+        uint64_t dedup_waits      = 0;
+    };
 
     static bool is_valid_ggml_type(uint16_t t) noexcept {
         if (t >= 44U) return false; // GGML_TYPE_COUNT = 44
@@ -546,6 +556,13 @@ public:
         hits_.store(0, std::memory_order_relaxed);
         misses_.store(0, std::memory_order_relaxed);
         bytes_read_.store(0, std::memory_order_relaxed);
+        pf_submitted_.store(0, std::memory_order_relaxed);
+        pf_skipped_resident_.store(0, std::memory_order_relaxed);
+        pf_skipped_inflight_.store(0, std::memory_order_relaxed);
+        pf_hits_used_.store(0, std::memory_order_relaxed);
+        pf_wasted_evicted_.store(0, std::memory_order_relaxed);
+        pf_dedup_waits_.store(0, std::memory_order_relaxed);
+        pf_pilot_calls_.store(0, std::memory_order_relaxed);
 
         // Start persistent parallel I/O worker pool
         stop_workers_.store(false, std::memory_order_release);
@@ -655,6 +672,182 @@ public:
                layer >= layer_offset_ && layer < layer_offset_ + n_layers_;
     }
 
+    size_t protected_capacity() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!active_.load(std::memory_order_acquire)) return 0;
+        return size_t(pools_[0].prot_cap) + (dual_pool_ ? size_t(pools_[1].prot_cap) : 0);
+    }
+
+    // Phase 1 Hydration: load top warm experts directly into Protected (tier=1) SLRU slots at startup.
+    // Bounded by min(max_budget_slots, 60% of total protected capacity) and max_time_ms wall-clock budget.
+    size_t hydrate_from_atlas(const std::vector<std::pair<int, int>> & ranked_experts,
+                              size_t max_budget_slots = 0,
+                              double max_time_ms = 2500.0) {
+        if (!active_.load(std::memory_order_acquire) || stop_workers_.load(std::memory_order_acquire)) return 0;
+        if (ranked_experts.empty() || max_time_ms <= 0.0) return 0;
+
+        size_t total_prot_cap = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            total_prot_cap = size_t(pools_[0].prot_cap) + (dual_pool_ ? size_t(pools_[1].prot_cap) : 0);
+        }
+        size_t budget = (total_prot_cap * 60ULL) / 100ULL;
+        if (max_budget_slots > 0) {
+            budget = std::min(budget, max_budget_slots);
+        }
+        if (budget == 0) return 0;
+
+        const auto t_start = std::chrono::steady_clock::now();
+        size_t loaded_count = 0;
+        size_t idx = 0;
+        while (idx < ranked_experts.size() && loaded_count < budget) {
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_start).count();
+            if (elapsed_ms >= max_time_ms) break;
+
+            std::vector<Job> wave;
+            wave.reserve(size_t(kWorkers * 2));
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (!active_.load(std::memory_order_acquire) || stop_workers_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                const size_t wave_cap = std::min<size_t>(size_t(kWorkers * 2), budget - loaded_count);
+                size_t pending_prot[2] = {0, 0};
+                while (idx < ranked_experts.size() && wave.size() < wave_cap) {
+                    const int layer  = ranked_experts[idx].first;
+                    const int expert = ranked_experts[idx].second;
+                    ++idx;
+                    const int loc_l = layer - layer_offset_;
+                    if (loc_l < 0 || loc_l >= n_layers_ || expert < 0 || expert >= n_experts_) continue;
+                    if (lut_[loc_l][expert].load(std::memory_order_relaxed) >= 0) continue;
+
+                    const AexpEntry & ent = entries_[size_t(loc_l) * size_t(n_experts_) + size_t(expert)];
+                    const int p_idx = pool_index_for_entry(ent);
+                    const PoolClass & pc = pools_[p_idx];
+                    if (int(pc.prot_queue.size() + pending_prot[p_idx]) >= pc.prot_cap) {
+                        continue;
+                    }
+                    const int slot = reserve_slot_for_load_locked(layer, loc_l, expert, false);
+                    if (slot < 0) continue;
+                    slots_[size_t(slot)].prefetched_unconsumed.store(0, std::memory_order_relaxed);
+                    ++pending_prot[p_idx];
+                    Job j{slot, layer, loc_l, expert, true};
+                    if (!workers_.empty()) {
+                        if (push_job_locked(j)) {
+                            wave.push_back(j);
+                        } else {
+                            evict_specific_slot_locked(slot);
+                            --pending_prot[p_idx];
+                            break;
+                        }
+                    } else {
+                        wave.push_back(j);
+                    }
+                }
+            }
+            if (wave.empty()) continue;
+
+            if (!workers_.empty()) {
+                const int wake_n = std::min<int>(int(wave.size()), kWorkers);
+                for (int w = 0; w < wake_n; ++w) {
+                    job_cv_.notify_one();
+                }
+                std::unique_lock<std::mutex> lk(mtx_);
+                ready_cv_.wait(lk, [this, &wave]() {
+                    if (stop_workers_.load(std::memory_order_acquire)) return true;
+                    for (const Job & j : wave) {
+                        if (lut_[j.loc_l][j.expert].load(std::memory_order_relaxed) == j.slot &&
+                            slots_[size_t(j.slot)].state.load(std::memory_order_acquire) == 1) {
+                            return false;
+                        }
+                    }
+                    return true;
+                });
+                for (const Job & j : wave) {
+                    if (lut_[j.loc_l][j.expert].load(std::memory_order_relaxed) == j.slot &&
+                        slots_[size_t(j.slot)].state.load(std::memory_order_acquire) == 2) {
+                        ++loaded_count;
+                    }
+                }
+            } else {
+                for (const Job & j : wave) {
+                    const bool ok = load_slot_sync(j.slot, j.loc_l, j.expert, -1);
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    if (ok && lut_[j.loc_l][j.expert].load(std::memory_order_relaxed) == j.slot &&
+                        slots_[size_t(j.slot)].state.load(std::memory_order_relaxed) == 1) {
+                        promote_hydrated_slot_locked(j.slot, j.loc_l, j.expert);
+                        ++loaded_count;
+                    } else if (lut_[j.loc_l][j.expert].load(std::memory_order_relaxed) == j.slot) {
+                        evict_specific_slot_locked(j.slot);
+                    }
+                }
+            }
+        }
+        return loaded_count;
+    }
+
+    // Phase 2 PILOT-Next deduplicated non-blocking prefetch with SLRU pollution guard and auto-throttle.
+    bool prefetch_layer_experts_pilot(int layer, const int32_t * expert_ids, int n_ids, bool auto_throttle = true) {
+        if (!active_.load(std::memory_order_acquire) || !expert_ids || n_ids <= 0) return false;
+        const int loc_l = layer - layer_offset_;
+        if (loc_l < 0 || loc_l >= n_layers_) return false;
+
+        int eff_n = std::min(n_ids, std::max(1, n_slots_));
+        if (auto_throttle) {
+            const uint64_t call_idx = pf_pilot_calls_.fetch_add(1, std::memory_order_relaxed) + 1;
+            const uint64_t used   = pf_hits_used_.load(std::memory_order_relaxed);
+            const uint64_t wasted = pf_wasted_evicted_.load(std::memory_order_relaxed);
+            const uint64_t total  = used + wasted;
+            if (total >= 256ULL) {
+                const double hit_rate = double(used) / double(total);
+                if (hit_rate < 0.45 && (call_idx % 32ULL) != 0ULL) {
+                    eff_n = std::min(eff_n, 2);
+                }
+            }
+        }
+
+        int n_enqueued = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!active_.load(std::memory_order_acquire) || stop_workers_.load(std::memory_order_acquire)) {
+                return false;
+            }
+            for (int i = 0; i < eff_n; ++i) {
+                const int e = expert_ids[i];
+                if (e < 0 || e >= n_experts_) continue;
+                const int32_t existing = lut_[loc_l][e].load(std::memory_order_relaxed);
+                if (existing >= 0 && existing < n_slots_) {
+                    const uint8_t st = slots_[size_t(existing)].state.load(std::memory_order_acquire);
+                    if (st == 2) {
+                        pf_skipped_resident_.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (st == 1) {
+                        pf_skipped_inflight_.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                }
+                const int slot = reserve_slot_for_load_locked(layer, loc_l, e, /*prefetch_guard=*/true);
+                if (slot >= 0) {
+                    slots_[size_t(slot)].prefetched_unconsumed.store(1, std::memory_order_release);
+                    if (push_job_locked({slot, layer, loc_l, e, false})) {
+                        pf_submitted_.fetch_add(1, std::memory_order_relaxed);
+                        ++n_enqueued;
+                    } else {
+                        slots_[size_t(slot)].prefetched_unconsumed.store(0, std::memory_order_relaxed);
+                        evict_specific_slot_locked(slot);
+                    }
+                }
+            }
+        }
+        const int wake_n = std::min(n_enqueued, kWorkers);
+        for (int w = 0; w < wake_n; ++w) {
+            job_cv_.notify_one();
+        }
+        return n_enqueued > 0;
+    }
+
     // Async batch prefetch for all missing active experts of a layer
     void prefetch_layer_experts(int layer, const int32_t * expert_ids, int n_ids) {
         if (!active_.load(std::memory_order_acquire) || !expert_ids || n_ids <= 0) return;
@@ -679,11 +872,14 @@ public:
             const int e = expert_ids[i];
             if (e < 0 || e >= n_experts_) continue;
             if (lut_[loc_l][e].load(std::memory_order_relaxed) >= 0) continue;
-            const int slot = reserve_slot_for_load_locked(layer, loc_l, e);
+            const int slot = reserve_slot_for_load_locked(layer, loc_l, e, false);
             if (slot >= 0) {
-                if (push_job_locked({slot, layer, loc_l, e})) {
+                slots_[size_t(slot)].prefetched_unconsumed.store(1, std::memory_order_release);
+                if (push_job_locked({slot, layer, loc_l, e, false})) {
+                    pf_submitted_.fetch_add(1, std::memory_order_relaxed);
                     ++n_enqueued;
                 } else {
+                    slots_[size_t(slot)].prefetched_unconsumed.store(0, std::memory_order_relaxed);
                     evict_specific_slot_locked(slot);
                 }
             }
@@ -743,6 +939,36 @@ public:
         return true;
     }
 
+    // Pinned resident lease API: pins slot (pin_count > 0) before re-validating residency
+    // so concurrent SLRU workers cannot evict or overwrite the payload during async DMA.
+    // Returns slot (>= 0) on success; caller MUST invoke release_slot(slot) after DMA completes.
+    int acquire_resident_lease(int layer, int expert, const void * out_ptrs[3], size_t out_sizes[3]) {
+        if (!active_.load(std::memory_order_acquire) || shutting_down_.load(std::memory_order_acquire)) return -1;
+        const int loc_l = layer - layer_offset_;
+        if (loc_l < 0 || loc_l >= n_layers_ || expert < 0 || expert >= n_experts_) return -1;
+        const int32_t slot = lut_[loc_l][expert].load(std::memory_order_acquire);
+        if (slot < 0 || slot >= n_slots_) return -1;
+        SlotMeta & sm = slots_[size_t(slot)];
+        sm.pin_count.fetch_add(1, std::memory_order_acq_rel);
+        active_pins_total_.fetch_add(1, std::memory_order_acq_rel);
+        const bool valid = active_.load(std::memory_order_acquire) &&
+                           !shutting_down_.load(std::memory_order_acquire) &&
+                           lut_[loc_l][expert].load(std::memory_order_acquire) == slot &&
+                           sm.state.load(std::memory_order_acquire) == 2 &&
+                           sm.layer == layer &&
+                           sm.expert == expert;
+        if (!valid) {
+            release_slot(slot);
+            return -1;
+        }
+        const AexpEntry & ent = entries_[size_t(loc_l) * size_t(n_experts_) + size_t(expert)];
+        const uint8_t * base = slot_ptr(slot);
+        out_ptrs[0] = base + ent.gate_off; out_sizes[0] = size_t(ent.gate_len);
+        out_ptrs[1] = base + ent.up_off;   out_sizes[1] = size_t(ent.up_len);
+        out_ptrs[2] = base + ent.down_off; out_sizes[2] = size_t(ent.down_len);
+        return slot;
+    }
+
     bool get_layer_types_and_sizes(int layer, int32_t out_types[3], size_t out_sizes[3]) const noexcept {
         if (!active_.load(std::memory_order_acquire) || n_experts_ <= 0) return false;
         const int loc_l = layer - layer_offset_;
@@ -773,6 +999,16 @@ public:
     uint64_t hits()        const noexcept { return hits_.load(std::memory_order_relaxed); }
     uint64_t misses()      const noexcept { return misses_.load(std::memory_order_relaxed); }
     uint64_t bytes_read()  const noexcept { return bytes_read_.load(std::memory_order_relaxed); }
+    PrefetchStats get_prefetch_stats() const noexcept {
+        PrefetchStats s;
+        s.submitted        = pf_submitted_.load(std::memory_order_relaxed);
+        s.skipped_resident = pf_skipped_resident_.load(std::memory_order_relaxed);
+        s.skipped_inflight = pf_skipped_inflight_.load(std::memory_order_relaxed);
+        s.hits_used        = pf_hits_used_.load(std::memory_order_relaxed);
+        s.wasted_evicted   = pf_wasted_evicted_.load(std::memory_order_relaxed);
+        s.dedup_waits      = pf_dedup_waits_.load(std::memory_order_relaxed);
+        return s;
+    }
     uint64_t fingerprint() const noexcept { return fingerprint_; }
     size_t   alloc_bytes() const noexcept { return alloc_bytes_; }
     int      n_slots()      const noexcept { return n_slots_; }
@@ -818,6 +1054,7 @@ private:
         std::atomic<uint32_t> pin_count{0}; // active lease / inline-load pins (never evict while > 0)
         uint8_t               hit_count      = 0;
         std::atomic<uint8_t>  tier{0};      // 0=probationary, 1=protected
+        std::atomic<uint8_t>  prefetched_unconsumed{0}; // 1=loaded via prefetch, cleared on real acquire hit
         std::atomic<uint64_t> clock{0};
         std::atomic<uint64_t> last_hit_epoch{0};
 
@@ -828,6 +1065,7 @@ private:
               pin_count(other.pin_count.load(std::memory_order_relaxed)),
               hit_count(other.hit_count),
               tier(other.tier.load(std::memory_order_relaxed)),
+              prefetched_unconsumed(other.prefetched_unconsumed.load(std::memory_order_relaxed)),
               clock(other.clock.load(std::memory_order_relaxed)),
               last_hit_epoch(other.last_hit_epoch.load(std::memory_order_relaxed)) {}
         SlotMeta & operator=(SlotMeta && other) noexcept {
@@ -838,6 +1076,7 @@ private:
             pin_count.store(other.pin_count.load(std::memory_order_relaxed), std::memory_order_relaxed);
             hit_count      = other.hit_count;
             tier.store(other.tier.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            prefetched_unconsumed.store(other.prefetched_unconsumed.load(std::memory_order_relaxed), std::memory_order_relaxed);
             clock.store(other.clock.load(std::memory_order_relaxed), std::memory_order_relaxed);
             last_hit_epoch.store(other.last_hit_epoch.load(std::memory_order_relaxed), std::memory_order_relaxed);
             return *this;
@@ -845,10 +1084,11 @@ private:
     };
 
     struct Job {
-        int slot;
-        int layer;
-        int loc_l;
-        int expert;
+        int  slot;
+        int  layer;
+        int  loc_l;
+        int  expert;
+        bool hydrate_protected = false;
     };
 
     bool acquire_expert_internal(int kind, int layer, int expert, bool prefetch_only,
@@ -891,6 +1131,10 @@ private:
                         }
                         if (fast_ok) {
                             cur_decode_layer_.store(layer, std::memory_order_relaxed);
+                            if (sm.prefetched_unconsumed.load(std::memory_order_relaxed) == 1 &&
+                                sm.prefetched_unconsumed.exchange(0, std::memory_order_acq_rel) == 1) {
+                                pf_hits_used_.fetch_add(1, std::memory_order_relaxed);
+                            }
                             if (kind == 0) {
                                 const uint64_t ep = batch_epoch_.load(std::memory_order_relaxed);
                                 if (sm.last_hit_epoch.exchange(ep, std::memory_order_relaxed) != ep) {
@@ -946,6 +1190,10 @@ private:
                         return true;
                     }
                     SlotMeta & sm = slots_[size_t(slot)];
+                    if (sm.prefetched_unconsumed.load(std::memory_order_relaxed) == 1 &&
+                        sm.prefetched_unconsumed.exchange(0, std::memory_order_acq_rel) == 1) {
+                        pf_hits_used_.fetch_add(1, std::memory_order_relaxed);
+                    }
                     if (kind == 0) {
                         if (sm.last_hit_epoch.exchange(cur_epoch, std::memory_order_relaxed) != cur_epoch) {
                             touch_slru_locked(slot);
@@ -963,6 +1211,7 @@ private:
                 } else if (prefetch_only) {
                     return true;
                 } else {
+                    pf_dedup_waits_.fetch_add(1, std::memory_order_relaxed);
                     ready_cv_.wait(lk, [this, slot, loc_l, expert]() {
                         return stop_workers_.load(std::memory_order_acquire) ||
                                lut_[loc_l][expert].load(std::memory_order_relaxed) != slot ||
@@ -974,6 +1223,10 @@ private:
                     slot = lut_[loc_l][expert].load(std::memory_order_relaxed);
                     if (slot < 0 || slots_[size_t(slot)].state.load(std::memory_order_acquire) != 2) return false;
                     SlotMeta & sm = slots_[size_t(slot)];
+                    if (sm.prefetched_unconsumed.load(std::memory_order_relaxed) == 1 &&
+                        sm.prefetched_unconsumed.exchange(0, std::memory_order_acq_rel) == 1) {
+                        pf_hits_used_.fetch_add(1, std::memory_order_relaxed);
+                    }
                     const uint64_t ep_after = batch_epoch_.load(std::memory_order_relaxed);
                     if (kind == 0) {
                         if (sm.last_hit_epoch.exchange(ep_after, std::memory_order_relaxed) != ep_after) {
@@ -990,17 +1243,21 @@ private:
                 }
             } else {
                 misses_.fetch_add(1, std::memory_order_relaxed);
-                slot = reserve_slot_for_load_locked(layer, loc_l, expert);
+                slot = reserve_slot_for_load_locked(layer, loc_l, expert, false);
                 if (slot < 0) return false;
                 if (prefetch_only) {
-                    if (push_job_locked({slot, layer, loc_l, expert})) {
+                    slots_[size_t(slot)].prefetched_unconsumed.store(1, std::memory_order_release);
+                    if (push_job_locked({slot, layer, loc_l, expert, false})) {
+                        pf_submitted_.fetch_add(1, std::memory_order_relaxed);
                         lk.unlock();
                         job_cv_.notify_one();
                         return true;
                     }
+                    slots_[size_t(slot)].prefetched_unconsumed.store(0, std::memory_order_relaxed);
                     evict_specific_slot_locked(slot);
                     return false;
                 }
+                slots_[size_t(slot)].prefetched_unconsumed.store(0, std::memory_order_relaxed);
                 // Pin during inline I/O so shutdown() drains before closing fd/freeing pool
                 slots_[size_t(slot)].pin_count.fetch_add(1, std::memory_order_acq_rel);
                 active_pins_total_.fetch_add(1, std::memory_order_acq_rel);
@@ -1105,7 +1362,29 @@ private:
         }
     }
 
-    int reserve_slot_for_load_locked(int layer, int loc_l, int expert) {
+    void promote_hydrated_slot_locked(int slot, int loc_l, int expert) noexcept {
+        SlotMeta & sm = slots_[size_t(slot)];
+        PoolClass & pc = pools_[pool_index_for_slot(slot)];
+        if (int(pc.prot_queue.size()) < pc.prot_cap) {
+            auto it = std::find(pc.prob_queue.begin(), pc.prob_queue.end(), slot);
+            if (it != pc.prob_queue.end()) {
+                pc.prob_queue.erase(it);
+            }
+            sm.hit_count = 2;
+            sm.tier.store(1, std::memory_order_release);
+            pc.prot_queue.push_back(slot);
+        } else {
+            sm.hit_count = 1;
+            sm.tier.store(0, std::memory_order_release);
+        }
+        sm.prefetched_unconsumed.store(0, std::memory_order_relaxed);
+        sm.clock.store(slru_clock_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        sm.state.store(2, std::memory_order_release);
+        resident_bits_[loc_l][size_t(expert >> 6)].fetch_or(
+            1ULL << (expert & 63), std::memory_order_release);
+    }
+
+    int reserve_slot_for_load_locked(int layer, int loc_l, int expert, bool prefetch_guard = false) {
         const AexpEntry & ent = entries_[size_t(loc_l) * size_t(n_experts_) + size_t(expert)];
         PoolClass & pc = pools_[pool_index_for_entry(ent)];
         int slot = -1;
@@ -1120,8 +1399,18 @@ private:
                     q.pop_front();
                     if (cand < 0 || cand >= n_slots_) continue;
                     const SlotMeta & m = slots_[size_t(cand)];
-                    if (m.state.load(std::memory_order_relaxed) != 2 || m.tier.load(std::memory_order_relaxed) != target_tier) {
+                    const uint8_t st = m.state.load(std::memory_order_relaxed);
+                    const uint8_t tr = m.tier.load(std::memory_order_relaxed);
+                    if (tr != target_tier || st == 0) {
                         continue; // Discard stale queue entry permanently
+                    }
+                    if (st == 1) {
+                        // In-flight load: preserve in queue so it stays evictable after reaching state==2
+                        q.push_back(cand);
+                        continue;
+                    }
+                    if (st != 2) {
+                        continue;
                     }
                     // NEVER evict a leased slot (pin_count > 0) or active batch slot, even when respect_pin == false
                     if (m.pin_count.load(std::memory_order_acquire) > 0 ||
@@ -1138,11 +1427,15 @@ private:
                 return -1;
             };
             slot = try_evict(pc.prob_queue, 0, true);
-            if (slot < 0) slot = try_evict(pc.prot_queue, 1, true);
+            if (!prefetch_guard && slot < 0) slot = try_evict(pc.prot_queue, 1, true);
             if (slot < 0) slot = try_evict(pc.prob_queue, 0, false);
-            if (slot < 0) slot = try_evict(pc.prot_queue, 1, false);
+            if (!prefetch_guard && slot < 0) slot = try_evict(pc.prot_queue, 1, false);
             if (slot >= 0) {
-                const SlotMeta & old = slots_[size_t(slot)];
+                SlotMeta & old = slots_[size_t(slot)];
+                if (old.state.load(std::memory_order_relaxed) == 2 &&
+                    old.prefetched_unconsumed.exchange(0, std::memory_order_acq_rel) == 1) {
+                    pf_wasted_evicted_.fetch_add(1, std::memory_order_relaxed);
+                }
                 if (old.loc_layer >= 0 && old.loc_layer < MAX_LAYERS && old.expert >= 0 && old.expert < MAX_EXPERTS) {
                     lut_[old.loc_layer][old.expert].store(-1, std::memory_order_relaxed);
                     resident_bits_[old.loc_layer][size_t(old.expert >> 6)].fetch_and(
@@ -1158,6 +1451,7 @@ private:
         sm.state.store(1, std::memory_order_relaxed);
         sm.hit_count      = 1;
         sm.tier.store(0, std::memory_order_relaxed);
+        sm.prefetched_unconsumed.store(0, std::memory_order_relaxed);
         sm.clock.store(slru_clock_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         sm.last_hit_epoch.store(0, std::memory_order_relaxed);
         lut_[loc_l][expert].store(slot, std::memory_order_release);
@@ -1169,6 +1463,12 @@ private:
         if (slot < 0 || slot >= n_slots_) return;
         SlotMeta & sm = slots_[size_t(slot)];
         if (sm.pin_count.load(std::memory_order_acquire) != 0) return;
+        if (sm.state.load(std::memory_order_relaxed) == 2 &&
+            sm.prefetched_unconsumed.exchange(0, std::memory_order_acq_rel) == 1) {
+            pf_wasted_evicted_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            sm.prefetched_unconsumed.store(0, std::memory_order_relaxed);
+        }
         if (sm.loc_layer >= 0 && sm.loc_layer < MAX_LAYERS && sm.expert >= 0 && sm.expert < MAX_EXPERTS) {
             if (lut_[sm.loc_layer][sm.expert].load(std::memory_order_relaxed) == slot) {
                 lut_[sm.loc_layer][sm.expert].store(-1, std::memory_order_relaxed);
@@ -1328,10 +1628,15 @@ private:
                 std::lock_guard<std::mutex> lk(mtx_);
                 if (ok && lut_[job.loc_l][job.expert].load(std::memory_order_relaxed) == job.slot &&
                     slots_[size_t(job.slot)].state.load(std::memory_order_relaxed) == 1) {
-                    slots_[size_t(job.slot)].state.store(2, std::memory_order_release);
-                    resident_bits_[job.loc_l][size_t(job.expert >> 6)].fetch_or(
-                        1ULL << (job.expert & 63), std::memory_order_release);
+                    if (job.hydrate_protected) {
+                        promote_hydrated_slot_locked(job.slot, job.loc_l, job.expert);
+                    } else {
+                        slots_[size_t(job.slot)].state.store(2, std::memory_order_release);
+                        resident_bits_[job.loc_l][size_t(job.expert >> 6)].fetch_or(
+                            1ULL << (job.expert & 63), std::memory_order_release);
+                    }
                 } else if (!ok && lut_[job.loc_l][job.expert].load(std::memory_order_relaxed) == job.slot) {
+                    slots_[size_t(job.slot)].prefetched_unconsumed.store(0, std::memory_order_relaxed);
                     evict_specific_slot_locked(job.slot);
                 }
             }
@@ -1370,7 +1675,7 @@ private:
     std::atomic<int32_t>   lut_[MAX_LAYERS][MAX_EXPERTS] = {};
     std::atomic<uint64_t>  resident_bits_[MAX_LAYERS][MAX_EXPERTS / 64] = {};
 
-    std::mutex              mtx_;
+    mutable std::mutex      mtx_;
     std::condition_variable job_cv_;
     std::condition_variable ready_cv_;
     std::condition_variable pin_cv_;
@@ -1388,6 +1693,13 @@ private:
     std::atomic<uint64_t>   hits_{0};
     std::atomic<uint64_t>   misses_{0};
     std::atomic<uint64_t>   bytes_read_{0};
+    std::atomic<uint64_t>   pf_submitted_{0};
+    std::atomic<uint64_t>   pf_skipped_resident_{0};
+    std::atomic<uint64_t>   pf_skipped_inflight_{0};
+    std::atomic<uint64_t>   pf_hits_used_{0};
+    std::atomic<uint64_t>   pf_wasted_evicted_{0};
+    std::atomic<uint64_t>   pf_dedup_waits_{0};
+    std::atomic<uint64_t>   pf_pilot_calls_{0};
 };
 
 } // namespace atlas

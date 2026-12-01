@@ -50,7 +50,7 @@ def _resolve_version() -> str:
                 return val
     except OSError:
         pass
-    return "0.17.1-stable"
+    return "0.18.0-stable"
 
 
 def _resolve_repo_rel_path(path_str: Optional[str]) -> Optional[str]:
@@ -219,6 +219,7 @@ def _resolve_default_engine_path() -> str:
     base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if os.name != "nt":
         linux_candidates = [
+            os.path.join(base_dir, "releases", "tendou-v0.18.0-stable", "bin", "tendou-engine"),
             os.path.join(base_dir, "releases", "tendou-v0.17.1-stable", "bin", "tendou-engine"),
             os.path.join(base_dir, "releases", "tendou-v0.17.0-stable", "bin", "tendou-engine"),
             os.path.join(base_dir, "releases", "tendou-v0.16.3-stable", "bin", "tendou-engine"),
@@ -235,9 +236,10 @@ def _resolve_default_engine_path() -> str:
         for c in linux_candidates:
             if os.path.exists(c):
                 return c
-        return os.path.join(base_dir, "releases", "tendou-v0.17.1-stable", "bin", "tendou-engine")
+        return os.path.join(base_dir, "releases", "tendou-v0.18.0-stable", "bin", "tendou-engine")
 
     candidates = [
+        os.path.join(base_dir, "releases", "tendou-v0.18.0-stable", "bin", "tendou-engine.exe"),
         os.path.join(base_dir, "releases", "tendou-v0.17.1-stable", "bin", "tendou-engine.exe"),
         os.path.join(base_dir, "releases", "tendou-v0.17.0-stable", "bin", "tendou-engine.exe"),
         os.path.join(base_dir, "llama.cpp", "build", "bin", "Release", "tendou-engine.exe"),
@@ -255,7 +257,7 @@ def _resolve_default_engine_path() -> str:
     for c in candidates:
         if os.path.exists(c):
             return c
-    return os.path.join(base_dir, "releases", "tendou-v0.17.1-stable", "bin", "tendou-engine.exe")
+    return os.path.join(base_dir, "releases", "tendou-v0.18.0-stable", "bin", "tendou-engine.exe")
 
 DEFAULT_EXE_PATH = _resolve_default_engine_path()
 DEFAULT_MTP_PATH = os.environ.get("TENDOU_MTP_PATH") or os.environ.get("ATLAS_MTP_PATH") or (
@@ -650,6 +652,10 @@ class BaseAtlasBackend:
     def get_model_info(self) -> Dict[str, Any]:
         raise NotImplementedError
 
+    async def query_expert_atlas(self, timeout_s: float = 2.5) -> Optional[Dict[str, Any]]:
+        """Queries live Expert Atlas analytics over engine IPC if supported."""
+        return None
+
 
 class AtlasSubprocessBackend(BaseAtlasBackend):
     """
@@ -712,6 +718,13 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         atlas_coldcap: bool = False,
         atlas_relax_alpha: float = 0.0,
         atlas_entropy_k1: bool = False,
+        atlas_usage_path: str = "",
+        atlas_export_json: str = "",
+        atlas_pilot_lookahead: bool = True,
+        atlas_coexec_overlap: bool = True,
+        atlas_kv_quant: str = "auto",
+        atlas_cuda_graph: bool = False,
+        atlas_adaptive_draft: bool = True,
         n_parallel: int = 1,
     ):
         self.exe_path = exe_path
@@ -736,6 +749,13 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         self.atlas_coldcap = bool(atlas_coldcap)
         self.atlas_relax_alpha = float(atlas_relax_alpha)
         self.atlas_entropy_k1 = bool(atlas_entropy_k1)
+        self.atlas_usage_path = str(atlas_usage_path or "").strip()
+        self.atlas_export_json = str(atlas_export_json or "").strip()
+        self.atlas_pilot_lookahead = bool(atlas_pilot_lookahead)
+        self.atlas_coexec_overlap = bool(atlas_coexec_overlap)
+        self.atlas_kv_quant = (str(atlas_kv_quant or "auto").strip().lower() or "auto")
+        self.atlas_cuda_graph = bool(atlas_cuda_graph)
+        self.atlas_adaptive_draft = bool(atlas_adaptive_draft)
         self.tlep = tlep or (os.environ.get("ATLAS_TLEP") in ("1", "true"))
         self.tlep_max_depth = tlep_max_depth
         self.tlep_min_guard_ms = tlep_min_guard_ms
@@ -783,6 +803,7 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         self.proc: Optional[asyncio.subprocess.Process] = None
         self.ready_event = asyncio.Event()
         self._pending_requests: Dict[str, asyncio.Queue] = {}
+        self._expert_atlas_waiters: deque = deque()
         self.active_queues = self._pending_requests
         self._stdin_lock = asyncio.Lock()
         self.engine_gate = _PriorityEngineGate(max_slots=self.n_parallel)
@@ -925,7 +946,16 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                 use_fp8_kv = (env_fp8 == "1")
             else:
                 use_fp8_kv = None
-            if use_fp8_kv is True:
+            if self.atlas_kv_quant == "f16":
+                default_k = "f16"
+                default_v = "f16"
+            elif self.atlas_kv_quant == "fp8":
+                default_k = "f8_e4m3"
+                default_v = "f8_e4m3"
+            elif self.atlas_kv_quant in ("turbo4", "turbo3"):
+                default_k = "q4_0"
+                default_v = "q4_0"
+            elif use_fp8_kv is True:
                 default_k = "f8_e4m3"
                 default_v = "f8_e4m3"
             elif use_fp8_kv is False:
@@ -1052,6 +1082,20 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
             cmd.extend(["--atlas-relax-alpha", str(self.atlas_relax_alpha)])
         if self.atlas_entropy_k1 and not any(arg == "--atlas-entropy-k1" for arg in self.extra_args):
             cmd.append("--atlas-entropy-k1")
+        if self.atlas_usage_path and not any(arg == "--atlas-usage-path" for arg in self.extra_args):
+            cmd.extend(["--atlas-usage-path", self.atlas_usage_path])
+        if self.atlas_export_json and not any(arg == "--atlas-export-json" for arg in self.extra_args):
+            cmd.extend(["--atlas-export-json", self.atlas_export_json])
+        if not any(arg == "--atlas-pilot-lookahead" for arg in self.extra_args):
+            cmd.extend(["--atlas-pilot-lookahead", "1" if self.atlas_pilot_lookahead else "0"])
+        if not any(arg == "--atlas-coexec-overlap" for arg in self.extra_args):
+            cmd.extend(["--atlas-coexec-overlap", "1" if self.atlas_coexec_overlap else "0"])
+        if not any(arg == "--atlas-kv-quant" for arg in self.extra_args):
+            cmd.extend(["--atlas-kv-quant", self.atlas_kv_quant])
+        if not any(arg == "--atlas-cuda-graph" for arg in self.extra_args):
+            cmd.extend(["--atlas-cuda-graph", "1" if self.atlas_cuda_graph else "0"])
+        if not any(arg == "--atlas-adaptive-draft" for arg in self.extra_args):
+            cmd.extend(["--atlas-adaptive-draft", "1" if self.atlas_adaptive_draft else "0"])
         if self.tlep and not any(arg == "--atlas-tlep" for arg in self.extra_args):
             cmd.append("--atlas-tlep")
             if self.tlep_max_depth and not any(arg == "--atlas-tlep-depth" for arg in self.extra_args):
@@ -1139,6 +1183,7 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
             exe_dir = os.path.dirname(os.path.abspath(self.exe_path)) if self.exe_path else ""
             ld_candidates = [
                 exe_dir,
+                os.path.join(repo_root, "releases", "tendou-v0.18.0-stable", "bin"),
                 os.path.join(repo_root, "releases", "tendou-v0.17.1-stable", "bin"),
                 os.path.join(repo_root, "releases", "tendou-v0.17.0-stable", "bin"),
                 os.path.join(repo_root, "releases", "tendou-v0.16.3-stable", "bin"),
@@ -1182,6 +1227,7 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         cuda_path_env = os.environ.get("CUDA_PATH")
         cuda_bin_candidates = [
+            os.path.join(repo_root, "releases", "tendou-v0.18.0-stable", "bin"),
             os.path.join(repo_root, "releases", "tendou-v0.17.1-stable", "bin"),
             os.path.join(repo_root, "releases", "tendou-v0.17.0-stable", "bin"),
             os.path.join(repo_root, "releases", "tendou-v0.16.3-stable", "bin"),
@@ -1292,6 +1338,17 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                     if data.get("event") == "hb":
                         self.last_heartbeat = data
                         self.last_heartbeat_ts = time.time()
+                        th = getattr(self, "telemetry_hub", None)
+                        if th is not None and hasattr(th, "update_v18_metrics"):
+                            th.update_v18_metrics(
+                                atlas_warm_hydrated=data.get("atlas_warm_hydrated"),
+                                pilot_hit_rate=data.get("pilot_hit_rate"),
+                                pilot_dedup_waits=data.get("pilot_dedup_waits"),
+                                coexec_overlap_pct=data.get("coexec_overlap_pct"),
+                                coexec_gpu_misses=data.get("coexec_gpu_misses"),
+                                kv_quant_mode=data.get("kv_quant_mode"),
+                                cuda_graph_active=data.get("cuda_graph_active"),
+                            )
                         continue
                     if data.get("event") == "done":
                         fork_kind = data.get("prefix_fork_kind")
@@ -1302,6 +1359,10 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                         target_q = self._pending_requests.get(req_id)
                         if target_q is not None:
                             await target_q.put(data)
+                    elif data.get("event") == "expert_atlas" or ("layers" in data and "model_fingerprint" in data):
+                        if self._expert_atlas_waiters:
+                            q_atlas = self._expert_atlas_waiters.popleft()
+                            await q_atlas.put(data)
                 except json.JSONDecodeError:
                     # Forward engine startup/telemetry banners printed to stdout (e.g. [ATLAS-AEXP]) to TelemetryHub
                     if line.startswith("[ATLAS"):
@@ -1587,6 +1648,13 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                     spec_acceptance_rate=float(ev_done["spec_acceptance_rate"]) if isinstance(ev_done.get("spec_acceptance_rate"), (int, float)) else None,
                     spec_draft_tokens=int(ev_done["spec_draft_tokens"]) if isinstance(ev_done.get("spec_draft_tokens"), (int, float)) else None,
                     spec_accepted_tokens=int(ev_done["spec_accepted_tokens"]) if isinstance(ev_done.get("spec_accepted_tokens"), (int, float)) else None,
+                    atlas_warm_hydrated=int(ev_done["atlas_warm_hydrated"]) if isinstance(ev_done.get("atlas_warm_hydrated"), (int, float)) else None,
+                    pilot_hit_rate=float(ev_done["pilot_hit_rate"]) if isinstance(ev_done.get("pilot_hit_rate"), (int, float)) else None,
+                    pilot_dedup_waits=int(ev_done["pilot_dedup_waits"]) if isinstance(ev_done.get("pilot_dedup_waits"), (int, float)) else None,
+                    coexec_overlap_pct=float(ev_done["coexec_overlap_pct"]) if isinstance(ev_done.get("coexec_overlap_pct"), (int, float)) else None,
+                    coexec_gpu_misses=int(ev_done["coexec_gpu_misses"]) if isinstance(ev_done.get("coexec_gpu_misses"), (int, float)) else None,
+                    kv_quant_mode=str(ev_done["kv_quant_mode"]) if isinstance(ev_done.get("kv_quant_mode"), str) else None,
+                    cuda_graph_active=bool(ev_done["cuda_graph_active"]) if isinstance(ev_done.get("cuda_graph_active"), bool) else None,
                     failed=(ev_done.get("event") in ("error", "cancelled")),
                     request_id=rid,
                 )
@@ -1722,6 +1790,29 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
             "backend": "llama-atlas-engine",
             "uptime_sec": round(time.time() - self._start_time, 1) if self._start_time else 0,
         }
+
+    async def query_expert_atlas(self, timeout_s: float = 2.5) -> Optional[Dict[str, Any]]:
+        if not self.is_healthy() or not self.proc or not self.proc.stdin or self.proc.stdin.is_closing():
+            return None
+        req_id = f"atlas_{uuid.uuid4().hex[:12]}"
+        q: asyncio.Queue = asyncio.Queue(maxsize=4)
+        self._pending_requests[req_id] = q
+        self._expert_atlas_waiters.append(q)
+        try:
+            await self._write_stdin_json({"cmd": "expert_atlas", "id": req_id})
+            data = await asyncio.wait_for(q.get(), timeout=timeout_s)
+            if isinstance(data, dict):
+                return data
+            return None
+        except Exception as exc:
+            logger.debug(f"[IPC] query_expert_atlas skipped/timed out: {exc}")
+            return None
+        finally:
+            self._pending_requests.pop(req_id, None)
+            try:
+                self._expert_atlas_waiters.remove(q)
+            except ValueError:
+                pass
 
 
 def extract_last_user_message(prompt: str) -> str:
@@ -2125,6 +2216,25 @@ class MockAtlasBackend(BaseAtlasBackend):
             "id": self.model_id,
             "backend": "mock-atlas-engine",
             "uptime_sec": round(time.time() - self._start_time, 1),
+        }
+
+    async def query_expert_atlas(self, timeout_s: float = 2.5) -> Optional[Dict[str, Any]]:
+        if not self._is_ready:
+            return None
+        return {
+            "event": "expert_atlas",
+            "version": 1,
+            "model_fingerprint": 0,
+            "model_fingerprint_hex": "0x0000000000000000",
+            "n_layers": 0,
+            "n_experts": 0,
+            "total_tokens": 0,
+            "epoch": 0,
+            "domains": ["prose", "code", "tool_json", "reasoning"],
+            "layers": [],
+            "pilot_stats": {"hit_rate": 0.0, "dedup_waits": 0},
+            "coexec_stats": {"overlap_pct": 0.0, "gpu_misses": 0},
+            "overlap_stats": {"overlapped_splits": 0, "fallback_splits": 0},
         }
 
 
@@ -6109,6 +6219,17 @@ def kill_process_on_port(port: int) -> bool:
 # CLI Entry Point & Runner
 # ---------------------------------------------------------------------------
 
+def _parse_bool_01(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    raise argparse.ArgumentTypeError(f"Expected 0|1 or true|false, got {val!r}")
+
+
 def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="tendou launcher OpenAI-Compatible Server")
     parser.add_argument("--host", default="127.0.0.1", help="Host address to bind (default: 127.0.0.1)")
@@ -6218,6 +6339,20 @@ def create_parser() -> argparse.ArgumentParser:
                         help="Relaxed speculative verification acceptance factor Outside JSON/code (0.0=exact)")
     parser.add_argument("--atlas-entropy-k1", action=argparse.BooleanOptionalAction, default=False,
                         help="Enable Overdrive low-entropy K=1 collapse inside interior layers (protected by SyntaxGuard)")
+    parser.add_argument("--atlas-usage-path", type=str, default="",
+                        help="v0.18.0 persistent .atlas_usage Expert Atlas cache path (empty = auto-derive)")
+    parser.add_argument("--atlas-export-json", type=str, default="",
+                        help="v0.18.0 optional path to export Expert Atlas JSON analytics")
+    parser.add_argument("--atlas-pilot-lookahead", type=_parse_bool_01, nargs="?", const=True, default=True,
+                        help="v0.18.0 PILOT-Next CUDA router lookahead prefetch (0|1, default: 1)")
+    parser.add_argument("--atlas-coexec-overlap", type=_parse_bool_01, nargs="?", const=True, default=True,
+                        help="v0.18.0 live CPU/GPU split-miss co-execution overlap (0|1, default: 1)")
+    parser.add_argument("--atlas-kv-quant", type=str, choices=["auto", "f16", "fp8", "turbo4", "turbo3"], default="auto",
+                        help="v0.18.0 KV cache quantization mode (auto|f16|fp8|turbo4|turbo3, default: auto)")
+    parser.add_argument("--atlas-cuda-graph", type=_parse_bool_01, nargs="?", const=True, default=False,
+                        help="v0.18.0 CUDA Graph capture for MoE decode (0|1, default: 0)")
+    parser.add_argument("--atlas-adaptive-draft", type=_parse_bool_01, nargs="?", const=True, default=True,
+                        help="v0.18.0 SyntaxGuard-aware adaptive MTP draft horizon (0|1, default: 1)")
     parser.add_argument("--open-ui", action="store_true", default=False,
                         help="Automatically open Tendou Studio Web UI in the default browser after startup")
     parser.add_argument("--no-auto-start-engine", action="store_true", default=False,
@@ -6342,6 +6477,13 @@ def main(argv=None):
             atlas_coldcap=getattr(args, "atlas_coldcap", False),
             atlas_relax_alpha=getattr(args, "atlas_relax_alpha", 0.0),
             atlas_entropy_k1=getattr(args, "atlas_entropy_k1", False),
+            atlas_usage_path=getattr(args, "atlas_usage_path", ""),
+            atlas_export_json=getattr(args, "atlas_export_json", ""),
+            atlas_pilot_lookahead=getattr(args, "atlas_pilot_lookahead", True),
+            atlas_coexec_overlap=getattr(args, "atlas_coexec_overlap", True),
+            atlas_kv_quant=getattr(args, "atlas_kv_quant", "auto"),
+            atlas_cuda_graph=getattr(args, "atlas_cuda_graph", False),
+            atlas_adaptive_draft=getattr(args, "atlas_adaptive_draft", True),
             n_parallel=max(1, min(8, int(getattr(args, "n_parallel", 1) or 1))),
         )
 

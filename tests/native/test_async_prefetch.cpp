@@ -2255,6 +2255,9 @@ int main() {
             CHECK(fd >= 0);
             {
                 atlas::DirectStorageIoUringDMA dma(fd, nullptr);
+                std::printf("[Gate 41] io_uring active=%d sqpoll=%d cuda_pinned=%d fixed_buffers=%d\n",
+                            (int)dma.is_active(), (int)dma.is_sqpoll(),
+                            (int)dma.is_cuda_pinned(), (int)dma.is_fixed_buffers_registered());
                 auto res = ucache.reserve_async_vram_slot(0, 2);
                 CHECK(res.valid());
                 CHECK(ucache.get_vram_slot(0, 2) == -1);
@@ -4101,15 +4104,1125 @@ int main() {
 #endif
             std::printf("[Gate 58] 512E Coherence Guards + 256E MTP K=2 + quick_evict/Mask + CUDA FP8 FlashAttn Parity PASS\n");
         }
+
+        // Gate 59: v0.18.0 Expert Atlas (.atlas_usage round-trip, checksum/fingerprint guards, domain ranking, JSON export, DirectExpertArena hydration)
+        {
+            const std::string atlas_tmp = "experiments/runtime_audit/2026-09-10/gate59-test.atlas_usage";
+            const std::string aexp_tmp  = "experiments/runtime_audit/2026-09-10/gate59-test.aexp";
+            std::remove(atlas_tmp.c_str());
+            std::remove(aexp_tmp.c_str());
+
+            const uint64_t fp_ok  = 0x123456789ABCDEF0ULL;
+            const uint64_t fp_bad = 0x0FEDCBA987654321ULL;
+
+            atlas::ExpertAtlas ea(4, 16, fp_ok);
+            // Record code (domain 1) heavily on experts {2, 5} at L0 and {7, 9} at L1; tool_json (domain 2) on {1, 3} at L0
+            const int l0_code[2] = { 2, 5 };
+            const int l1_code[2] = { 7, 9 };
+            const int l0_json[2] = { 1, 3 };
+            for (int t = 0; t < 16; ++t) {
+                ea.advance_token(1);
+                ea.record_layer_routing(0, l0_code, 2, 1, nullptr, 0);
+                ea.record_layer_routing(1, l1_code, 2, 1, l0_code, 2);
+            }
+            for (int t = 0; t < 6; ++t) {
+                ea.advance_token(1);
+                ea.record_layer_routing(0, l0_json, 2, 2, nullptr, 0);
+            }
+            CHECK(ea.total_tokens() == 22ULL);
+            CHECK(ea.save_atomic(atlas_tmp));
+
+            // 1) Checked reload round-trip
+            atlas::ExpertAtlas ea_loaded;
+            CHECK(ea_loaded.load_checked(atlas_tmp, fp_ok));
+            CHECK(ea_loaded.n_layers() == 4 && ea_loaded.n_experts() == 16);
+            CHECK(ea_loaded.model_fingerprint() == fp_ok);
+            CHECK(ea_loaded.total_tokens() == 22ULL);
+
+            // 2) Mismatched fingerprint rejection (must not overwrite valid state)
+            CHECK(!ea_loaded.load_checked(atlas_tmp, fp_bad));
+            CHECK(ea_loaded.total_tokens() == 22ULL);
+
+            // 3) Corrupted checksum rejection
+            {
+                std::FILE * fp = std::fopen(atlas_tmp.c_str(), "r+b");
+                CHECK(fp != nullptr);
+                CHECK(std::fseek(fp, -1, SEEK_END) == 0);
+                uint8_t last_b = 0;
+                CHECK(std::fread(&last_b, 1, 1, fp) == 1);
+                last_b ^= 0x5Au;
+                CHECK(std::fseek(fp, -1, SEEK_END) == 0);
+                CHECK(std::fwrite(&last_b, 1, 1, fp) == 1);
+                std::fclose(fp);
+            }
+            atlas::ExpertAtlas ea_corrupt(2, 8, fp_ok);
+            CHECK(!ea_corrupt.load_checked(atlas_tmp, fp_ok));
+            CHECK(ea_corrupt.n_layers() == 2 && ea_corrupt.n_experts() == 8);
+
+            // 4) Domain ranking + per-layer cap + JSON export
+            std::vector<int> layer_caps = { 2, 1, 2, 2 };
+            auto code_rank = ea_loaded.get_warm_ranking(/*domain_id=*/1, /*max_experts_total=*/16, &layer_caps);
+            CHECK(!code_rank.empty());
+            int l0_cnt = 0, l1_cnt = 0;
+            bool l0_has_2_or_5 = false;
+            for (const auto & w : code_rank) {
+                if (w.layer == 0) {
+                    ++l0_cnt;
+                    if (w.expert == 2 || w.expert == 5) l0_has_2_or_5 = true;
+                } else if (w.layer == 1) {
+                    ++l1_cnt;
+                }
+            }
+            CHECK(l0_cnt <= 2 && l1_cnt <= 1 && l0_has_2_or_5);
+
+            const std::string json_out = ea_loaded.to_json_string(4);
+            const auto j_parsed = nlohmann::json::parse(json_out);
+            CHECK(j_parsed.at("total_tokens").get<uint64_t>() == 22ULL);
+            CHECK(j_parsed.at("domains").is_array() && j_parsed.at("domains").size() == 4);
+            CHECK(j_parsed.at("layers").is_array() && j_parsed.at("layers").size() == 4);
+            CHECK(j_parsed.at("layers")[0].contains("concentration_score"));
+            CHECK(json_out.find("\"specialist\"") != std::string::npos || json_out.find("\"generalist\"") != std::string::npos);
+
+            // 5) DirectExpertArena::hydrate_from_atlas warm Protected slot loading
+            {
+                const uint32_t nl = 4, ne = 16;
+                const uint64_t dir_off = sizeof(atlas::DirectExpertArena::AexpHeader);
+                const uint64_t data_off = 4096ULL;
+                const uint32_t span = 4096U;
+                std::vector<atlas::DirectExpertArena::AexpEntry> ents(size_t(nl) * ne);
+                std::vector<uint8_t> pay(size_t(nl) * ne * span, 0);
+                uint64_t cur_off = data_off;
+                for (uint32_t l = 0; l < nl; ++l) {
+                    for (uint32_t e = 0; e < ne; ++e) {
+                        const size_t idx = size_t(l) * ne + e;
+                        auto & ent = ents[idx];
+                        ent.file_offset = cur_off;
+                        ent.span_4k     = span;
+                        ent.gate_off    = 0;    ent.gate_len = 1024; ent.gate_type = uint16_t(GGML_TYPE_Q4_0);
+                        ent.up_off      = 1024; ent.up_len   = 1024; ent.up_type   = uint16_t(GGML_TYPE_Q4_0);
+                        ent.down_off    = 2048; ent.down_len = 1024; ent.down_type = uint16_t(GGML_TYPE_Q4_0);
+                        pay[idx * span] = uint8_t((l * 16 + e + 1) & 0xFF);
+                        cur_off += span;
+                    }
+                }
+                atlas::DirectExpertArena::AexpHeader hdr{};
+                std::memcpy(hdr.magic, "AEXP0001", 8);
+                hdr.version     = 1;
+                hdr.n_layers    = nl;
+                hdr.n_experts   = ne;
+                hdr.dir_offset  = dir_off;
+                hdr.data_offset = data_off;
+                std::FILE * fp = std::fopen(aexp_tmp.c_str(), "wb");
+                CHECK(fp != nullptr);
+                std::fwrite(&hdr, sizeof(hdr), 1, fp);
+                std::fwrite(ents.data(), sizeof(ents[0]), ents.size(), fp);
+                const size_t wr = sizeof(hdr) + ents.size() * sizeof(ents[0]);
+                if (data_off > wr) {
+                    std::vector<uint8_t> pad(data_off - wr, 0);
+                    std::fwrite(pad.data(), 1, pad.size(), fp);
+                }
+                std::fwrite(pay.data(), 1, pay.size(), fp);
+                std::fclose(fp);
+
+                atlas::DirectExpertArena arena_hyd;
+                CHECK(arena_hyd.init(aexp_tmp.c_str(), 1, 32, int(nl), int(ne)));
+                std::vector<std::pair<int, int>> ranked_pairs;
+                for (const auto & w : code_rank) {
+                    ranked_pairs.emplace_back(w.layer, w.expert);
+                }
+                const size_t n_hyd = arena_hyd.hydrate_from_atlas(ranked_pairs, /*max_budget_slots=*/8, 2000.0);
+                CHECK(n_hyd == std::min<size_t>(ranked_pairs.size(), 8) && n_hyd > 0);
+
+                // Hydrated experts must be immediately resident and NOT trigger prefetch wasted/hits_used
+                for (size_t i = 0; i < n_hyd; ++i) {
+                    const void * ptr = nullptr;
+                    int32_t et = 0;
+                    size_t sb = 0;
+                    CHECK(arena_hyd.acquire_expert(0, ranked_pairs[i].first, ranked_pairs[i].second, false, &ptr, &et, &sb));
+                    CHECK(ptr != nullptr && static_cast<const uint8_t *>(ptr)[0] == uint8_t((ranked_pairs[i].first * 16 + ranked_pairs[i].second + 1) & 0xFF));
+                }
+                const auto pstats = arena_hyd.get_prefetch_stats();
+                CHECK(pstats.hits_used == 0 && pstats.wasted_evicted == 0);
+                arena_hyd.shutdown();
+            }
+
+            std::remove(atlas_tmp.c_str());
+            std::remove(aexp_tmp.c_str());
+            std::printf("[Gate 59] Expert Atlas .atlas_usage Round-Trip, Guards, Ranking, JSON & Hydration PASS\n");
+        }
+
+        // Gate 60: v0.18.0 PILOT-Next Prefetch (Dedup, SLRU Pollution Guard, Auto-Throttle, CUDA Router Lookahead + Mailbox Parity)
+        {
+            const std::string pilot_aexp = "experiments/runtime_audit/2026-09-10/gate60-pilot.aexp";
+            std::remove(pilot_aexp.c_str());
+            const uint32_t nl = 4, ne = 128;
+            {
+                const uint64_t dir_off = sizeof(atlas::DirectExpertArena::AexpHeader);
+                const uint64_t raw_end = dir_off + uint64_t(nl) * ne * sizeof(atlas::DirectExpertArena::AexpEntry);
+                const uint64_t data_off = ((raw_end + 4095ULL) / 4096ULL) * 4096ULL;
+                const uint32_t span = 4096U;
+                std::vector<atlas::DirectExpertArena::AexpEntry> ents(size_t(nl) * ne);
+                std::vector<uint8_t> pay(size_t(nl) * ne * span, 0);
+                uint64_t cur_off = data_off;
+                for (uint32_t l = 0; l < nl; ++l) {
+                    for (uint32_t e = 0; e < ne; ++e) {
+                        const size_t idx = size_t(l) * ne + e;
+                        auto & ent = ents[idx];
+                        ent.file_offset = cur_off;
+                        ent.span_4k     = span;
+                        ent.gate_off    = 0;    ent.gate_len = 1024; ent.gate_type = uint16_t(GGML_TYPE_Q4_0);
+                        ent.up_off      = 1024; ent.up_len   = 1024; ent.up_type   = uint16_t(GGML_TYPE_Q4_0);
+                        ent.down_off    = 2048; ent.down_len = 1024; ent.down_type = uint16_t(GGML_TYPE_Q4_0);
+                        pay[idx * span] = uint8_t(((l + 1) * 31 + e) & 0xFF);
+                        cur_off += span;
+                    }
+                }
+                atlas::DirectExpertArena::AexpHeader hdr{};
+                std::memcpy(hdr.magic, "AEXP0001", 8);
+                hdr.version     = 1;
+                hdr.n_layers    = nl;
+                hdr.n_experts   = ne;
+                hdr.dir_offset  = dir_off;
+                hdr.data_offset = data_off;
+                std::FILE * fp = std::fopen(pilot_aexp.c_str(), "wb");
+                CHECK(fp != nullptr);
+                std::fwrite(&hdr, sizeof(hdr), 1, fp);
+                std::fwrite(ents.data(), sizeof(ents[0]), ents.size(), fp);
+                const size_t wr = sizeof(hdr) + ents.size() * sizeof(ents[0]);
+                if (data_off > wr) {
+                    std::vector<uint8_t> pad(data_off - wr, 0);
+                    std::fwrite(pad.data(), 1, pad.size(), fp);
+                }
+                std::fwrite(pay.data(), 1, pay.size(), fp);
+                std::fclose(fp);
+            }
+
+            {
+                // 16 slots -> prot_cap=12, prob_cap=4 (approx 75/25 SLRU split)
+                atlas::DirectExpertArena p_arena;
+                CHECK(p_arena.init(pilot_aexp.c_str(), 1, 16, int(nl), int(ne)));
+
+                // Hydrate 4 experts into Protected tier=1
+                std::vector<std::pair<int, int>> prot_init = { {0, 1}, {0, 2}, {0, 3}, {0, 4} };
+                CHECK(p_arena.hydrate_from_atlas(prot_init, 4, 2000.0) == 4);
+
+                // Resident deduplication
+                const int32_t res_ids[2] = { 1, 2 };
+                p_arena.prefetch_layer_experts_pilot(0, res_ids, 2, false);
+                auto st0 = p_arena.get_prefetch_stats();
+                CHECK(st0.skipped_resident >= 2);
+
+                // Prefetch cold experts, immediately re-prefetch same IDs (skipped_inflight or skipped_resident),
+                // and race acquire_expert to exercise dedup_waits & hits_used
+                const int32_t cold_batch[4] = { 10, 11, 12, 13 };
+                CHECK(p_arena.prefetch_layer_experts_pilot(1, cold_batch, 4, false));
+                p_arena.prefetch_layer_experts_pilot(1, cold_batch, 4, false);
+                const void * ptr = nullptr; int32_t et = 0; size_t sb = 0;
+                for (int e : cold_batch) {
+                    CHECK(p_arena.acquire_expert(0, 1, e, false, &ptr, &et, &sb));
+                }
+                auto st1 = p_arena.get_prefetch_stats();
+                CHECK(st1.submitted >= 4);
+                CHECK((st1.skipped_inflight + st1.skipped_resident) >= 4);
+                CHECK(st1.hits_used == 4);
+
+                // Pollution Guard & Auto-Throttle: flood wasted cold prefetches until wasted_evicted >= 256
+                for (int wave = 0; wave < 2000 && p_arena.get_prefetch_stats().wasted_evicted < 256; ++wave) {
+                    int32_t flood[4];
+                    const int l = 1 + (wave % 3); // layers 1..3 so L0 Protected {1..4} stay untouched
+                    const int l_step = wave / 3;
+                    for (int j = 0; j < 4; ++j) {
+                        flood[j] = 20 + ((l_step * 4 + j) % 100);
+                    }
+                    if (!p_arena.prefetch_layer_experts_pilot(l, flood, 4, false)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+                auto st2 = p_arena.get_prefetch_stats();
+                CHECK(st2.wasted_evicted >= 256);
+
+                // Protected experts {0,1..4} MUST NOT have been evicted by prefetch Pollution Guard!
+                const int32_t check_prot[4] = { 1, 2, 3, 4 };
+                const uint64_t prev_skip_res = st2.skipped_resident;
+                p_arena.prefetch_layer_experts_pilot(0, check_prot, 4, false);
+                auto st3 = p_arena.get_prefetch_stats();
+                CHECK(st3.skipped_resident >= prev_skip_res + 4);
+
+                // Auto-throttle check: with hit_rate < 0.45 and total >= 256, passing 4 uncached experts submits <= 2 on non-32nd call
+                const uint64_t sub_before = st3.submitted;
+                const int32_t thr_ids[4] = { 120, 121, 122, 123 };
+                p_arena.prefetch_layer_experts_pilot(3, thr_ids, 4, /*auto_throttle=*/true);
+                auto st4 = p_arena.get_prefetch_stats();
+                CHECK((st4.submitted - sub_before) <= 2);
+
+                p_arena.shutdown();
+            }
+            std::remove(pilot_aexp.c_str());
+
+#if defined(GGML_USE_CUDA)
+            {
+                ggml_backend_t cuda = ggml_backend_cuda_init(0);
+                CHECK(cuda != nullptr);
+
+                const int n_embd = 128, n_exp = 32, top_k = 4, target_layer = 5;
+                std::vector<float> cur_h(n_embd);
+                std::vector<float> gate_h(size_t(n_embd) * n_exp);
+                for (int i = 0; i < n_embd; ++i) cur_h[i] = 0.2f * std::sin(float(i * 3 + 1) * 0.17f);
+                for (int e = 0; e < n_exp; ++e) {
+                    const float bias_align = (e == 7) ? 0.90f : (e == 2) ? 0.60f : (e == 19) ? 0.35f : (e == 11) ? 0.18f : 0.0f;
+                    for (int i = 0; i < n_embd; ++i) {
+                        gate_h[size_t(e) * n_embd + i] = 0.05f * std::cos(float(e * 29 + i * 7) * 0.13f) + bias_align * cur_h[i];
+                    }
+                }
+                // CPU reference top-K
+                std::vector<std::pair<float, int32_t>> ref_scores(n_exp);
+                for (int e = 0; e < n_exp; ++e) {
+                    double s = 0.0;
+                    for (int i = 0; i < n_embd; ++i) {
+                        s += double(cur_h[i]) * double(gate_h[size_t(e) * n_embd + i]);
+                    }
+                    ref_scores[e] = { float(s), e };
+                }
+                std::partial_sort(ref_scores.begin(), ref_scores.begin() + top_k, ref_scores.end(),
+                    [](const auto & a, const auto & b) {
+                        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                    });
+
+                auto run_lookahead_type = [&](ggml_type wtype) {
+                    struct ggml_init_params gp = { 4 * 1024 * 1024, nullptr, true };
+                    struct ggml_context * gctx = ggml_init(gp);
+                    struct ggml_tensor * cur = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, n_embd, 1);
+                    struct ggml_tensor * gw  = ggml_new_tensor_2d(gctx, wtype, n_embd, n_exp);
+                    ggml_set_input(cur); ggml_set_input(gw);
+                    struct ggml_tensor * lk_args[2] = { cur, gw };
+                    struct ggml_tensor * dst = ggml_custom_4d(
+                        gctx, GGML_TYPE_I32, top_k, 1, 1, 1, lk_args, 2, nullptr, 1, nullptr);
+                    dst->op_params[6] = 0x41544C41; // ATLAS_CUDA_CUSTOM_MAGIC_LO
+                    dst->op_params[7] = 0x524C4B48; // ATLAS_CUDA_OP_ROUTER_LOOKAHEAD
+                    dst->op_params[8] = target_layer;
+                    dst->op_params[9] = top_k;
+                    ggml_set_output(dst);
+                    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(gctx, cuda);
+                    CHECK(buf != nullptr);
+
+                    ggml_backend_tensor_set(cur, cur_h.data(), 0, cur_h.size() * sizeof(float));
+                    if (wtype == GGML_TYPE_F32) {
+                        ggml_backend_tensor_set(gw, gate_h.data(), 0, gate_h.size() * sizeof(float));
+                    } else if (wtype == GGML_TYPE_F16) {
+                        std::vector<ggml_fp16_t> gh16(gate_h.size());
+                        ggml_fp32_to_fp16_row(gate_h.data(), gh16.data(), gate_h.size());
+                        ggml_backend_tensor_set(gw, gh16.data(), 0, gh16.size() * sizeof(ggml_fp16_t));
+                    } else if (wtype == GGML_TYPE_Q8_0) {
+                        std::vector<uint8_t> gq8(ggml_row_size(GGML_TYPE_Q8_0, n_embd) * n_exp);
+                        ggml_quantize_chunk(GGML_TYPE_Q8_0, gate_h.data(), gq8.data(), 0, n_exp, n_embd, nullptr);
+                        ggml_backend_tensor_set(gw, gq8.data(), 0, gq8.size());
+                    }
+
+                    ggml_atlas_set_pilot_lookahead(1);
+                    ggml_backend_cuda_atlas_moe_set_active(1);
+                    ggml_backend_cuda_atlas_moe_set_decode(1);
+
+                    struct ggml_cgraph * gf = ggml_new_graph(gctx);
+                    ggml_build_forward_expand(gf, dst);
+                    CHECK(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+
+                    int32_t gpu_ids[4] = { -1, -1, -1, -1 };
+                    ggml_backend_tensor_get(dst, gpu_ids, 0, sizeof(gpu_ids));
+                    for (int k = 0; k < top_k; ++k) {
+                        CHECK(gpu_ids[k] == ref_scores[k].second);
+                    }
+
+                    int32_t mb_ids[4] = { -1, -1, -1, -1 };
+                    int got = 0;
+                    for (int spin = 0; spin < 500 && got == 0; ++spin) {
+                        got = ggml_backend_cuda_atlas_poll_pilot_mailbox(target_layer, mb_ids, top_k);
+                        if (got == 0) std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    }
+                    CHECK(got == top_k);
+                    for (int k = 0; k < top_k; ++k) {
+                        CHECK(mb_ids[k] == gpu_ids[k]);
+                    }
+
+                    ggml_backend_buffer_free(buf);
+                    ggml_free(gctx);
+                };
+
+                run_lookahead_type(GGML_TYPE_F32);
+                run_lookahead_type(GGML_TYPE_F16);
+                run_lookahead_type(GGML_TYPE_Q8_0);
+
+                ggml_atlas_set_pilot_lookahead(0);
+                ggml_backend_cuda_atlas_moe_set_active(0);
+                ggml_backend_cuda_atlas_moe_set_decode(0);
+                ggml_backend_free(cuda);
+            }
+#else
+            std::fprintf(stderr, "SKIP: [Gate 60-CUDA] CUDA Router Lookahead + PILOT Mailbox Parity (built without GGML_USE_CUDA)\n");
+            ++cuda_gates_skipped;
+#endif
+            std::printf("[Gate 60] PILOT-Next Prefetch Dedup, SLRU Guard, Auto-Throttle & CUDA Lookahead Parity PASS\n");
+        }
+
+        // Gate 61: v0.18.0 Co-Exec MoE v2 (AdaptiveCpuShareController + Scratch Miss Staging + CPU Skip Mask + Parity + Lockless LUT)
+        {
+            // 1) C ABI split-miss mask + coexec stats
+            ggml_atlas_set_coexec_overlap(1);
+            CHECK(ggml_atlas_get_coexec_overlap() == 1);
+            ggml_atlas_set_layer_gpu_miss_mask(3, 0b1010ULL);
+            CHECK(ggml_atlas_get_layer_gpu_miss_mask(3) == 0b1010ULL);
+            ggml_atlas_set_layer_gpu_miss_mask(3, 0ULL);
+            CHECK(ggml_atlas_get_layer_gpu_miss_mask(3) == 0ULL);
+
+            uint64_t up0 = 0, cp0 = 0, up1 = 0, cp1 = 0;
+            ggml_atlas_get_coexec_stats(&up0, &cp0);
+            ggml_atlas_record_coexec_stats(3, 5);
+            ggml_atlas_get_coexec_stats(&up1, &cp1);
+            CHECK(up1 == up0 + 3 && cp1 == cp0 + 5);
+
+            atlas::AdaptiveCpuShareController coexec_ctrl(-1.0, 0.40, 0.30, 0.80);
+            auto plan_big = coexec_ctrl.plan_misses(8, 0b00000001ULL, 8, true); // 7 misses (ranks 1..7)
+            CHECK(plan_big.cpu_count + plan_big.gpu_upload_count == 7);
+            CHECK(plan_big.gpu_upload_count > 0 && plan_big.cpu_count > 0);
+            CHECK((plan_big.gpu_upload_mask & 0b00000001ULL) == 0ULL);
+            CHECK((plan_big.cpu_miss_mask & plan_big.gpu_upload_mask) == 0ULL);
+
+#if defined(GGML_USE_CUDA)
+            ggml_backend_t cuda = ggml_backend_cuda_init(0);
+            ggml_backend_t cpu  = ggml_backend_cpu_init();
+            CHECK(cuda != nullptr && cpu != nullptr);
+
+            const int n_embd = 256, n_ff = 256, n_exp = 4, K = 4;
+            const enum ggml_type qtype = GGML_TYPE_Q4_0;
+            const size_t row_bytes_e = ggml_row_size(qtype, n_embd);
+            const size_t exp_bytes_g = row_bytes_e * n_ff;
+            const size_t exp_bytes_d = ggml_row_size(qtype, n_ff) * n_embd;
+
+            std::vector<uint8_t> raw_gate(n_exp * exp_bytes_g), raw_up(n_exp * exp_bytes_g), raw_down(n_exp * exp_bytes_d);
+            auto quant_fill = [&](std::vector<uint8_t> & dst, int rows, int cols, int seed) {
+                std::vector<float> tmp(size_t(rows) * cols);
+                for (size_t i = 0; i < tmp.size(); ++i) {
+                    const float wave = std::sin(float((i * 19 + seed) % 127) * 0.11f);
+                    tmp[i] = 0.15f * wave + ((seed == 13 || seed == 31) ? 0.025f * std::cos(float(i % cols) * 0.09f) : 0.004f);
+                }
+                ggml_quantize_chunk(qtype, tmp.data(), dst.data(), 0, rows, cols, nullptr);
+            };
+            quant_fill(raw_gate, n_exp * n_ff, n_embd, 13);
+            quant_fill(raw_up,   n_exp * n_ff, n_embd, 31);
+            quant_fill(raw_down, n_exp * n_embd, n_ff, 53);
+
+            std::vector<float> x_host(n_embd);
+            for (int i = 0; i < n_embd; ++i) x_host[i] = 0.45f * std::cos(float(i) * 0.09f);
+            int32_t ids_host[4] = { 0, 1, 2, 3 };
+            float   w_host[4]   = { 0.40f, 0.30f, 0.20f, 0.10f };
+
+            struct ggml_init_params gp = { 8 * 1024 * 1024, nullptr, true };
+            struct ggml_context * wctx = ggml_init(gp);
+            struct ggml_tensor * t_gate = ggml_new_tensor_3d(wctx, qtype, n_embd, n_ff, n_exp);
+            struct ggml_tensor * t_up   = ggml_new_tensor_3d(wctx, qtype, n_embd, n_ff, n_exp);
+            struct ggml_tensor * t_down = ggml_new_tensor_3d(wctx, qtype, n_ff, n_embd, n_exp);
+            ggml_set_name(t_gate, "blk.0.ffn_gate_exps.weight");
+            ggml_set_name(t_up,   "blk.0.ffn_up_exps.weight");
+            ggml_set_name(t_down, "blk.0.ffn_down_exps.weight");
+            ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, cpu);
+            ggml_backend_tensor_set(t_gate, raw_gate.data(), 0, raw_gate.size());
+            ggml_backend_tensor_set(t_up,   raw_up.data(),   0, raw_up.size());
+            ggml_backend_tensor_set(t_down, raw_down.data(), 0, raw_down.size());
+
+            auto run_coexec = [&](bool enable_gpu) -> std::vector<float> {
+                struct ggml_init_params gp2 = { 8 * 1024 * 1024, nullptr, true };
+                struct ggml_context * gctx = ggml_init(gp2);
+                struct ggml_tensor * tx  = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, n_embd, 1, 1);
+                struct ggml_tensor * tid = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, K, 1);
+                struct ggml_tensor * tw  = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, 1, K, 1);
+                ggml_set_input(tx); ggml_set_input(tid); ggml_set_input(tw);
+
+                struct ggml_tensor * g_out = ggml_mul_mat_id(gctx, t_gate, tx, tid);
+                struct ggml_tensor * u_out = ggml_mul_mat_id(gctx, t_up,   tx, tid);
+                struct ggml_tensor * swi   = ggml_swiglu_split(gctx, g_out, u_out);
+                struct ggml_tensor * d_out = ggml_mul_mat_id(gctx, t_down, swi, tid);
+                struct ggml_tensor * w_out = ggml_mul(gctx, d_out, tw);
+                struct ggml_tensor * cpu_sum = ggml_view_2d(gctx, w_out, n_embd, 1, w_out->nb[2], 0);
+                std::vector<struct ggml_tensor *> cpu_nodes = { g_out, u_out, swi, d_out, w_out, cpu_sum };
+                for (int r = 1; r < K; ++r) {
+                    struct ggml_tensor * er = ggml_view_2d(gctx, w_out, n_embd, 1, w_out->nb[2], size_t(r) * w_out->nb[1]);
+                    cpu_sum = ggml_add(gctx, cpu_sum, er);
+                    cpu_nodes.push_back(er);
+                    cpu_nodes.push_back(cpu_sum);
+                }
+
+                struct ggml_tensor * total = cpu_sum;
+                struct ggml_tensor * gpu_moe = nullptr;
+                if (enable_gpu) {
+                    struct ggml_tensor * args[3] = { tx, tid, tw };
+                    gpu_moe = ggml_custom_4d(gctx, GGML_TYPE_F32, n_embd, 1, 1, 1, args, 3, nullptr, 1, nullptr);
+                    gpu_moe->op_params[6] = 0x41544C41;
+                    gpu_moe->op_params[7] = 0x534D4F45;
+                    gpu_moe->op_params[8] = 0;
+                    gpu_moe->op_params[9] = n_exp;
+                    gpu_moe->op_params[10] = 0;
+                    total = ggml_add(gctx, gpu_moe, cpu_sum);
+                }
+                struct ggml_cgraph * gf = ggml_new_graph(gctx);
+                if (gpu_moe) ggml_build_forward_expand(gf, gpu_moe);
+                ggml_build_forward_expand(gf, total);
+
+                ggml_backend_t backends[2] = { cuda, cpu };
+                ggml_backend_buffer_type_t bufts[2] = { ggml_backend_cuda_buffer_type(0), ggml_backend_cpu_buffer_type() };
+                ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, false, false);
+                ggml_backend_sched_reserve(sched, gf);
+                for (struct ggml_tensor * cn : cpu_nodes) {
+                    ggml_backend_sched_set_tensor_backend(sched, cn, cpu);
+                }
+                if (enable_gpu) {
+                    ggml_backend_sched_set_tensor_backend(sched, gpu_moe, cuda);
+                    ggml_backend_sched_set_tensor_backend(sched, total, cuda);
+                }
+                ggml_backend_sched_alloc_graph(sched, gf);
+
+                ggml_backend_tensor_set(tx,  x_host.data(), 0, sizeof(float) * n_embd);
+                ggml_backend_tensor_set(tid, ids_host, 0, sizeof(ids_host));
+                ggml_backend_tensor_set(tw,  w_host,   0, sizeof(w_host));
+
+                atlas::atlas_set_gpu_cache_active(enable_gpu ? 1 : 0);
+                atlas::atlas_set_is_decode(enable_gpu ? 1 : 0);
+                ggml_backend_cuda_atlas_moe_set_active(enable_gpu ? 1 : 0);
+                ggml_backend_cuda_atlas_moe_set_decode(enable_gpu ? 1 : 0);
+
+                CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+                std::vector<float> res(n_embd);
+                ggml_backend_tensor_get(total, res.data(), 0, ggml_nbytes(total));
+                ggml_backend_sched_free(sched);
+                ggml_free(gctx);
+                return res;
+            };
+
+            auto ref = run_coexec(false);
+
+            {
+                std::vector<int16_t> clear_lut(48 * 512, -1);
+                atlas::atlas_sync_gpu_slot_lut(clear_lut.data());
+            }
+            atlas::UnifiedTieredExpertCache ucache;
+            atlas::UnifiedTieredExpertCache::LayerMeta lm;
+            lm.gate_base = raw_gate.data(); lm.gate_expert_bytes = exp_bytes_g; lm.gate_type = qtype;
+            lm.up_base   = raw_up.data();   lm.up_expert_bytes   = exp_bytes_g; lm.up_type   = qtype;
+            lm.down_base = raw_down.data(); lm.down_expert_bytes = exp_bytes_d; lm.down_type = qtype;
+            lm.n_embd = n_embd; lm.n_ff = n_ff;
+            CHECK(ucache.init(4 * 1024 * 1024ULL, 0, lm.slot_bytes(), 64.0f));
+            ucache.register_layer_weights(0, lm);
+            ucache.set_vram_callback([](int l, int e, int slot, bool admitted) {
+                ::atlas_set_expert_gpu_slot(l, e, admitted ? int16_t(slot) : int16_t(-1));
+            });
+            CHECK(ggml_backend_cuda_atlas_moe_set_arena(ucache.vram_dev_base(), ucache.slot_stride_bytes(), 1));
+            CHECK(ggml_backend_cuda_atlas_moe_set_layer_meta(0, qtype, qtype, qtype, n_embd, n_ff, 0ULL, lm.up_offset(), lm.down_offset()));
+
+            // Expert 0 in Tier-0 VRAM; Expert 1 staged into GPU scratch arena; Experts 2, 3 on CPU
+            CHECK(ucache.access_and_promote(0, 0, false, true));
+            ggml_backend_cuda_atlas_moe_sync_lut(ucache.vram_lut_flat(), 1, atlas::UnifiedTieredExpertCache::MAX_EXPERTS);
+
+            CHECK(ggml_backend_cuda_atlas_moe_stage_miss_async(
+                0, 1,
+                raw_gate.data() + 1 * exp_bytes_g, exp_bytes_g,
+                raw_up.data()   + 1 * exp_bytes_g, exp_bytes_g,
+                raw_down.data() + 1 * exp_bytes_d, exp_bytes_d));
+            ggml_atlas_set_layer_gpu_miss_mask(0, (1ULL << 1)); // rank 1 handled by GPU scratch
+
+            auto coexec_out = run_coexec(true);
+            double dot = 0.0, n1 = 0.0, n2 = 0.0;
+            float max_diff = 0.0f;
+            for (int i = 0; i < n_embd; ++i) {
+                CHECK(std::isfinite(coexec_out[i]));
+                max_diff = std::max(max_diff, std::fabs(ref[i] - coexec_out[i]));
+                dot += double(ref[i]) * double(coexec_out[i]);
+                n1  += double(ref[i]) * double(ref[i]);
+                n2  += double(coexec_out[i]) * double(coexec_out[i]);
+            }
+            const double cos_sim = dot / (std::sqrt(n1 * n2) + 1e-12);
+            CHECK(cos_sim > 0.9999 && max_diff < 5e-2f);
+
+            // Lockless LUT update & scratch clear concurrency smoke check
+            std::atomic<bool> lut_ok{true};
+            std::thread lut_writer([&]() {
+                for (int it = 0; it < 32; ++it) {
+                    if (!ggml_backend_cuda_atlas_moe_set_layer_meta(0, qtype, qtype, qtype, n_embd, n_ff, 0ULL, lm.up_offset(), lm.down_offset())) {
+                        lut_ok.store(false);
+                    }
+                    ggml_backend_cuda_atlas_moe_sync_lut(ucache.vram_lut_flat(), 1, atlas::UnifiedTieredExpertCache::MAX_EXPERTS);
+                }
+            });
+            auto coexec_out2 = run_coexec(true);
+            lut_writer.join();
+            CHECK(lut_ok.load());
+            for (int i = 0; i < n_embd; ++i) {
+                CHECK(std::fabs(coexec_out2[i] - coexec_out[i]) < 1e-4f);
+            }
+
+            // Multi-token (n_tokens = 3, MTP verify shape) Co-Exec parity with zero gpu_miss_mask
+            // + quant byte-size guard + ring-buffer eviction consistency check
+            CHECK(ggml_atlas_is_scratch_expert(0, 1) == 1);
+            CHECK(!ggml_backend_cuda_atlas_moe_stage_miss_async(
+                0, 2,
+                raw_gate.data(), exp_bytes_g - 1,
+                raw_up.data(),   exp_bytes_g,
+                raw_down.data(), exp_bytes_d));
+            CHECK(ggml_atlas_is_scratch_expert(0, 2) == 0);
+
+            auto run_coexec_multi = [&](bool enable_gpu) -> std::vector<float> {
+                const int n_tok = 3;
+                std::vector<float> xm(size_t(n_tok) * n_embd);
+                for (int t = 0; t < n_tok; ++t) {
+                    for (int i = 0; i < n_embd; ++i) {
+                        xm[size_t(t) * n_embd + i] = 0.45f * std::cos(float(i + t * 17) * 0.09f);
+                    }
+                }
+                int32_t idsm[12] = { 0, 1, 2, 3,  1, 2, 3, 0,  2, 3, 0, 1 };
+                float   wm[12]   = { 0.40f, 0.30f, 0.20f, 0.10f,  0.35f, 0.25f, 0.25f, 0.15f,  0.30f, 0.30f, 0.20f, 0.20f };
+
+                struct ggml_init_params gp2 = { 12 * 1024 * 1024, nullptr, true };
+                struct ggml_context * gctx = ggml_init(gp2);
+                struct ggml_tensor * tx  = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, n_embd, 1, n_tok);
+                struct ggml_tensor * tid = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, K, n_tok);
+                struct ggml_tensor * tw  = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, 1, K, n_tok);
+                ggml_set_input(tx); ggml_set_input(tid); ggml_set_input(tw);
+
+                struct ggml_tensor * g_out = ggml_mul_mat_id(gctx, t_gate, tx, tid);
+                struct ggml_tensor * u_out = ggml_mul_mat_id(gctx, t_up,   tx, tid);
+                struct ggml_tensor * swi   = ggml_swiglu_split(gctx, g_out, u_out);
+                struct ggml_tensor * d_out = ggml_mul_mat_id(gctx, t_down, swi, tid);
+                struct ggml_tensor * w_out = ggml_mul(gctx, d_out, tw);
+                struct ggml_tensor * cpu_sum = ggml_view_2d(gctx, w_out, n_embd, n_tok, w_out->nb[2], 0);
+                std::vector<struct ggml_tensor *> cpu_nodes = { g_out, u_out, swi, d_out, w_out, cpu_sum };
+                for (int r = 1; r < K; ++r) {
+                    struct ggml_tensor * er = ggml_view_2d(gctx, w_out, n_embd, n_tok, w_out->nb[2], size_t(r) * w_out->nb[1]);
+                    cpu_sum = ggml_add(gctx, cpu_sum, er);
+                    cpu_nodes.push_back(er);
+                    cpu_nodes.push_back(cpu_sum);
+                }
+
+                struct ggml_tensor * total = cpu_sum;
+                struct ggml_tensor * gpu_moe = nullptr;
+                if (enable_gpu) {
+                    struct ggml_tensor * args[3] = { tx, tid, tw };
+                    gpu_moe = ggml_custom_4d(gctx, GGML_TYPE_F32, n_embd, n_tok, 1, 1, args, 3, nullptr, 1, nullptr);
+                    gpu_moe->op_params[6] = 0x41544C41;
+                    gpu_moe->op_params[7] = 0x534D4F45;
+                    gpu_moe->op_params[8] = 0;
+                    gpu_moe->op_params[9] = n_exp;
+                    gpu_moe->op_params[10] = 0;
+                    total = ggml_add(gctx, gpu_moe, cpu_sum);
+                }
+                struct ggml_cgraph * gf = ggml_new_graph(gctx);
+                if (gpu_moe) ggml_build_forward_expand(gf, gpu_moe);
+                ggml_build_forward_expand(gf, total);
+
+                ggml_backend_t backends[2] = { cuda, cpu };
+                ggml_backend_buffer_type_t bufts[2] = { ggml_backend_cuda_buffer_type(0), ggml_backend_cpu_buffer_type() };
+                ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, false, false);
+                ggml_backend_sched_reserve(sched, gf);
+                for (struct ggml_tensor * cn : cpu_nodes) {
+                    ggml_backend_sched_set_tensor_backend(sched, cn, cpu);
+                }
+                if (enable_gpu) {
+                    ggml_backend_sched_set_tensor_backend(sched, gpu_moe, cuda);
+                    ggml_backend_sched_set_tensor_backend(sched, total, cuda);
+                }
+                ggml_backend_sched_alloc_graph(sched, gf);
+
+                ggml_backend_tensor_set(tx,  xm.data(), 0, sizeof(float) * xm.size());
+                ggml_backend_tensor_set(tid, idsm, 0, sizeof(idsm));
+                ggml_backend_tensor_set(tw,  wm,   0, sizeof(wm));
+
+                atlas::atlas_set_gpu_cache_active(enable_gpu ? 1 : 0);
+                atlas::atlas_set_is_decode(enable_gpu ? 1 : 0);
+                ggml_backend_cuda_atlas_moe_set_active(enable_gpu ? 1 : 0);
+                ggml_backend_cuda_atlas_moe_set_decode(enable_gpu ? 1 : 0);
+
+                CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+                std::vector<float> res(size_t(n_tok) * n_embd);
+                ggml_backend_tensor_get(total, res.data(), 0, ggml_nbytes(total));
+                ggml_backend_sched_free(sched);
+                ggml_free(gctx);
+                return res;
+            };
+
+            ggml_atlas_set_layer_gpu_miss_mask(0, 0ULL);
+            auto ref_multi    = run_coexec_multi(false);
+            auto coexec_multi = run_coexec_multi(true);
+            float max_diff_multi = 0.0f;
+            for (size_t i = 0; i < ref_multi.size(); ++i) {
+                CHECK(std::isfinite(coexec_multi[i]));
+                max_diff_multi = std::max(max_diff_multi, std::fabs(ref_multi[i] - coexec_multi[i]));
+            }
+            CHECK(max_diff_multi < 5e-2f);
+
+            // Ring-buffer eviction (>16 slots) must clear evicted (layer, eid) scratch bit
+            for (int e = 10; e < 28; ++e) {
+                const int src_e = e % n_exp;
+                CHECK(ggml_backend_cuda_atlas_moe_stage_miss_async(
+                    0, e,
+                    raw_gate.data() + src_e * exp_bytes_g, exp_bytes_g,
+                    raw_up.data()   + src_e * exp_bytes_g, exp_bytes_g,
+                    raw_down.data() + src_e * exp_bytes_d, exp_bytes_d));
+            }
+            CHECK(ggml_atlas_is_scratch_expert(0, 1) == 0);
+
+            ggml_backend_cuda_atlas_moe_clear_scratch_layer(0);
+            CHECK(ggml_atlas_is_scratch_expert(0, 27) == 0);
+            ggml_atlas_set_layer_gpu_miss_mask(0, 0ULL);
+            ggml_backend_cuda_atlas_moe_set_active(0);
+            ggml_backend_cuda_atlas_moe_set_decode(0);
+            ggml_backend_cuda_atlas_moe_set_arena(0, 0, 0);
+            atlas::atlas_set_gpu_cache_active(0);
+            atlas::atlas_set_is_decode(0);
+            ::atlas_set_expert_gpu_slot(0, 0, -1);
+            ucache.shutdown();
+            ggml_backend_buffer_free(wbuf);
+            ggml_free(wctx);
+            ggml_backend_free(cuda);
+            ggml_backend_free(cpu);
+#else
+            std::fprintf(stderr, "SKIP: [Gate 61-CUDA] Co-Exec MoE v2 GPU+CPU Split Parity (built without GGML_USE_CUDA)\n");
+            ++cuda_gates_skipped;
+#endif
+            ggml_atlas_set_coexec_overlap(0);
+            std::printf("[Gate 61] Co-Exec MoE v2 Split-Miss Staging + CPU Mask Zero-Double-Count Parity PASS\n");
+        }
+
+        // Gate 63: v0.18.0 TurboQuant-Hadamard Q4_0 KV FlashAttention Parity + CUDA Graph MoE Capture/Replay + Adaptive Draft Depth Clamp
+        {
+            // 1) Adaptive Draft Depth + AtlasSyntaxGuard clamp test
+            {
+                atlas::Config cfg_ad;
+                cfg_ad.atlas_adaptive_draft = true;
+                atlas::Runtime rt_ad(cfg_ad);
+                rt_ad.current_draft_n = 1;
+                rt_ad.rolling_acceptance = 0.85;
+                atlas::AtlasSyntaxGuard sg;
+                // Prose high acceptance -> ramps up to spec_n_max=4
+                atlas_update_adaptive_draft_depth(rt_ad, sg, 4, 2, 2);
+                atlas_update_adaptive_draft_depth(rt_ad, sg, 4, 2, 2);
+                atlas_update_adaptive_draft_depth(rt_ad, sg, 4, 2, 2);
+                CHECK(rt_ad.current_draft_n == 4);
+
+                // Entering JSON KV / brace -> clamped to 1
+                sg.update("{\"tool\":");
+                CHECK(sg.active() && sg.domain_id() == 2);
+                atlas_update_adaptive_draft_depth(rt_ad, sg, 4, 2, 2);
+                CHECK(rt_ad.current_draft_n == 1);
+
+                // Closing JSON and entering code fence -> clamped <= 2
+                sg.update("1}");
+                CHECK(!sg.active());
+                rt_ad.current_draft_n = 4;
+                sg.update("```cpp\n");
+                CHECK(sg.active() && sg.domain_id() == 1);
+                atlas_update_adaptive_draft_depth(rt_ad, sg, 4, 2, 2);
+                CHECK(rt_ad.current_draft_n == 2);
+
+                // Closing code fence + reasoning tag + low acceptance decay
+                sg.update("```<think>");
+                CHECK(!sg.active() && sg.domain_id() == 3);
+                rt_ad.rolling_acceptance = 0.10;
+                atlas_update_adaptive_draft_depth(rt_ad, sg, 4, 0, 2);
+                CHECK(rt_ad.current_draft_n == 1);
+            }
+
+#if defined(GGML_USE_CUDA)
+            {
+                ggml_backend_t cuda = ggml_backend_cuda_init(0);
+                CHECK(cuda != nullptr);
+
+                // 2) TurboQuant-Hadamard Q4_0 KV cache FlashAttention CUDA parity vs F16 (cos > 0.99)
+                auto build_hadamard_mat = [](int n) -> std::vector<float> {
+                    std::vector<float> h(size_t(n) * n, 0.0f);
+                    h[0] = 1.0f / std::sqrt(float(n));
+                    for (int s = 1; s < n; s *= 2) {
+                        for (int i = 0; i < s; ++i) {
+                            for (int j = 0; j < s; ++j) {
+                                const float val = h[size_t(i) * n + j];
+                                h[size_t(i + s) * n + j]       =  val;
+                                h[size_t(i) * n + (j + s)]     =  val;
+                                h[size_t(i + s) * n + (j + s)] = -val;
+                            }
+                        }
+                    }
+                    return h;
+                };
+
+                auto run_fa_kv = [&](bool use_turbo4_hadamard, int n_q) -> std::vector<float> {
+                    const int D = 128, n_kv = 64, nh_q = 8, nh_kv = 1;
+                    const int n_q_pad = GGML_PAD(n_q, 64);
+                    struct ggml_init_params gp = { 8 * 1024 * 1024, nullptr, true };
+                    struct ggml_context * gctx = ggml_init(gp);
+                    struct ggml_tensor * q    = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, D, n_q, nh_q, 1);
+                    struct ggml_tensor * kf   = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, D, n_kv, nh_kv, 1);
+                    struct ggml_tensor * vf   = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, D, n_kv, nh_kv, 1);
+                    struct ggml_tensor * mask = ggml_new_tensor_4d(gctx, GGML_TYPE_F16, n_kv, n_q_pad, 1, 1);
+                    struct ggml_tensor * rot  = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, D, D);
+                    ggml_set_input(q); ggml_set_input(kf); ggml_set_input(vf);
+                    ggml_set_input(mask); ggml_set_input(rot);
+
+                    struct ggml_tensor * q_in = q;
+                    struct ggml_tensor * k_in = kf;
+                    struct ggml_tensor * v_in = vf;
+                    if (use_turbo4_hadamard) {
+                        auto apply_rot = [&](struct ggml_tensor * t) -> struct ggml_tensor * {
+                            struct ggml_tensor * r = ggml_reshape_2d(gctx, t, D, ggml_nelements(t) / D);
+                            r = ggml_mul_mat(gctx, rot, r);
+                            ggml_mul_mat_set_hint(r, GGML_HINT_SRC0_IS_HADAMARD);
+                            return ggml_reshape_4d(gctx, r, t->ne[0], t->ne[1], t->ne[2], t->ne[3]);
+                        };
+                        q_in = apply_rot(q);
+                        k_in = apply_rot(kf);
+                        v_in = apply_rot(vf);
+                    }
+                    const enum ggml_type kv_t = use_turbo4_hadamard ? GGML_TYPE_Q4_0 : GGML_TYPE_F16;
+                    struct ggml_tensor * k = ggml_cast(gctx, k_in, kv_t);
+                    struct ggml_tensor * v = ggml_cast(gctx, v_in, kv_t);
+                    struct ggml_tensor * fa = ggml_flash_attn_ext(gctx, q_in, k, v, mask, 1.0f / std::sqrt(float(D)), 0.0f, 0.0f);
+                    ggml_flash_attn_ext_set_prec(fa, GGML_PREC_F32);
+                    struct ggml_tensor * out_t = fa;
+                    if (use_turbo4_hadamard) {
+                        struct ggml_tensor * r = ggml_cont_2d(gctx, fa, D, ggml_nelements(fa) / D);
+                        r = ggml_mul_mat(gctx, rot, r);
+                        ggml_mul_mat_set_hint(r, GGML_HINT_SRC0_IS_HADAMARD);
+                        out_t = ggml_reshape_4d(gctx, r, fa->ne[0], fa->ne[1], fa->ne[2], fa->ne[3]);
+                    }
+                    ggml_set_output(out_t);
+                    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(gctx, cuda);
+                    CHECK(buf != nullptr);
+
+                    std::vector<float> q_h(size_t(D) * n_q * nh_q), k_h(size_t(D) * n_kv), v_h(size_t(D) * n_kv);
+                    for (size_t i = 0; i < q_h.size(); ++i) q_h[i] = 0.35f * std::sin(float((i * 7 + 3) % 89) * 0.13f);
+                    for (int t = 0; t < n_kv; ++t) {
+                        for (int d = 0; d < D; ++d) {
+                            k_h[size_t(t) * D + d] = 0.25f * std::cos(float((d * 11 + t * 3) % 97) * 0.11f);
+                            v_h[size_t(t) * D + d] = 0.25f * std::sin(float(d * 5 + 1) * 0.17f) * (0.7f + 0.3f * std::cos(float(t) * 0.23f));
+                        }
+                        // Inject an outlier channel to verify Hadamard rotation smooths Q4_0 quantization error
+                        k_h[size_t(t) * D + 3] *= 4.0f;
+                        v_h[size_t(t) * D + 5] *= 4.0f;
+                    }
+                    std::vector<ggml_fp16_t> mask_h(size_t(n_kv) * n_q_pad, ggml_fp32_to_fp16(0.0f));
+                    std::vector<float> rot_h = build_hadamard_mat(D);
+
+                    ggml_backend_tensor_set(q,    q_h.data(),    0, q_h.size() * sizeof(float));
+                    ggml_backend_tensor_set(kf,   k_h.data(),    0, k_h.size() * sizeof(float));
+                    ggml_backend_tensor_set(vf,   v_h.data(),    0, v_h.size() * sizeof(float));
+                    ggml_backend_tensor_set(mask, mask_h.data(), 0, mask_h.size() * sizeof(ggml_fp16_t));
+                    ggml_backend_tensor_set(rot,  rot_h.data(),  0, rot_h.size() * sizeof(float));
+
+                    struct ggml_cgraph * gf = ggml_new_graph(gctx);
+                    ggml_build_forward_expand(gf, out_t);
+                    CHECK(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+
+                    std::vector<float> out(ggml_nelements(out_t));
+                    ggml_backend_tensor_get(out_t, out.data(), 0, out.size() * sizeof(float));
+                    ggml_backend_buffer_free(buf);
+                    ggml_free(gctx);
+                    return out;
+                };
+
+                for (int n_q : {1, 4}) {
+                    std::vector<float> out_f16 = run_fa_kv(false, n_q);
+                    std::vector<float> out_t4  = run_fa_kv(true,  n_q);
+                    CHECK(out_f16.size() == out_t4.size() && !out_f16.empty());
+                    double dot = 0.0, n1 = 0.0, n2 = 0.0;
+                    for (size_t i = 0; i < out_f16.size(); ++i) {
+                        CHECK(std::isfinite(out_t4[i]) && std::isfinite(out_f16[i]));
+                        dot += double(out_f16[i]) * double(out_t4[i]);
+                        n1  += double(out_f16[i]) * double(out_f16[i]);
+                        n2  += double(out_t4[i])  * double(out_t4[i]);
+                    }
+                    const double cos_sim = dot / (std::sqrt(n1 * n2) + 1e-12);
+                    CHECK(cos_sim > 0.99);
+                }
+
+                // 3) CUDA Graph Capture & Replay Parity for ATLAS_CUDA_OP_MOE_CACHE / CAR_SELECT / RENORM / ROUTER_LOOKAHEAD
+                {
+                    const int n_embd = 256, n_ff = 256, n_exp = 8, K = 4;
+                    const enum ggml_type qtype = GGML_TYPE_Q4_0;
+                    const size_t exp_bytes_g = ggml_row_size(qtype, n_embd) * n_ff;
+                    const size_t exp_bytes_d = ggml_row_size(qtype, n_ff) * n_embd;
+
+                    std::vector<uint8_t> raw_gate(n_exp * exp_bytes_g), raw_up(n_exp * exp_bytes_g), raw_down(n_exp * exp_bytes_d);
+                    auto qfill = [&](std::vector<uint8_t> & dst, int rows, int cols, int seed) {
+                        std::vector<float> tmp(size_t(rows) * cols);
+                        for (size_t i = 0; i < tmp.size(); ++i) tmp[i] = 0.12f * std::sin(float((i * 23 + seed) % 101) * 0.1f);
+                        ggml_quantize_chunk(qtype, tmp.data(), dst.data(), 0, rows, cols, nullptr);
+                    };
+                    qfill(raw_gate, n_exp * n_ff, n_embd, 7);
+                    qfill(raw_up,   n_exp * n_ff, n_embd, 19);
+                    qfill(raw_down, n_exp * n_embd, n_ff, 37);
+
+                    atlas::UnifiedTieredExpertCache gcache;
+                    atlas::UnifiedTieredExpertCache::LayerMeta lm;
+                    lm.gate_base = raw_gate.data(); lm.gate_expert_bytes = exp_bytes_g; lm.gate_type = qtype;
+                    lm.up_base   = raw_up.data();   lm.up_expert_bytes   = exp_bytes_g; lm.up_type   = qtype;
+                    lm.down_base = raw_down.data(); lm.down_expert_bytes = exp_bytes_d; lm.down_type = qtype;
+                    lm.n_embd = n_embd; lm.n_ff = n_ff;
+                    CHECK(gcache.init(4 * 1024 * 1024ULL, 0, lm.slot_bytes(), 64.0f));
+                    gcache.register_layer_weights(2, lm);
+                    for (int e = 0; e < n_exp; ++e) CHECK(gcache.access_and_promote(2, e, false, true));
+
+                    CHECK(ggml_backend_cuda_atlas_moe_set_arena(gcache.vram_dev_base(), gcache.slot_stride_bytes(), 4));
+                    CHECK(ggml_backend_cuda_atlas_moe_set_layer_meta(2, qtype, qtype, qtype, n_embd, n_ff, 0ULL, lm.up_offset(), lm.down_offset()));
+                    ggml_backend_cuda_atlas_moe_sync_lut(gcache.vram_lut_flat(), 4, atlas::UnifiedTieredExpertCache::MAX_EXPERTS);
+
+                    struct ggml_init_params gp = { 8 * 1024 * 1024, nullptr, true };
+                    struct ggml_context * gctx = ggml_init(gp);
+                    struct ggml_tensor * tx  = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, n_embd, 1, 1);
+                    struct ggml_tensor * tid = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, K, 1);
+                    struct ggml_tensor * tw  = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, 1, K, 1);
+                    struct ggml_tensor * gw  = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, n_embd, n_exp);
+                    ggml_set_input(tx); ggml_set_input(tid); ggml_set_input(tw); ggml_set_input(gw);
+
+                    struct ggml_tensor * car_args[2] = { tid, tw };
+                    struct ggml_tensor * sel_car = ggml_custom_4d(gctx, GGML_TYPE_I32, K, 1, 1, 1, car_args, 2, nullptr, 1, nullptr);
+                    sel_car->op_params[6] = 0x41544C41;
+                    sel_car->op_params[7] = 0x4D434152; // ATLAS_CUDA_OP_MOE_CAR_SELECT
+                    sel_car->op_params[8] = 2;
+                    sel_car->op_params[9] = n_exp;
+                    sel_car->op_params[10] = 0;
+
+                    struct ggml_tensor * w_args[2] = { tw, tid };
+                    struct ggml_tensor * w_renorm = ggml_custom_4d(gctx, GGML_TYPE_F32, 1, K, 1, 1, w_args, 2, nullptr, 1, nullptr);
+                    w_renorm->op_params[6] = 0x41544C41;
+                    w_renorm->op_params[7] = 0x4D524E4D; // ATLAS_CUDA_OP_MOE_RENORM
+                    w_renorm->op_params[8] = 2;
+                    w_renorm->op_params[9] = n_exp;
+                    w_renorm->op_params[10] = 0;
+
+                    struct ggml_tensor * lk_args[2] = { tx, gw };
+                    struct ggml_tensor * lookahead = ggml_custom_4d(gctx, GGML_TYPE_I32, K, 1, 1, 1, lk_args, 2, nullptr, 1, nullptr);
+                    lookahead->op_params[6] = 0x41544C41;
+                    lookahead->op_params[7] = 0x524C4B48; // ATLAS_CUDA_OP_ROUTER_LOOKAHEAD
+                    lookahead->op_params[8] = 3;
+                    lookahead->op_params[9] = K;
+
+                    struct ggml_tensor * moe_args[3] = { tx, sel_car, w_renorm };
+                    struct ggml_tensor * gpu_moe = ggml_custom_4d(gctx, GGML_TYPE_F32, n_embd, 1, 1, 1, moe_args, 3, nullptr, 1, nullptr);
+                    gpu_moe->op_params[6] = 0x41544C41;
+                    gpu_moe->op_params[7] = 0x534D4F45; // ATLAS_CUDA_OP_MOE_CACHE
+                    gpu_moe->op_params[8] = 2;
+                    gpu_moe->op_params[9] = n_exp;
+                    gpu_moe->op_params[10] = 0;
+
+                    ggml_set_output(sel_car);
+                    ggml_set_output(w_renorm);
+                    ggml_set_output(lookahead);
+                    ggml_set_output(gpu_moe);
+
+                    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(gctx, cuda);
+                    CHECK(buf != nullptr);
+
+                    std::vector<float> x1(n_embd), x2(n_embd), gh(size_t(n_embd) * n_exp);
+                    for (int i = 0; i < n_embd; ++i) {
+                        x1[i] = 0.30f * std::sin(float(i) * 0.07f);
+                        x2[i] = 0.30f * std::cos(float(i) * 0.11f);
+                    }
+                    for (size_t i = 0; i < gh.size(); ++i) gh[i] = 0.1f * std::sin(float((i * 13 + 5) % 97) * 0.1f);
+                    const int32_t ids_g[4] = { 0, 2, 4, 6 };
+                    const float   w_g[4]   = { 0.45f, 0.25f, 0.20f, 0.10f };
+
+                    struct ggml_cgraph * gf = ggml_new_graph(gctx);
+                    ggml_build_forward_expand(gf, lookahead);
+                    ggml_build_forward_expand(gf, gpu_moe);
+
+                    ggml_atlas_set_n_layers(48);
+                    ggml_atlas_set_moe_decode_state(1, 10);
+                    ggml_atlas_set_car_config(0, 3.0f);
+                    ggml_atlas_set_pilot_lookahead(1);
+                    ggml_backend_cuda_atlas_moe_set_active(1);
+                    ggml_backend_cuda_atlas_moe_set_decode(1);
+
+                    // Eager reference (CUDA Graph disabled) for x1 and x2
+                    ggml_atlas_set_cuda_graph_moe(0);
+                    ggml_backend_tensor_set(tid, ids_g, 0, sizeof(ids_g));
+                    ggml_backend_tensor_set(tw,  w_g,   0, sizeof(w_g));
+                    ggml_backend_tensor_set(gw,  gh.data(), 0, gh.size() * sizeof(float));
+
+                    ggml_backend_tensor_set(tx, x1.data(), 0, x1.size() * sizeof(float));
+                    CHECK(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+                    std::vector<float> eager1(n_embd);
+                    int32_t eager_lk1[4] = {};
+                    ggml_backend_tensor_get(gpu_moe, eager1.data(), 0, eager1.size() * sizeof(float));
+                    ggml_backend_tensor_get(lookahead, eager_lk1, 0, sizeof(eager_lk1));
+
+                    ggml_backend_tensor_set(tx, x2.data(), 0, x2.size() * sizeof(float));
+                    CHECK(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+                    std::vector<float> eager2(n_embd);
+                    int32_t eager_lk2[4] = {};
+                    ggml_backend_tensor_get(gpu_moe, eager2.data(), 0, eager2.size() * sizeof(float));
+                    ggml_backend_tensor_get(lookahead, eager_lk2, 0, sizeof(eager_lk2));
+
+                    // Enable CUDA Graph MoE: call 1 warms properties, call 2 captures graph, call 3 replays with x2
+                    ggml_atlas_set_cuda_graph_moe(1);
+                    CHECK(ggml_atlas_get_cuda_graph_moe() == 1);
+
+                    ggml_backend_tensor_set(tx, x1.data(), 0, x1.size() * sizeof(float));
+                    CHECK(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS); // warmup 1
+                    CHECK(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS); // capture + run x1
+                    std::vector<float> cap1(n_embd);
+                    ggml_backend_tensor_get(gpu_moe, cap1.data(), 0, cap1.size() * sizeof(float));
+
+                    ggml_backend_tensor_set(tx, x2.data(), 0, x2.size() * sizeof(float));
+                    CHECK(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS); // replay with x2
+                    std::vector<float> replay2(n_embd);
+                    int32_t replay_lk2[4] = {};
+                    ggml_backend_tensor_get(gpu_moe, replay2.data(), 0, replay2.size() * sizeof(float));
+                    ggml_backend_tensor_get(lookahead, replay_lk2, 0, sizeof(replay_lk2));
+
+                    for (int i = 0; i < n_embd; ++i) {
+                        CHECK(std::fabs(eager1[i] - cap1[i]) < 1e-5f);
+                        CHECK(std::fabs(eager2[i] - replay2[i]) < 1e-5f);
+                    }
+                    for (int k = 0; k < K; ++k) {
+                        CHECK(eager_lk2[k] == replay_lk2[k]);
+                    }
+                    int32_t mb_graph[4] = { -1, -1, -1, -1 };
+                    CHECK(ggml_backend_cuda_atlas_poll_pilot_mailbox(3, mb_graph, K) == K);
+                    for (int k = 0; k < K; ++k) {
+                        CHECK(mb_graph[k] == replay_lk2[k]);
+                    }
+
+                    ggml_atlas_set_cuda_graph_moe(0);
+                    ggml_atlas_set_pilot_lookahead(0);
+                    ggml_atlas_reset_moe_decode_state();
+                    ggml_atlas_set_moe_decode_state(0, 0);
+                    ggml_backend_cuda_atlas_moe_set_active(0);
+                    ggml_backend_cuda_atlas_moe_set_decode(0);
+                    ggml_backend_cuda_atlas_moe_set_arena(0, 0, 0);
+                    gcache.shutdown();
+                    ggml_backend_buffer_free(buf);
+                    ggml_free(gctx);
+                }
+                ggml_backend_free(cuda);
+            }
+#else
+            std::fprintf(stderr, "SKIP: [Gate 63-CUDA] TurboQuant-Hadamard Q4_0 FA & CUDA Graph MoE Capture/Replay (built without GGML_USE_CUDA)\n");
+            ++cuda_gates_skipped;
+#endif
+            std::printf("[Gate 63] TurboQuant-Hadamard Q4_0 KV FA Parity + CUDA Graph MoE + Adaptive Draft Clamp PASS\n");
+        }
+
+        // Gate 64: v0.18.0 Pinned DirectExpertArena Resident Lease + UnifiedTieredExpertCache External Lease Pin/Release & Shape Guard
+        {
+            std::string g64_aexp;
+            if (const char * td = std::getenv("TEMP")) {
+                g64_aexp = std::string(td) + "\\gate64_lease_test.aexp";
+            } else {
+                g64_aexp = "/tmp/gate64_lease_test.aexp";
+            }
+            const uint32_t span = 4096U;
+            const uint32_t ne = 3;
+            std::vector<atlas::DirectExpertArena::AexpEntry> ents(ne);
+            std::vector<uint8_t> pay(ne * span, 0);
+            for (uint32_t e = 0; e < ne; ++e) {
+                ents[e].file_offset = 4096ULL + uint64_t(e) * span;
+                ents[e].span_4k     = span;
+                ents[e].gate_off    = 0;   ents[e].gate_len = 64; ents[e].gate_type = uint16_t(GGML_TYPE_Q2_0);
+                ents[e].up_off      = 64;  ents[e].up_len   = 64; ents[e].up_type   = uint16_t(GGML_TYPE_Q2_0);
+                ents[e].down_off    = 128; ents[e].down_len = 64; ents[e].down_type = uint16_t(GGML_TYPE_Q2_0);
+                std::memset(pay.data() + size_t(e) * span, int(0x11 + e * 0x22), 256);
+            }
+            {
+                atlas::DirectExpertArena::AexpHeader hdr{};
+                std::memcpy(hdr.magic, "AEXP0001", 8);
+                hdr.version       = 1;
+                hdr.flags_and_off = 0U;
+                hdr.n_layers      = 1;
+                hdr.n_experts     = ne;
+                hdr.dir_offset    = 64;
+                hdr.data_offset   = 4096;
+                std::FILE * fp = std::fopen(g64_aexp.c_str(), "wb");
+                CHECK(fp != nullptr);
+                std::fwrite(&hdr, sizeof(hdr), 1, fp);
+                std::fwrite(ents.data(), sizeof(ents[0]), ents.size(), fp);
+                const size_t wr = sizeof(hdr) + ents.size() * sizeof(ents[0]);
+                if (4096 > wr) {
+                    std::vector<uint8_t> pad(4096 - wr, 0);
+                    std::fwrite(pad.data(), 1, pad.size(), fp);
+                }
+                std::fwrite(pay.data(), 1, pay.size(), fp);
+                std::fclose(fp);
+            }
+            {
+                atlas::DirectExpertArena arena;
+                // n_slots=2 with 3 experts forces eviction when all 3 are accessed sequentially
+                CHECK(arena.init(g64_aexp.c_str(), 0, 2, 0, int(ne)));
+                const void * ptr = nullptr; int32_t et = 0; size_t sb = 0;
+                CHECK(arena.acquire_expert(0, 0, 0, false, &ptr, &et, &sb));
+                const void * lease_ptrs[3] = {};
+                size_t lease_sizes[3] = {};
+                const int lease_slot = arena.acquire_resident_lease(0, 0, lease_ptrs, lease_sizes);
+                CHECK(lease_slot >= 0);
+                CHECK(lease_ptrs[0] && static_cast<const uint8_t *>(lease_ptrs[0])[0] == 0x11);
+                CHECK(lease_sizes[0] == 64 && lease_sizes[1] == 64 && lease_sizes[2] == 64);
+
+                // Force eviction pressure while expert 0 is pinned by lease_slot: expert 0 MUST remain intact
+                CHECK(arena.acquire_expert(0, 0, 1, false, &ptr, &et, &sb));
+                CHECK(arena.acquire_expert(0, 0, 2, false, &ptr, &et, &sb));
+                CHECK(arena.is_resident_fast(0, 0));
+                CHECK(static_cast<const uint8_t *>(lease_ptrs[0])[0] == 0x11);
+
+                arena.release_slot(lease_slot);
+                arena.shutdown();
+            }
+            std::remove(g64_aexp.c_str());
+
+            // UnifiedTieredExpertCache external lease acquire/release + byte-size mismatch guard
+            {
+                atlas::UnifiedTieredExpertCache ucache;
+                ucache.init(0, 0, 4096);
+                atlas::UnifiedTieredExpertCache::LayerMeta lm;
+                lm.gate_expert_bytes = 64;
+                lm.up_expert_bytes   = 64;
+                lm.down_expert_bytes = 64;
+                ucache.register_layer_weights(0, lm);
+
+                uint8_t dummy_buf[64];
+                std::memset(dummy_buf, 0x3C, sizeof(dummy_buf));
+                int active_pins = 0;
+                bool inject_mismatch = false;
+                ucache.set_external_expert_lease(
+                    [&](int layer, int expert, const void * out_ptrs[3], size_t out_sizes[3]) -> int64_t {
+                        (void) layer; (void) expert;
+                        ++active_pins;
+                        out_ptrs[0] = dummy_buf; out_sizes[0] = inject_mismatch ? 32 : 64;
+                        out_ptrs[1] = dummy_buf; out_sizes[1] = 64;
+                        out_ptrs[2] = dummy_buf; out_sizes[2] = 64;
+                        return 77;
+                    },
+                    [&](int64_t tok) {
+                        CHECK(tok == 77);
+                        --active_pins;
+                    });
+
+                const void * ptrs[3] = {};
+                size_t sizes[3] = {};
+                int64_t tok = -1;
+                CHECK(ucache.acquire_host_expert_lease(0, 0, ptrs, sizes, &tok));
+                CHECK(tok == 77 && active_pins == 1);
+                ucache.release_host_expert_lease(tok);
+                CHECK(active_pins == 0);
+
+                inject_mismatch = true;
+                tok = -1;
+                CHECK(!ucache.acquire_host_expert_lease(0, 0, ptrs, sizes, &tok));
+                CHECK(tok == -1 && active_pins == 0); // shape guard rejects AND never leaks pin
+            }
+            std::printf("[Gate 64] Pinned DirectArena Resident Lease + External Lease Shape/Leak Guard PASS\n");
+        }
     }
 
     if (cuda_gates_skipped > 0) {
         std::fprintf(stderr, "WARN: %d CUDA gate(s) SKIPPED (built without GGML_USE_CUDA / Linux CUDA); NOT reporting full PASS.\n", cuda_gates_skipped);
-        std::printf("SKIP: partial pass (%d CUDA gate(s) skipped: Gates 37/38/40/41/42-CUDA/43/57-CUDA require GGML_USE_CUDA)\n", cuda_gates_skipped);
+        std::printf("SKIP: partial pass (%d CUDA gate(s) skipped: Gates 37/38/40/41/42-CUDA/43/57-CUDA/60-CUDA/61-CUDA/63-CUDA require GGML_USE_CUDA)\n", cuda_gates_skipped);
         return 0;
     }
 
-    std::puts("PASS: native async hints, failure, bounds, cancellation, confidence, router boundaries, P2 GPU binding, P3 async transfer, CUDA primary ctx scheduling, TLEP slack & consensus & rollback, AtlasHybridStateCache, sliding window, K_tail=2 boundary, dynamic VRAM headroom guard, zero-copy state persistence, vec_dot_x4 0-ulp parity, Phase 10 Tiered KV state machine, Dual-Cursor Re-quantizer, MoE-aware Dynamic EV controller, Zero-Cost KV rollback, DirectStorage BypassIO streamer, AVX-512 VNNI bit-exact parity, Phase 11 nrc=2 weight sharing parity, Phase 11 Zero-VRAM PLD draft engine, Phase 14 Dynamic Cascading 3-Tier MoE Working Set, Gate 29 Dual-Priority DirectStorage Zero-Copy Promotion, Gate 30 Phase 16 io_uring DMA & Zero-OOM Elastic Watermarking, Gate 32-34 Phase 17 Unified CUDA+RAM ClassLRU & Lockless Mailbox & Adaptive CPU Share, Gate 35-40 FFN Chunking + FP8 E4M3 + CUDA Odd/Empty MoE + Fused HC + MTP GDN Rollback + Real Tier-0 CUDA+CPU Split MoE Parity, Gate 41-44 Phase 18 3-Tensor NVMe-to-VRAM DMA + Layer-Concentrated Mask & Adaptive RAM Guard + Long-Context FP8 VEC & Multi-Token BS=2..4 GPU+CPU MoE Parity + Hierarchical PrefixCache KV Tree Forking, Gate 45 v0.16.1 IQ4_XS 4-Row AVX2/AVX-512 0-ULP Parity, Gate 46 v0.16.2 IQ3_S 4-Row AVX2 0-ULP Parity, Gate 47 v0.16.3 512-bit AVX-512 IQ4_XS+IQ3_XXS 0-ULP Parity, Gate 48 v0.16.3 Zero-Copy Hot-RAM Planner, Gate 49 v0.16.3 MoE 512E K-Floor + Weight Renorm, Gate 50 v0.17.0 6x SIMD _x4 Kernels + Q2_0 Parity, Gate 51 v0.17.0 PLE 32MiB LRU 0-Diff Parity, Gate 52 v0.17.0 DirectArena SLRU + q2_0_q8_K + .aexp MUL_MAT_ID Parity, Gate 53 v0.17.0 GSQ-RCO K=3 Realignment + CAR-R1Anc-Top10 Parity, Gate 54 v0.17.0 blk.48 K=2 + ColdCap(1,5) + MTP-aexp offset=48 Parity, Gate 55 v0.17.0 AtlasSyntaxGuard + Overdrive entropy-k1 Parity, Gate 56 v0.17.1 Dual-Pool DirectExpertArena + 40L/256E Safe CAR/Entropy-K1 Parity, Gate 57 P2 n_parallel=2 Slot/seq_id Isolation + Multi-Token CAR/Renorm + 128L Mask ABI Parity, Gate 58 512E Coherence Guards + 256E MTP K=2 + quick_evict/Mask + CUDA FP8 FlashAttn Parity");
+    std::puts("PASS: native async hints, failure, bounds, cancellation, confidence, router boundaries, P2 GPU binding, P3 async transfer, CUDA primary ctx scheduling, TLEP slack & consensus & rollback, AtlasHybridStateCache, sliding window, K_tail=2 boundary, dynamic VRAM headroom guard, zero-copy state persistence, vec_dot_x4 0-ulp parity, Phase 10 Tiered KV state machine, Dual-Cursor Re-quantizer, MoE-aware Dynamic EV controller, Zero-Cost KV rollback, DirectStorage BypassIO streamer, AVX-512 VNNI bit-exact parity, Phase 11 nrc=2 weight sharing parity, Phase 11 Zero-VRAM PLD draft engine, Phase 14 Dynamic Cascading 3-Tier MoE Working Set, Gate 29 Dual-Priority DirectStorage Zero-Copy Promotion, Gate 30 Phase 16 io_uring DMA & Zero-OOM Elastic Watermarking, Gate 32-34 Phase 17 Unified CUDA+RAM ClassLRU & Lockless Mailbox & Adaptive CPU Share, Gate 35-40 FFN Chunking + FP8 E4M3 + CUDA Odd/Empty MoE + Fused HC + MTP GDN Rollback + Real Tier-0 CUDA+CPU Split MoE Parity, Gate 41-44 Phase 18 3-Tensor NVMe-to-VRAM DMA + Layer-Concentrated Mask & Adaptive RAM Guard + Long-Context FP8 VEC & Multi-Token BS=2..4 GPU+CPU MoE Parity + Hierarchical PrefixCache KV Tree Forking, Gate 45 v0.16.1 IQ4_XS 4-Row AVX2/AVX-512 0-ULP Parity, Gate 46 v0.16.2 IQ3_S 4-Row AVX2 0-ULP Parity, Gate 47 v0.16.3 512-bit AVX-512 IQ4_XS+IQ3_XXS 0-ULP Parity, Gate 48 v0.16.3 Zero-Copy Hot-RAM Planner, Gate 49 v0.16.3 MoE 512E K-Floor + Weight Renorm, Gate 50 v0.17.0 6x SIMD _x4 Kernels + Q2_0 Parity, Gate 51 v0.17.0 PLE 32MiB LRU 0-Diff Parity, Gate 52 v0.17.0 DirectArena SLRU + q2_0_q8_K + .aexp MUL_MAT_ID Parity, Gate 53 v0.17.0 GSQ-RCO K=3 Realignment + CAR-R1Anc-Top10 Parity, Gate 54 v0.17.0 blk.48 K=2 + ColdCap(1,5) + MTP-aexp offset=48 Parity, Gate 55 v0.17.0 AtlasSyntaxGuard + Overdrive entropy-k1 Parity, Gate 56 v0.17.1 Dual-Pool DirectExpertArena + 40L/256E Safe CAR/Entropy-K1 Parity, Gate 57 P2 n_parallel=2 Slot/seq_id Isolation + Multi-Token CAR/Renorm + 128L Mask ABI Parity, Gate 58 512E Coherence Guards + 256E MTP K=2 + quick_evict/Mask + CUDA FP8 FlashAttn Parity, Gate 59 v0.18.0 Expert Atlas Round-Trip/Guards/Ranking/JSON/Hydration, Gate 60 v0.18.0 PILOT-Next Prefetch & CUDA Lookahead Parity, Gate 61 v0.18.0 Co-Exec MoE v2 Split-Miss Staging & Parity, Gate 63 v0.18.0 TurboQuant-Hadamard Q4_0 FA & CUDA Graph MoE & Adaptive Draft Clamp, Gate 64 Pinned DirectArena Resident Lease & External Lease Shape Guard");
     return 0;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "TEST FAILED: %s\n", e.what());

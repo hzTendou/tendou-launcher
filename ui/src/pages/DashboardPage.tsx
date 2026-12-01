@@ -1,6 +1,7 @@
-import React from 'react';
-import { Cpu, Database, HardDrive, Layers, Thermometer, Zap } from 'lucide-react';
-import type { StudioState, TelemetrySnapshot } from '../types/api';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Activity, Cpu, Database, HardDrive, Layers, RefreshCw, Thermometer, Zap } from 'lucide-react';
+import { studioApi } from '../api/client';
+import type { ExpertAtlasResponse, StudioState, TelemetrySnapshot } from '../types/api';
 
 interface DashboardPageProps {
   studio: StudioState | null;
@@ -212,6 +213,85 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ studio, telemetry 
   const totalMoeHits = tier0Hits + tier1Hits + tier2Hits;
   const simdLabel = hw?.has_avx512_vnni ? 'AVX-512 VNNI' : hw?.has_avx2 ? 'AVX2' : 'CPU';
   const ioLabel = studio?.os === 'windows' || hw?.is_windows ? 'Direct I/O' : 'io_uring / pread';
+
+  const [expertAtlas, setExpertAtlas] = useState<ExpertAtlasResponse | null>(null);
+  const [atlasRefreshing, setAtlasRefreshing] = useState(false);
+
+  const refreshExpertAtlas = useCallback(async (signal?: AbortSignal) => {
+    setAtlasRefreshing(true);
+    try {
+      const res = await studioApi.getExpertAtlas({ signal, timeoutMs: 3000 });
+      setExpertAtlas(res);
+    } catch {
+      // keep previous snapshot when offline or aborted
+    } finally {
+      setAtlasRefreshing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    void refreshExpertAtlas(ctrl.signal);
+    const intervalMs = studio?.status === 'ready' ? 5000 : 15000;
+    const timer = window.setInterval(() => {
+      void refreshExpertAtlas(ctrl.signal);
+    }, intervalMs);
+    return () => {
+      ctrl.abort();
+      window.clearInterval(timer);
+    };
+  }, [refreshExpertAtlas, studio?.status]);
+
+  const atlasTelemetry = telemetry?.atlas;
+  const pilotHitRate = Number(
+    telemetry?.pilot_hit_rate ??
+      atlasTelemetry?.pilot_hit_rate ??
+      expertAtlas?.pilot_stats?.hit_rate ??
+      0,
+  );
+  const pilotDedupWaits = Number(
+    telemetry?.pilot_dedup_waits ??
+      atlasTelemetry?.pilot_dedup_waits ??
+      expertAtlas?.pilot_stats?.dedup_waits ??
+      0,
+  );
+  const coexecOverlapPct = Number(
+    telemetry?.coexec_overlap_pct ??
+      atlasTelemetry?.coexec_overlap_pct ??
+      expertAtlas?.coexec_stats?.overlap_pct ??
+      0,
+  );
+  const coexecGpuMisses = Number(
+    telemetry?.coexec_gpu_misses ??
+      atlasTelemetry?.coexec_gpu_misses ??
+      expertAtlas?.coexec_stats?.gpu_misses ??
+      0,
+  );
+  const warmHydrated = Number(
+    telemetry?.atlas_warm_hydrated ??
+      atlasTelemetry?.atlas_warm_hydrated ??
+      expertAtlas?.telemetry?.atlas_warm_hydrated ??
+      0,
+  );
+  const kvQuantMode = String(
+    telemetry?.kv_quant_mode ??
+      atlasTelemetry?.kv_quant_mode ??
+      expertAtlas?.telemetry?.kv_quant_mode ??
+      runCfg?.atlas_kv_quant ??
+      'auto',
+  );
+  const cudaGraphActive = Boolean(
+    telemetry?.cuda_graph_active ??
+      atlasTelemetry?.cuda_graph_active ??
+      expertAtlas?.telemetry?.cuda_graph_active ??
+      false,
+  );
+  const specCount = expertAtlas?.summary?.specialist_count ?? 0;
+  const genCount = expertAtlas?.summary?.generalist_count ?? 0;
+  const totalRoleCount = specCount + genCount;
+  const specialistPct = totalRoleCount > 0 ? (100 * specCount) / totalRoleCount : 0;
+  const topLayers = expertAtlas?.summary?.top_layers ?? [];
+  const topLayerPeakActs = topLayers.length > 0 ? Math.max(1, topLayers[0].total_activations) : 1;
 
   return (
     <div className="p-7 space-y-6 max-w-[1440px] mx-auto">
@@ -559,6 +639,157 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ studio, telemetry 
             }}
           >
             Engine: <span style={{ color: 'var(--td-ink-2)' }}>{studio?.exe_path ?? 'Auto-detected engine binary'}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* v0.18.0 Expert Atlas, PILOT-Next & Co-Exec Analytics */}
+      <div className="td-card p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+          <div className="flex items-center gap-2">
+            <Activity className="w-4 h-4" style={{ color: 'var(--td-accent)' }} />
+            <div>
+              <h2 className="text-[14px] font-semibold font-display" style={{ color: 'var(--td-ink)' }}>
+                Expert Atlas &amp; v0.18.0 Execution Telemetry
+              </h2>
+              <p className="text-[11px]" style={{ color: 'var(--td-ink-3)' }}>
+                Specialist vs generalist routing profile, layer heat concentration, PILOT-Next lookahead, and Co-Exec split-miss overlap.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className="px-2.5 py-0.5 rounded-full text-[10.5px] font-mono-num"
+              style={{
+                background: 'var(--td-surface-2)',
+                border: '1px solid var(--td-border)',
+                color: 'var(--td-ink-2)',
+              }}
+            >
+              KV {kvQuantMode.toUpperCase()}
+            </span>
+            <span
+              className="px-2.5 py-0.5 rounded-full text-[10.5px] font-mono-num"
+              style={{
+                background: cudaGraphActive ? 'var(--td-green-soft)' : 'var(--td-surface-2)',
+                border: '1px solid var(--td-border)',
+                color: cudaGraphActive ? 'var(--td-green)' : 'var(--td-ink-3)',
+              }}
+            >
+              CUDA Graph {cudaGraphActive ? 'ACTIVE' : 'OFF'}
+            </span>
+            <span
+              className="px-2.5 py-0.5 rounded-full text-[10.5px] font-mono-num"
+              style={{
+                background: expertAtlas?.engine_online ? 'var(--td-accent-soft)' : 'var(--td-surface-2)',
+                border: '1px solid var(--td-border)',
+                color: expertAtlas?.engine_online ? 'var(--td-accent)' : 'var(--td-ink-3)',
+              }}
+            >
+              {expertAtlas?.source ? `Source: ${expertAtlas.source}` : 'Offline'}
+            </span>
+            <button
+              type="button"
+              onClick={() => void refreshExpertAtlas()}
+              disabled={atlasRefreshing}
+              className="p-1.5 rounded-full cursor-pointer transition-opacity hover:opacity-80 disabled:opacity-40"
+              style={{
+                background: 'var(--td-surface-2)',
+                border: '1px solid var(--td-border)',
+                color: 'var(--td-ink-2)',
+              }}
+              title="Refresh Expert Atlas analytics"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${atlasRefreshing ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {/* Specialist vs Generalist */}
+          <div className="td-card-subtle p-4">
+            <div className="text-[11px]" style={{ color: 'var(--td-ink-3)' }}>Specialist vs Generalist</div>
+            <div className="font-mono-num text-[20px] font-semibold mt-1" style={{ color: 'var(--td-ink)' }}>
+              {specCount} <span className="text-[12px] font-normal" style={{ color: 'var(--td-ink-3)' }}>spec</span>
+              {' / '}
+              {genCount} <span className="text-[12px] font-normal" style={{ color: 'var(--td-ink-3)' }}>gen</span>
+            </div>
+            <div className="h-1.5 rounded-full overflow-hidden mt-2.5" style={{ background: 'var(--td-surface-3)' }}>
+              <div
+                className="h-full rounded-full transition-all duration-300"
+                style={{ width: `${Math.min(100, Math.max(0, specialistPct))}%`, background: 'var(--td-accent)' }}
+              />
+            </div>
+            <div className="text-[10.5px] font-mono-num mt-2" style={{ color: 'var(--td-ink-3)' }}>
+              {(expertAtlas?.total_tokens ?? 0).toLocaleString()} atlas tokens · {warmHydrated} warm hydrated
+            </div>
+          </div>
+
+          {/* Top Layer Heat */}
+          <div className="td-card-subtle p-4">
+            <div className="text-[11px]" style={{ color: 'var(--td-ink-3)' }}>Top Layer Heat</div>
+            <div className="font-mono-num text-[20px] font-semibold mt-1" style={{ color: 'var(--td-ink)' }}>
+              {expertAtlas?.summary?.top_layer !== null && expertAtlas?.summary?.top_layer !== undefined
+                ? `L${expertAtlas.summary.top_layer}`
+                : '—'}
+              <span className="text-[12px] font-normal ml-2" style={{ color: 'var(--td-accent)' }}>
+                {((expertAtlas?.summary?.top_layer_concentration ?? 0) * 100).toFixed(1)}% HHI
+              </span>
+            </div>
+            <div className="mt-2 space-y-1">
+              {topLayers.length === 0 ? (
+                <div className="text-[10.5px] font-mono-num" style={{ color: 'var(--td-ink-3)' }}>
+                  No layer routing telemetry recorded yet
+                </div>
+              ) : (
+                topLayers.slice(0, 3).map((ly) => (
+                  <div key={ly.layer} className="flex items-center gap-2 text-[10.5px] font-mono-num">
+                    <span className="w-7 shrink-0" style={{ color: 'var(--td-ink-2)' }}>L{ly.layer}</span>
+                    <div className="flex-1 h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--td-surface-3)' }}>
+                      <div
+                        className="h-full rounded-full"
+                        style={{
+                          width: `${Math.min(100, Math.max(4, (100 * ly.total_activations) / topLayerPeakActs))}%`,
+                          background: 'var(--td-blue)',
+                        }}
+                      />
+                    </div>
+                    <span className="shrink-0" style={{ color: 'var(--td-ink-3)' }}>
+                      {ly.total_activations.toLocaleString()}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* PILOT-Next Hit Rate */}
+          <div className="td-card-subtle p-4">
+            <div className="text-[11px]" style={{ color: 'var(--td-ink-3)' }}>PILOT-Next Hit Rate</div>
+            <div className="font-mono-num text-[20px] font-semibold mt-1" style={{ color: 'var(--td-green)' }}>
+              {(pilotHitRate <= 1.0 && pilotHitRate > 0 ? pilotHitRate * 100 : pilotHitRate).toFixed(1)}%
+            </div>
+            <div className="text-[11px] font-mono-num mt-2" style={{ color: 'var(--td-ink-3)' }}>
+              Dedup waits: <span style={{ color: 'var(--td-ink-2)' }}>{pilotDedupWaits.toLocaleString()}</span>
+            </div>
+            <div className="text-[10.5px] font-mono-num mt-1" style={{ color: 'var(--td-ink-3)' }}>
+              Lookahead {runCfg?.atlas_pilot_lookahead === false ? 'disabled' : 'active (L+1/L+2)'}
+            </div>
+          </div>
+
+          {/* Co-Exec Overlap */}
+          <div className="td-card-subtle p-4">
+            <div className="text-[11px]" style={{ color: 'var(--td-ink-3)' }}>Co-Exec Overlap</div>
+            <div className="font-mono-num text-[20px] font-semibold mt-1" style={{ color: 'var(--td-blue)' }}>
+              {coexecOverlapPct.toFixed(1)}%
+            </div>
+            <div className="text-[11px] font-mono-num mt-2" style={{ color: 'var(--td-ink-3)' }}>
+              GPU misses staged: <span style={{ color: 'var(--td-ink-2)' }}>{coexecGpuMisses.toLocaleString()}</span>
+            </div>
+            <div className="text-[10.5px] font-mono-num mt-1" style={{ color: 'var(--td-ink-3)' }}>
+              Split-miss {runCfg?.atlas_coexec_overlap === false ? 'disabled' : 'overlapping CPU/GPU'}
+            </div>
           </div>
         </div>
       </div>

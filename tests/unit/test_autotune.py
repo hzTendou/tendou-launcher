@@ -320,15 +320,13 @@ def test_scan_local_models_windows_shared_drive_hub(tmp_path, monkeypatch):
     gguf_env = hf_cache_dir / "Custom-35B-Q4_0.gguf"
     gguf_env.write_bytes(struct.pack("<4sIQQ", b"GGUF", 3, 500, 0))
 
-    class FakeWinPath(type(Path())):
-        @property
-        def anchor(self):
-            if str(self) == str(repo_root):
-                return str(drive_root) + os.sep
-            return super().anchor
+    class _NtOsProxy:
+        name = "nt"
 
-    monkeypatch.setattr(at, "os", os)
-    monkeypatch.setattr(os, "name", "nt")
+        def __getattr__(self, item):
+            return getattr(os, item)
+
+    monkeypatch.setattr(at, "os", _NtOsProxy())
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "custom_hf_hub"))
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "empty_user"))
     monkeypatch.delenv("HF_HOME", raising=False)
@@ -341,7 +339,7 @@ def test_scan_local_models_windows_shared_drive_hub(tmp_path, monkeypatch):
         is_windows=True, directstorage_supported=True,
     )
 
-    # Verify HF_HUB_CACHE discovery directly and <root.anchor>/huggingface/hub via FakeWinPath
+    # Verify HF_HUB_CACHE discovery directly and <root.anchor>/huggingface/hub via AnchorPatchedPath
     found_env = at.scan_local_models(base_dir=repo_root, hw=hw)
     assert any(m["filename"] == "Custom-35B-Q4_0.gguf" for m in found_env)
 
@@ -377,5 +375,70 @@ def test_resolve_model_preset_35b_via_hf_hub_cache(tmp_path, monkeypatch):
     assert resolved is not None
     assert Path(resolved[0]) == gguf_file
     assert resolved[1] == "qwen3.6-35b"
+
+
+def test_v18_autotune_atlas_usage_path_and_turbo4_kv(tmp_path):
+    from src.atlas.autotune import compute_auto_plan, derive_atlas_usage_path
+
+    usage_path = derive_atlas_usage_path(
+        "models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
+        base_dir=tmp_path,
+    )
+    assert Path(usage_path) == tmp_path / "data" / "atlas_usage" / "Qwen3.6-35B-A3B-UD-IQ4_XS.atlas_usage"
+
+    hw_8gb = HardwareProfile(
+        has_gpu=True,
+        gpu_name="NVIDIA RTX 5060 Laptop",
+        vram_total_mb=8151.0,
+        vram_free_mb=7000.0,
+        cpu_cores_physical=8,
+        cpu_cores_logical=16,
+        has_avx512_vnni=True,
+        has_avx512_vbmi=True,
+        has_avx2=True,
+        ram_total_gb=16.0,
+        ram_avail_gb=8.0,
+        is_windows=True,
+        directstorage_supported=True,
+    )
+    model_35b = ModelTopology(
+        model_path="models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
+        model_name="Qwen3.6-35B-A3B-UD-IQ4_XS",
+        architecture="qwen2moe",
+        block_count=40,
+        expert_count=256,
+        expert_used_count=8,
+        intermediate_size=512,
+        file_size_gb=16.51,
+        quant_type="IQ4_XS",
+        expert_slice_bytes=1458176,
+        is_moe=True,
+    )
+
+    # 1. Default 64K keeps fp8 safe while advertising turbo4 option
+    plan_64k = compute_auto_plan(hw_8gb, model_35b, ctx_size=65536, base_dir=tmp_path)
+    assert plan_64k.cache_type_k == "f8_e4m3"
+    assert plan_64k.cache_type_v == "f8_e4m3"
+    assert plan_64k.rationale["turbo4_kv_available"] is True
+    assert Path(plan_64k.atlas_usage_path) == tmp_path / "data" / "atlas_usage" / "Qwen3.6-35B-A3B-UD-IQ4_XS.atlas_usage"
+
+    # 2. Explicit turbo4 activates q4_0 + Hadamard
+    plan_turbo4 = compute_auto_plan(
+        hw_8gb,
+        model_35b,
+        ctx_size=65536,
+        base_dir=tmp_path,
+        explicit_kv_quant="turbo4",
+    )
+    assert plan_turbo4.cache_type_k == "q4_0"
+    assert plan_turbo4.cache_type_v == "q4_0"
+    assert plan_turbo4.atlas_kv_quant == "turbo4"
+    assert "turbo4" in plan_turbo4.rationale["kv_policy"]
+
+    # 3. 131K on 8 GiB auto-selects turbo4 (q4_0 + Hadamard)
+    plan_128k = compute_auto_plan(hw_8gb, model_35b, ctx_size=131072, base_dir=tmp_path)
+    assert plan_128k.cache_type_k == "q4_0"
+    assert plan_128k.cache_type_v == "q4_0"
+    assert plan_128k.atlas_kv_quant == "turbo4"
 
 

@@ -27,6 +27,8 @@
 #include <unistd.h>
 #include <dlfcn.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <linux/io_uring.h>
 #endif
 
@@ -89,6 +91,8 @@ typedef void (*fn_io_uring_queue_exit)(struct AppIoUring * ring);
 typedef struct io_uring_sqe * (*fn_io_uring_get_sqe)(struct AppIoUring * ring);
 typedef int (*fn_io_uring_submit)(struct AppIoUring * ring);
 typedef int (*fn_io_uring_wait_cqes)(struct AppIoUring * ring, struct io_uring_cqe ** cqe_ptr, unsigned wait_nr, void * ts, void * sig);
+typedef int (*fn_io_uring_register_buffers)(struct AppIoUring * ring, const struct iovec * iovecs, unsigned nr_iovecs);
+typedef int (*fn_io_uring_unregister_buffers)(struct AppIoUring * ring);
 
 #endif // __linux__
 
@@ -206,10 +210,53 @@ public:
     bool is_active() const { return ring_initialized_ || fd_ >= 0; }
     bool is_sqpoll() const { return is_sqpoll_; }
     bool is_cuda_pinned() const { return is_cuda_pinned_; }
+    bool is_fixed_buffers_registered() const { return fixed_buffers_registered_; }
     size_t slot_capacity() const { return SLOT_SIZE; }
     size_t num_slots() const { return NUM_SLOTS; }
     void set_cuda_stream(void * cuda_dma_stream) { stream_ = cuda_dma_stream; }
     void * get_cuda_stream() const { return stream_; }
+
+    // Optional Linux io_uring fixed-buffer registration (IORING_REGISTER_BUFFERS).
+    // Returns true if staging slots are registered for IORING_OP_READ_FIXED;
+    // falls back cleanly to standard IORING_OP_READ on -ENOMEM / -EPERM or non-Linux.
+    bool register_fixed_buffers() {
+#ifdef __linux__
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (!ring_initialized_) return false;
+        if (fixed_buffers_registered_) return true;
+
+        struct iovec iovs[NUM_SLOTS];
+        for (size_t i = 0; i < NUM_SLOTS; ++i) {
+            if (!slots_[i].host_pinned_ptr) return false;
+            iovs[i].iov_base = slots_[i].host_pinned_ptr;
+            iovs[i].iov_len  = SLOT_SIZE;
+        }
+
+        int ret = -ENOSYS;
+        if (fn_register_buffers_) {
+            ret = fn_register_buffers_(&ring_, iovs, static_cast<unsigned>(NUM_SLOTS));
+        } else if (ring_.ring_fd >= 0) {
+#ifdef __NR_io_uring_register
+            const long sret = ::syscall(__NR_io_uring_register, ring_.ring_fd,
+                                        IORING_REGISTER_BUFFERS, iovs, static_cast<unsigned>(NUM_SLOTS));
+            ret = (sret == 0) ? 0 : -errno;
+#endif
+        }
+
+        if (ret == 0) {
+            fixed_buffers_registered_ = true;
+            return true;
+        }
+        if (ret == -ENOMEM || ret == -EPERM) {
+            fixed_buffers_registered_ = false;
+            return false;
+        }
+        fixed_buffers_registered_ = false;
+        return false;
+#else
+        return false;
+#endif
+    }
 
     // Phase 18 WP3: Thread-safe slot reservation so concurrent DMA jobs never collide
     int acquire_free_slot() {
@@ -269,11 +316,16 @@ public:
             struct io_uring_sqe * sqe = fn_get_sqe_(&ring_);
             if (sqe) {
                 std::memset(sqe, 0, sizeof(*sqe));
-                sqe->opcode = IORING_OP_READ;
-                sqe->fd = active_fd;
-                sqe->off = aligned_offset;
-                sqe->addr = (uint64_t)s.host_pinned_ptr;
-                sqe->len = aligned_bytes;
+                if (fixed_buffers_registered_) {
+                    sqe->opcode    = IORING_OP_READ_FIXED;
+                    sqe->buf_index = static_cast<__u16>(slot_idx);
+                } else {
+                    sqe->opcode    = IORING_OP_READ;
+                }
+                sqe->fd        = active_fd;
+                sqe->off       = aligned_offset;
+                sqe->addr      = (uint64_t)s.host_pinned_ptr;
+                sqe->len       = aligned_bytes;
                 sqe->user_data = (uint64_t)&s;
                 int ret = 0;
                 do {
@@ -649,6 +701,7 @@ private:
     bool ring_initialized_ = false;
     bool is_sqpoll_ = false;
     bool is_cuda_pinned_ = false;
+    bool fixed_buffers_registered_ = false;
     std::mutex mtx_;
 
     std::atomic<uint64_t> submitted_requests_{0};
@@ -809,6 +862,8 @@ private:
     fn_io_uring_get_sqe           fn_get_sqe_ = nullptr;
     fn_io_uring_submit            fn_submit_ = nullptr;
     fn_io_uring_wait_cqes         fn_wait_cqes_ = nullptr;
+    fn_io_uring_register_buffers   fn_register_buffers_ = nullptr;
+    fn_io_uring_unregister_buffers fn_unregister_buffers_ = nullptr;
 #endif
 #else
     void * cuda_create_and_record_event() const { return nullptr; }
@@ -905,8 +960,10 @@ private:
             fn_init_        = (fn_io_uring_queue_init)dlsym(liburing_handle_, "io_uring_queue_init");
             fn_exit_        = (fn_io_uring_queue_exit)dlsym(liburing_handle_, "io_uring_queue_exit");
             fn_get_sqe_     = (fn_io_uring_get_sqe)dlsym(liburing_handle_, "io_uring_get_sqe");
-            fn_submit_      = (fn_io_uring_submit)dlsym(liburing_handle_, "io_uring_submit");
-            fn_wait_cqes_   = (fn_io_uring_wait_cqes)dlsym(liburing_handle_, "io_uring_wait_cqes");
+            fn_submit_             = (fn_io_uring_submit)dlsym(liburing_handle_, "io_uring_submit");
+            fn_wait_cqes_          = (fn_io_uring_wait_cqes)dlsym(liburing_handle_, "io_uring_wait_cqes");
+            fn_register_buffers_   = (fn_io_uring_register_buffers)dlsym(liburing_handle_, "io_uring_register_buffers");
+            fn_unregister_buffers_ = (fn_io_uring_unregister_buffers)dlsym(liburing_handle_, "io_uring_unregister_buffers");
 
             if (fn_init_params_ && fn_exit_ && fn_get_sqe_ && fn_submit_ && fn_wait_cqes_) {
                 struct io_uring_params params{};
@@ -916,6 +973,7 @@ private:
                 if (ret == 0) {
                     ring_initialized_ = true;
                     is_sqpoll_ = true;
+                    register_fixed_buffers();
                     return;
                 }
             }
@@ -925,6 +983,7 @@ private:
                 if (ret == 0) {
                     ring_initialized_ = true;
                     is_sqpoll_ = false;
+                    register_fixed_buffers();
                     return;
                 }
             }
@@ -934,6 +993,16 @@ private:
 
     void shutdown_uring() {
 #if defined(__linux__)
+        if (ring_initialized_ && fixed_buffers_registered_) {
+            if (fn_unregister_buffers_) {
+                fn_unregister_buffers_(&ring_);
+            } else if (ring_.ring_fd >= 0) {
+#ifdef __NR_io_uring_register
+                ::syscall(__NR_io_uring_register, ring_.ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0);
+#endif
+            }
+            fixed_buffers_registered_ = false;
+        }
         if (ring_initialized_ && fn_exit_) {
             fn_exit_(&ring_);
             ring_initialized_ = false;

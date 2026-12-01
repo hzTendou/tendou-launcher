@@ -43,6 +43,7 @@ GGML_TYPE_IQ4_NL = 20
 GGML_TYPE_IQ3_S = 21
 GGML_TYPE_IQ2_S = 22
 GGML_TYPE_IQ4_XS = 23
+GGML_TYPE_MXFP4 = 39
 GGML_TYPE_Q2_0 = 42
 
 TYPE_INFO: Dict[int, Tuple[int, int]] = {
@@ -66,10 +67,18 @@ GGML_TYPE_TRAITS_FALLBACK: Dict[int, Tuple[int, int]] = {
     21: (256, 110), # IQ3_S
     22: (256, 82),  # IQ2_S
     23: (256, 136), # IQ4_XS
+    39: (32, 17),   # MXFP4
     42: (64, 18),   # Q2_0
 }
 
-HEAVY_TYPES_OPT2A = {GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS}
+HEAVY_TYPES_OPT2A = {
+    GGML_TYPE_Q4_0,
+    GGML_TYPE_IQ4_NL,
+    GGML_TYPE_IQ4_XS,
+    GGML_TYPE_IQ3_S,
+    GGML_TYPE_IQ3_XXS,
+    GGML_TYPE_MXFP4,
+}
 
 assert struct.calcsize(AEXP_HEADER_FMT) == 64
 assert struct.calcsize(AEXP_ENTRY_FMT) == 48
@@ -317,7 +326,7 @@ def parse_gguf_moe_tensors(path: Path, codec: Optional[GgmlCodec] = None) -> Tup
             if m and len(dims) == 3:
                 layer = int(m.group(1))
                 kind = m.group(2)
-                bs, ts = codec.type_layout(ttype) if codec is not None else GGML_TYPE_TRAITS_FALLBACK[ttype]
+                bs, ts = codec.type_layout(ttype) if codec is not None else (GGML_TYPE_TRAITS_FALLBACK.get(ttype) or TYPE_INFO[ttype])
                 ne0, ne1, ne2 = dims
                 expert_bytes = ((ne0 * ne1) // bs) * ts
                 moe[(layer, kind)] = {
@@ -445,6 +454,181 @@ def _load_reuse_aexp(
     return fp, entries
 
 
+ATLU_MAGIC = b"ATLU"
+ATLU_VERSION = 1
+ATLU_HEADER_FMT = "<4sIQIIQQ"   # 40 bytes
+ATLU_RECORD_FMT = "<fQQ4I8H8I" # 84 bytes
+ATLU_HEADER_BYTES = struct.calcsize(ATLU_HEADER_FMT)
+ATLU_RECORD_BYTES = struct.calcsize(ATLU_RECORD_FMT)
+ATLU_FNV1A_OFFSET = 14695981039346656037
+ATLU_FNV1A_PRIME = 1099511628211
+
+assert ATLU_HEADER_BYTES == 40
+assert ATLU_RECORD_BYTES == 84
+
+
+def _fnv1a_64(data: bytes) -> int:
+    h = ATLU_FNV1A_OFFSET
+    for b in data:
+        h = ((h ^ b) * ATLU_FNV1A_PRIME) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def parse_atlas_usage(atlas_path: Path) -> Dict[str, Any]:
+    """Parses and validates a versioned .atlas_usage file (magic 'ATLU' + FNV-1a checksum)."""
+    raw = atlas_path.read_bytes()
+    if len(raw) < ATLU_HEADER_BYTES + 8:
+        raise ValueError(f".atlas_usage file truncated ({len(raw)} bytes): {atlas_path}")
+
+    magic, version, model_fp, n_layers, n_experts, total_tokens, epoch = struct.unpack(
+        ATLU_HEADER_FMT, raw[:ATLU_HEADER_BYTES]
+    )
+    if magic != ATLU_MAGIC:
+        raise ValueError(f"Invalid .atlas_usage magic {magic!r} (expected {ATLU_MAGIC!r}): {atlas_path}")
+    if version != ATLU_VERSION:
+        raise ValueError(f"Unsupported .atlas_usage version {version} (expected {ATLU_VERSION}): {atlas_path}")
+    if n_layers == 0 or n_layers > 128 or n_experts == 0 or n_experts > 512:
+        raise ValueError(f"Invalid .atlas_usage dimensions ({n_layers}x{n_experts}): {atlas_path}")
+
+    expected_bytes = ATLU_HEADER_BYTES + n_layers * n_experts * ATLU_RECORD_BYTES + 8
+    if len(raw) != expected_bytes:
+        raise ValueError(
+            f".atlas_usage size mismatch: got {len(raw)} bytes, expected {expected_bytes} "
+            f"({n_layers}x{n_experts}): {atlas_path}"
+        )
+
+    expected_csum = struct.unpack("<Q", raw[-8:])[0]
+    actual_csum = _fnv1a_64(raw[:-8])
+    if actual_csum != expected_csum:
+        raise ValueError(
+            f".atlas_usage FNV-1a checksum mismatch (got 0x{actual_csum:016x}, expected 0x{expected_csum:016x}): {atlas_path}"
+        )
+
+    layers: List[List[Dict[str, Any]]] = []
+    pos = ATLU_HEADER_BYTES
+    for _l in range(n_layers):
+        recs: List[Dict[str, Any]] = []
+        for _e in range(n_experts):
+            unpacked = struct.unpack(ATLU_RECORD_FMT, raw[pos : pos + ATLU_RECORD_BYTES])
+            pos += ATLU_RECORD_BYTES
+            recs.append(
+                {
+                    "ema_heat": float(unpacked[0]),
+                    "count": int(unpacked[1]),
+                    "last_epoch": int(unpacked[2]),
+                    "domain_counts": unpacked[3:7],
+                    "cooc_next_ids": unpacked[7:15],
+                    "cooc_next_counts": unpacked[15:23],
+                }
+            )
+        layers.append(recs)
+
+    return {
+        "fingerprint": int(model_fp),
+        "n_layers": int(n_layers),
+        "n_experts": int(n_experts),
+        "total_tokens": int(total_tokens),
+        "epoch": int(epoch),
+        "layers": layers,
+    }
+
+
+def compute_atlas_layer_order(atlas_data: Dict[str, Any], layer_idx: int) -> List[int]:
+    """
+    Orders experts for `layer_idx` by descending ema_heat blended with co-activation
+    clustering (L-1 -> L shared predecessors and L -> L+1 shared successors) for
+    NVMe sequential locality, without changing logical directory indexing.
+    """
+    n_layers = atlas_data["n_layers"]
+    n_experts = atlas_data["n_experts"]
+    if layer_idx < 0 or layer_idx >= n_layers:
+        return list(range(n_experts))
+
+    layers = atlas_data["layers"]
+    recs = layers[layer_idx]
+
+    # Build undirected co-activation affinity between experts in `layer_idx`.
+    aff: Dict[int, Dict[int, float]] = collections.defaultdict(lambda: collections.defaultdict(float))
+
+    def _add_clique_affinity(items: List[Tuple[int, int]]) -> None:
+        if len(items) < 2:
+            return
+        for i in range(len(items)):
+            u, cu = items[i]
+            if not (0 <= u < n_experts) or cu <= 0:
+                continue
+            for j in range(i + 1, len(items)):
+                v, cv = items[j]
+                if not (0 <= v < n_experts) or cv <= 0 or u == v:
+                    continue
+                w = float(min(cu, cv))
+                aff[u][v] += w
+                aff[v][u] += w
+
+    # 1) Experts co-activated in layer_idx from a shared predecessor in layer_idx - 1.
+    if layer_idx > 0:
+        for prec in layers[layer_idx - 1]:
+            items = [
+                (int(cid), int(cnt))
+                for cid, cnt in zip(prec["cooc_next_ids"], prec["cooc_next_counts"])
+                if cnt > 0 and cid < n_experts
+            ]
+            _add_clique_affinity(items)
+
+    # 2) Experts in layer_idx sharing common L+1 downstream targets.
+    downstream_owners: Dict[int, List[Tuple[int, int]]] = collections.defaultdict(list)
+    for e, rec in enumerate(recs):
+        for cid, cnt in zip(rec["cooc_next_ids"], rec["cooc_next_counts"]):
+            if cnt > 0 and cid < n_experts:
+                downstream_owners[int(cid)].append((e, int(cnt)))
+    for owners in downstream_owners.values():
+        if 1 < len(owners) <= 32:
+            _add_clique_affinity(owners)
+
+    max_aff = 0.0
+    for nbrs in aff.values():
+        for w in nbrs.values():
+            if w > max_aff:
+                max_aff = w
+
+    active = [e for e in range(n_experts) if recs[e]["ema_heat"] > 0.0 or recs[e]["count"] > 0]
+    inactive = [e for e in range(n_experts) if recs[e]["ema_heat"] <= 0.0 and recs[e]["count"] == 0]
+
+    if not active:
+        return list(range(n_experts))
+
+    active.sort(key=lambda e: (-recs[e]["ema_heat"], -recs[e]["count"], e))
+    remaining = set(active)
+    ordered: List[int] = []
+
+    # Anchor with the hottest expert overall.
+    cur = active[0]
+    remaining.remove(cur)
+    ordered.append(cur)
+
+    while remaining:
+        cur_nbrs = aff.get(cur)
+        best_e = -1
+        best_key = (-1.0, -1.0, -1, 0)
+        for cand in remaining:
+            heat = recs[cand]["ema_heat"]
+            base = heat if heat > 0.0 else float(recs[cand]["count"]) * 1e-6
+            boost = 0.0
+            if cur_nbrs and max_aff > 0.0:
+                boost = 0.25 * (cur_nbrs.get(cand, 0.0) / max_aff)
+            blended = base * (1.0 + boost)
+            key = (blended, heat, recs[cand]["count"], -cand)
+            if best_e < 0 or key > best_key:
+                best_key = key
+                best_e = cand
+        remaining.remove(best_e)
+        ordered.append(best_e)
+        cur = best_e
+
+    ordered.extend(inactive)
+    return ordered
+
+
 def pack_aexp(
     gguf_path: Path,
     out_path: Path,
@@ -456,6 +640,7 @@ def pack_aexp(
     auto_shards: bool = True,
     workers: int = 8,
     chunk_experts: int = 64,
+    reorder_atlas: Optional[Path] = None,
 ) -> None:
     try:
         codec: Optional[GgmlCodec] = GgmlCodec()
@@ -483,6 +668,27 @@ def pack_aexp(
         layer_offset = min_layer
     flags = 1 if mode in ("opt2a", "mtp-q2") else 0
     fp = compute_fingerprint(moe, n_layers, n_experts)
+
+    layer_orders: Optional[List[List[int]]] = None
+    if reorder_atlas is not None:
+        atlas_data = parse_atlas_usage(reorder_atlas)
+        if atlas_data["n_experts"] != n_experts:
+            raise ValueError(
+                f"--reorder-atlas expert count mismatch: atlas has {atlas_data['n_experts']}, "
+                f"GGUF has {n_experts}"
+            )
+        layer_orders = []
+        for l_idx, layer in enumerate(layers):
+            atlas_l = layer if layer < atlas_data["n_layers"] else l_idx
+            if 0 <= atlas_l < atlas_data["n_layers"]:
+                layer_orders.append(compute_atlas_layer_order(atlas_data, atlas_l))
+            else:
+                layer_orders.append(list(range(n_experts)))
+        print(
+            f"[AEXP] Reordering payload per-layer experts via {reorder_atlas.name} "
+            f"(tokens={atlas_data['total_tokens']}, atlas_layers={atlas_data['n_layers']})",
+            flush=True,
+        )
 
     reuse_fp = None
     reuse_entries: Optional[List[Tuple[int, ...]]] = None
@@ -593,17 +799,39 @@ def pack_aexp(
                     or (dt_dst != d_meta["type"] and d_reused is None)
                 )
 
+                expert_order = layer_orders[l_idx] if layer_orders is not None else None
+
                 # Stream experts in bounded chunks so peak RAM stays bounded on 70B+ models
                 for e_start in range(0, n_experts, chunk_sz):
                     e_end = min(e_start + chunk_sz, n_experts)
                     cnt = e_end - e_start
 
-                    g_fin.seek(g_meta["abs_off"] + e_start * g_meta["expert_bytes"])
-                    g_buf = g_fin.read(g_meta["expert_bytes"] * cnt)
-                    u_fin.seek(u_meta["abs_off"] + e_start * u_meta["expert_bytes"])
-                    u_buf = u_fin.read(u_meta["expert_bytes"] * cnt)
-                    d_fin.seek(d_meta["abs_off"] + e_start * d_meta["expert_bytes"])
-                    d_buf = d_fin.read(d_meta["expert_bytes"] * cnt)
+                    if expert_order is None:
+                        chunk_e: Sequence[int] = range(e_start, e_end)
+                        g_fin.seek(g_meta["abs_off"] + e_start * g_meta["expert_bytes"])
+                        g_buf = g_fin.read(g_meta["expert_bytes"] * cnt)
+                        u_fin.seek(u_meta["abs_off"] + e_start * u_meta["expert_bytes"])
+                        u_buf = u_fin.read(u_meta["expert_bytes"] * cnt)
+                        d_fin.seek(d_meta["abs_off"] + e_start * d_meta["expert_bytes"])
+                        d_buf = d_fin.read(d_meta["expert_bytes"] * cnt)
+                    else:
+                        chunk_e = expert_order[e_start:e_end]
+                        g_chunks: List[bytes] = []
+                        u_chunks: List[bytes] = []
+                        d_chunks: List[bytes] = []
+                        g_eb = g_meta["expert_bytes"]
+                        u_eb = u_meta["expert_bytes"]
+                        d_eb = d_meta["expert_bytes"]
+                        for e in chunk_e:
+                            g_fin.seek(g_meta["abs_off"] + e * g_eb)
+                            g_chunks.append(g_fin.read(g_eb))
+                            u_fin.seek(u_meta["abs_off"] + e * u_eb)
+                            u_chunks.append(u_fin.read(u_eb))
+                            d_fin.seek(d_meta["abs_off"] + e * d_eb)
+                            d_chunks.append(d_fin.read(d_eb))
+                        g_buf = b"".join(g_chunks)
+                        u_buf = b"".join(u_chunks)
+                        d_buf = b"".join(d_chunks)
 
                     g_mv = memoryview(g_buf)
                     u_mv = memoryview(u_buf)
@@ -694,14 +922,14 @@ def pack_aexp(
 
                     if need_quant and max_workers > 1:
                         in_flight: collections.deque[concurrent.futures.Future] = collections.deque()
-                        for local_i, e in enumerate(range(e_start, e_end)):
+                        for local_i, e in enumerate(chunk_e):
                             in_flight.append(pool.submit(_process_one, local_i, e))
                             if len(in_flight) >= max_in_flight:
                                 _emit_result(in_flight.popleft().result())
                         while in_flight:
                             _emit_result(in_flight.popleft().result())
                     else:
-                        for local_i, e in enumerate(range(e_start, e_end)):
+                        for local_i, e in enumerate(chunk_e):
                             _emit_result(_process_one(local_i, e))
 
                     g_mv.release()
@@ -763,6 +991,7 @@ def main() -> None:
     p.add_argument("--protect-edges", action=argparse.BooleanOptionalAction, default=True, help="Keep first 2 & last 2 MoE layers lossless in opt2a mode")
     p.add_argument("--auto-shards", action=argparse.BooleanOptionalAction, default=True, help="Auto-discover sibling multi-shard GGUF files")
     p.add_argument("--workers", type=int, default=8, help="Max worker threads for bounded streaming quantization")
+    p.add_argument("--reorder-atlas", default=None, help="Optional .atlas_usage file (ATLU) to reorder per-layer experts in payload by descending ema_heat/co-activation")
     args = p.parse_args()
     pack_aexp(
         Path(args.gguf),
@@ -773,6 +1002,7 @@ def main() -> None:
         protect_edges=bool(args.protect_edges),
         auto_shards=bool(args.auto_shards),
         workers=args.workers,
+        reorder_atlas=Path(args.reorder_atlas) if args.reorder_atlas else None,
     )
 
 

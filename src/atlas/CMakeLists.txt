@@ -1,5 +1,5 @@
 set(TARGET llama-atlas-engine)
-add_executable(${TARGET} atlas-engine.cpp atlas-engine.h)
+add_executable(${TARGET} atlas-engine.cpp atlas-engine.h atlas-expert-atlas.h atlas-moe-cache.h atlas-direct-arena.h atlas-iouring-dma.h)
 install(TARGETS ${TARGET} RUNTIME)
 target_link_libraries(${TARGET} PRIVATE llama-common llama ggml ggml-base ggml-cpu ${CMAKE_THREAD_LIBS_INIT} ${CMAKE_DL_LIBS})
 if (GGML_CUDA)

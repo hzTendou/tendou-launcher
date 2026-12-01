@@ -1,0 +1,2526 @@
+#include "atlas-moe-cache.cuh"
+#include "quantize.cuh"
+#include "unary.cuh"
+#include "vecdotq.cuh"
+#include "ggml-cuda.h"
+#include "ggml-atlas.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+
+typedef float (*atlas_vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
+
+static constexpr __device__ atlas_vec_dot_q_cuda_t atlas_get_vec_dot_q_cuda(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q1_0:    return vec_dot_q1_0_q8_1;
+        case GGML_TYPE_Q2_0:    return vec_dot_q2_0_q8_1;
+        case GGML_TYPE_Q4_0:    return vec_dot_q4_0_q8_1;
+        case GGML_TYPE_Q4_1:    return vec_dot_q4_1_q8_1;
+        case GGML_TYPE_Q5_0:    return vec_dot_q5_0_q8_1;
+        case GGML_TYPE_Q5_1:    return vec_dot_q5_1_q8_1;
+        case GGML_TYPE_Q8_0:    return vec_dot_q8_0_q8_1;
+        case GGML_TYPE_MXFP4:   return vec_dot_mxfp4_q8_1;
+        case GGML_TYPE_Q2_K:    return vec_dot_q2_K_q8_1;
+        case GGML_TYPE_Q3_K:    return vec_dot_q3_K_q8_1;
+        case GGML_TYPE_Q4_K:    return vec_dot_q4_K_q8_1;
+        case GGML_TYPE_Q5_K:    return vec_dot_q5_K_q8_1;
+        case GGML_TYPE_Q6_K:    return vec_dot_q6_K_q8_1;
+        case GGML_TYPE_IQ2_XXS: return vec_dot_iq2_xxs_q8_1;
+        case GGML_TYPE_IQ2_XS:  return vec_dot_iq2_xs_q8_1;
+        case GGML_TYPE_IQ2_S:   return vec_dot_iq2_s_q8_1;
+        case GGML_TYPE_IQ3_XXS: return vec_dot_iq3_xxs_q8_1;
+        case GGML_TYPE_IQ1_S:   return vec_dot_iq1_s_q8_1;
+        case GGML_TYPE_IQ1_M:   return vec_dot_iq1_m_q8_1;
+        case GGML_TYPE_IQ4_NL:  return vec_dot_iq4_nl_q8_1;
+        case GGML_TYPE_IQ4_XS:  return vec_dot_iq4_xs_q8_1;
+        case GGML_TYPE_IQ3_S:   return vec_dot_iq3_s_q8_1;
+        default:                return nullptr;
+    }
+}
+
+static constexpr __host__ __device__ int atlas_get_vdr(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q1_0:    return VDR_Q1_0_Q8_1_MMVQ;
+        case GGML_TYPE_Q2_0:    return VDR_Q2_0_Q8_1_MMVQ;
+        case GGML_TYPE_Q4_0:    return VDR_Q4_0_Q8_1_MMVQ;
+        case GGML_TYPE_Q4_1:    return VDR_Q4_1_Q8_1_MMVQ;
+        case GGML_TYPE_Q5_0:    return VDR_Q5_0_Q8_1_MMVQ;
+        case GGML_TYPE_Q5_1:    return VDR_Q5_1_Q8_1_MMVQ;
+        case GGML_TYPE_Q8_0:    return VDR_Q8_0_Q8_1_MMVQ;
+        case GGML_TYPE_MXFP4:   return VDR_MXFP4_Q8_1_MMVQ;
+        case GGML_TYPE_Q2_K:    return VDR_Q2_K_Q8_1_MMVQ;
+        case GGML_TYPE_Q3_K:    return VDR_Q3_K_Q8_1_MMVQ;
+        case GGML_TYPE_Q4_K:    return VDR_Q4_K_Q8_1_MMVQ;
+        case GGML_TYPE_Q5_K:    return VDR_Q5_K_Q8_1_MMVQ;
+        case GGML_TYPE_Q6_K:    return VDR_Q6_K_Q8_1_MMVQ;
+        case GGML_TYPE_IQ2_XXS: return VDR_IQ2_XXS_Q8_1_MMVQ;
+        case GGML_TYPE_IQ2_XS:  return VDR_IQ2_XS_Q8_1_MMVQ;
+        case GGML_TYPE_IQ2_S:   return VDR_IQ2_S_Q8_1_MMVQ;
+        case GGML_TYPE_IQ3_XXS: return VDR_IQ3_XXS_Q8_1_MMVQ;
+        case GGML_TYPE_IQ3_S:   return VDR_IQ3_S_Q8_1_MMVQ;
+        case GGML_TYPE_IQ4_NL:  return VDR_IQ4_NL_Q8_1_MMVQ;
+        case GGML_TYPE_IQ4_XS:  return VDR_IQ4_XS_Q8_1_MMVQ;
+        default:                return 1;
+    }
+}
+
+static bool atlas_is_supported_quant_type(int32_t t) {
+    switch ((ggml_type) t) {
+        case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ3_S:
+            return true;
+        default:
+            return false;
+    }
+}
+
+#ifndef ATLAS_CUDA_OP_ROUTER_LOOKAHEAD
+#define ATLAS_CUDA_OP_ROUTER_LOOKAHEAD 0x524C4B48 /* "RLKH" */
+#endif
+
+namespace {
+constexpr int ATLAS_MAX_LAYERS       = GGML_ATLAS_MAX_LAYERS;
+constexpr int ATLAS_MAX_EXPERTS      = 512;
+constexpr int ATLAS_SCRATCH_SLOTS    = 16;
+constexpr int ATLAS_PILOT_RING_SLOTS = 4;
+constexpr int ATLAS_PILOT_MAX_K      = 16;
+constexpr int ATLAS_MAX_TRACKED_STREAMS = 8;
+constexpr int kCarMaxTokens          = 64;
+constexpr int kCarStateStride        = 18; // [0]=mode, [1]=keep_k, [2..17]=perm[0..15]
+
+static inline bool atlas_layer_mask_enabled(uint64_t mask_lo, uint64_t mask_hi, int layer) {
+    if (layer < 0 || layer >= ATLAS_MAX_LAYERS) {
+        return false;
+    }
+    return (layer < 64) ? (((mask_lo >> layer) & 1ULL) != 0ULL)
+                        : (((mask_hi >> (layer - 64)) & 1ULL) != 0ULL);
+}
+
+static inline bool atlas_stream_is_capturing(cudaStream_t stream) {
+    if (ggml_atlas_get_cuda_graph_moe() == 0) {
+        return false;
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    return (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+            cap_status != cudaStreamCaptureStatusNone);
+}
+
+struct AtlasLayerMetaSlot {
+    std::atomic<uint64_t>         seq{0}; // even=stable, odd=writing
+    int32_t                       has_meta = 0;
+    ggml_atlas_moe_layer_meta_cuh meta{};
+};
+
+struct AtlasPilotLayerMailbox {
+    cudaEvent_t           done_events[ATLAS_PILOT_RING_SLOTS] = {};
+    uint64_t              slot_seqs[ATLAS_PILOT_RING_SLOTS] = {};
+    int                   slot_n_ids[ATLAS_PILOT_RING_SLOTS] = {};
+    std::atomic<uint64_t> write_seq{0};
+    std::atomic<uint64_t> polled_seq{0};
+    std::atomic<bool>     via_graph{false};
+    std::atomic<int>      graph_n_ids{0};
+};
+
+struct AtlasStreamSyncSlot {
+    std::atomic<uintptr_t> stream_key{0}; // (uintptr_t)stream + 1; 0 = empty
+    std::atomic<uint64_t>  waited_sync_gen{0};
+    std::atomic<uint64_t>  waited_h2d_gen{0};
+    cudaEvent_t            compute_done_evt{nullptr};
+    std::atomic<bool>      has_compute_evt{false};
+};
+
+struct AtlasCudaMoeState {
+    std::mutex                    mtx;
+    std::atomic<int>              active{0};
+    std::atomic<int>              is_decode{0};
+    std::atomic<uint64_t>         active_layer_mask{~0ULL};
+    std::atomic<uint64_t>         active_layer_mask_hi{~0ULL};
+    std::atomic<int>              n_layers{0};
+    std::atomic<const char *>     vram_dev_base{nullptr};
+    std::atomic<size_t>           slot_stride_bytes{0};
+    std::atomic<int32_t *>        d_vram_lut{nullptr};
+    std::atomic<int32_t *>        d_flags{nullptr}; // [0]=active, [1]=is_decode, [2]=pilot_lookahead
+    std::atomic<uint64_t *>       d_ram_resident_bits{nullptr};
+    std::atomic<int8_t *>         d_car_state{nullptr}; // [kCarMaxTokens][kCarStateStride]
+    bool                          last_car_valid = false;
+    int                           last_car_layer = -1;
+    int                           last_car_K = 0;
+    int                           last_car_ntok = 0;
+    int                           last_car_keep_k = 0;
+    const void *                  last_car_sel_ptr = nullptr;
+    const void *                  last_car_w_ptr = nullptr;
+    int32_t *                     h_lut_pinned = nullptr;
+    int32_t *                     h_flags_pinned = nullptr;
+    uint64_t *                    h_ram_bitmap_pinned = nullptr;
+    cudaStream_t                  sync_stream = nullptr;
+    std::atomic<cudaEvent_t>      sync_event{nullptr};
+    std::atomic<uint64_t>         pending_sync_gen{0};
+    std::atomic<int>              last_pilot_flag_synced{-1};
+    AtlasStreamSyncSlot           stream_slots[ATLAS_MAX_TRACKED_STREAMS];
+    uint64_t                      ram_bitmap_shadow[ATLAS_MAX_LAYERS * 8] = {};
+    int32_t                       lut_shadow[ATLAS_MAX_LAYERS][ATLAS_MAX_EXPERTS];
+    std::atomic<int>              layer_cached_count[ATLAS_MAX_LAYERS];
+    AtlasLayerMetaSlot            layer_meta_slots[ATLAS_MAX_LAYERS];
+
+    // Phase 3: Co-Exec GPU scratch staging
+    std::mutex                    scratch_mtx;
+    std::atomic<const char *>     d_scratch_base{nullptr};
+    std::atomic<int32_t *>        d_scratch_lut{nullptr};
+    std::atomic<int>              layer_scratch_count[ATLAS_MAX_LAYERS];
+    size_t                        scratch_slot_stride = 0;
+    cudaStream_t                  h2d_stream = nullptr;
+    std::atomic<cudaEvent_t>      h2d_event{nullptr};
+    std::atomic<uint64_t>         pending_h2d_gen{0};
+    int32_t *                     h_scratch_val_pinned = nullptr;
+    int32_t *                     h_scratch_neg1_pinned = nullptr;
+    uint8_t *                     h_scratch_stage_pinned = nullptr;
+    size_t                        scratch_stage_pinned_bytes = 0;
+    cudaEvent_t                   scratch_slot_h2d_events[ATLAS_SCRATCH_SLOTS] = {};
+    int                           scratch_owner_layer[ATLAS_SCRATCH_SLOTS];
+    int                           scratch_owner_expert[ATLAS_SCRATCH_SLOTS];
+    int                           scratch_next_slot = 0;
+    int32_t                       scratch_lut_shadow[ATLAS_MAX_LAYERS][ATLAS_MAX_EXPERTS];
+
+    // Phase 2: PILOT-Next Lookahead D2H mailbox
+    std::mutex                    pilot_mtx;
+    std::atomic<bool>             pilot_resources_ready{false};
+    std::atomic<int32_t *>        h_pilot_mailbox_pinned{nullptr};
+    std::atomic<int32_t *>        d_pilot_topk{nullptr};
+    cudaStream_t                  d2h_stream = nullptr;
+    cudaEvent_t                   pilot_compute_event = nullptr;
+    AtlasPilotLayerMailbox        pilot_mailbox[ATLAS_MAX_LAYERS];
+
+    AtlasCudaMoeState() {
+        std::fill(&lut_shadow[0][0], &lut_shadow[0][0] + ATLAS_MAX_LAYERS * ATLAS_MAX_EXPERTS, -1);
+        std::fill(&scratch_lut_shadow[0][0], &scratch_lut_shadow[0][0] + ATLAS_MAX_LAYERS * ATLAS_MAX_EXPERTS, -1);
+        std::fill(scratch_owner_layer, scratch_owner_layer + ATLAS_SCRATCH_SLOTS, -1);
+        std::fill(scratch_owner_expert, scratch_owner_expert + ATLAS_SCRATCH_SLOTS, -1);
+    }
+};
+
+static AtlasCudaMoeState g_state;
+
+static bool atlas_read_layer_meta_lockless(int layer, ggml_atlas_moe_layer_meta_cuh & out_meta) {
+    if (layer < 0 || layer >= ATLAS_MAX_LAYERS) {
+        return false;
+    }
+    const AtlasLayerMetaSlot & slot = g_state.layer_meta_slots[layer];
+    for (int retry = 0; retry < 1024; ++retry) {
+        const uint64_t s0 = slot.seq.load(std::memory_order_acquire);
+        if (s0 & 1ULL) {
+            continue;
+        }
+        const int32_t has = slot.has_meta;
+        const ggml_atlas_moe_layer_meta_cuh m = slot.meta;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
+        if (s0 == s1) {
+            if (has) {
+                out_meta = m;
+            }
+            return has != 0;
+        }
+    }
+    return false;
+}
+
+static void atlas_write_layer_meta_locked(int layer, int32_t has_meta, const ggml_atlas_moe_layer_meta_cuh * m) {
+    if (layer < 0 || layer >= ATLAS_MAX_LAYERS) {
+        return;
+    }
+    AtlasLayerMetaSlot & slot = g_state.layer_meta_slots[layer];
+    slot.seq.fetch_add(1, std::memory_order_acq_rel);
+    slot.has_meta = has_meta;
+    if (m) {
+        slot.meta = *m;
+    } else {
+        slot.meta = {};
+    }
+    slot.seq.fetch_add(1, std::memory_order_release);
+}
+
+static bool atlas_ensure_sync_resources_locked() {
+    if (!g_state.sync_stream) {
+        if (cudaStreamCreateWithFlags(&g_state.sync_stream, cudaStreamNonBlocking) != cudaSuccess) {
+            g_state.sync_stream = nullptr;
+            return false;
+        }
+    }
+    if (!g_state.sync_event.load(std::memory_order_relaxed)) {
+        cudaEvent_t evt = nullptr;
+        if (cudaEventCreateWithFlags(&evt, cudaEventDisableTiming) != cudaSuccess) {
+            return false;
+        }
+        g_state.sync_event.store(evt, std::memory_order_release);
+    }
+    return true;
+}
+
+static void atlas_wait_all_compute_done(cudaStream_t dst_stream) {
+    if (!dst_stream) {
+        return;
+    }
+    for (int i = 0; i < ATLAS_MAX_TRACKED_STREAMS; ++i) {
+        AtlasStreamSyncSlot & slot = g_state.stream_slots[i];
+        if (slot.stream_key.load(std::memory_order_acquire) != 0 &&
+            slot.has_compute_evt.load(std::memory_order_acquire) &&
+            slot.compute_done_evt) {
+            cudaStreamWaitEvent(dst_stream, slot.compute_done_evt, 0);
+        }
+    }
+}
+
+static int atlas_get_stream_slot(cudaStream_t stream) {
+    const uintptr_t key = reinterpret_cast<uintptr_t>(stream) + 1ULL;
+    for (int i = 0; i < ATLAS_MAX_TRACKED_STREAMS; ++i) {
+        if (g_state.stream_slots[i].stream_key.load(std::memory_order_acquire) == key) {
+            return i;
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_state.mtx);
+    for (int i = 0; i < ATLAS_MAX_TRACKED_STREAMS; ++i) {
+        if (g_state.stream_slots[i].stream_key.load(std::memory_order_relaxed) == key) {
+            return i;
+        }
+    }
+    for (int i = 0; i < ATLAS_MAX_TRACKED_STREAMS; ++i) {
+        AtlasStreamSyncSlot & slot = g_state.stream_slots[i];
+        if (slot.stream_key.load(std::memory_order_relaxed) == 0) {
+            if (!slot.compute_done_evt) {
+                cudaEvent_t evt = nullptr;
+                if (cudaEventCreateWithFlags(&evt, cudaEventDisableTiming) == cudaSuccess) {
+                    slot.compute_done_evt = evt;
+                }
+            }
+            slot.waited_sync_gen.store(0, std::memory_order_relaxed);
+            slot.waited_h2d_gen.store(0, std::memory_order_relaxed);
+            slot.has_compute_evt.store(false, std::memory_order_relaxed);
+            slot.stream_key.store(key, std::memory_order_release);
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void atlas_sync_stream_prepare_h2d_locked() {
+    if (g_state.sync_stream) {
+        // Wait for any previous H2D from pinned staging to complete before mutating pinned memory.
+        cudaStreamSynchronize(g_state.sync_stream);
+        atlas_wait_all_compute_done(g_state.sync_stream);
+    }
+}
+
+static void atlas_sync_stream_finish_h2d_locked() {
+    cudaEvent_t sevt = g_state.sync_event.load(std::memory_order_relaxed);
+    if (g_state.sync_stream && sevt) {
+        cudaEventRecord(sevt, g_state.sync_stream);
+        g_state.pending_sync_gen.fetch_add(1, std::memory_order_release);
+    }
+}
+
+static bool atlas_ensure_flags_locked() {
+    if (!atlas_ensure_sync_resources_locked()) {
+        return false;
+    }
+    bool need_sync = false;
+    if (!g_state.d_flags.load(std::memory_order_relaxed)) {
+        int32_t * df = nullptr;
+        if (cudaMalloc(&df, sizeof(int32_t) * 3) != cudaSuccess) {
+            return false;
+        }
+        g_state.d_flags.store(df, std::memory_order_release);
+        need_sync = true;
+    }
+    if (!g_state.h_flags_pinned) {
+        if (cudaHostAlloc(&g_state.h_flags_pinned, sizeof(int32_t) * 3, cudaHostAllocDefault) != cudaSuccess) {
+            g_state.h_flags_pinned = nullptr;
+            return false;
+        }
+        need_sync = true;
+    }
+    if (need_sync) {
+        const int pilot = ggml_atlas_get_pilot_lookahead() ? 1 : 0;
+        atlas_sync_stream_prepare_h2d_locked();
+        g_state.h_flags_pinned[0] = g_state.active.load(std::memory_order_acquire);
+        g_state.h_flags_pinned[1] = g_state.is_decode.load(std::memory_order_acquire);
+        g_state.h_flags_pinned[2] = pilot;
+        g_state.last_pilot_flag_synced.store(pilot, std::memory_order_release);
+        cudaMemcpyAsync(g_state.d_flags.load(std::memory_order_relaxed), g_state.h_flags_pinned,
+                        sizeof(int32_t) * 3, cudaMemcpyHostToDevice, g_state.sync_stream);
+        atlas_sync_stream_finish_h2d_locked();
+    }
+    return true;
+}
+
+static void atlas_stream_wait_sync_event(cudaStream_t stream) {
+    if (atlas_stream_is_capturing(stream)) {
+        return;
+    }
+    const uint64_t pgen = g_state.pending_sync_gen.load(std::memory_order_acquire);
+    cudaEvent_t sevt = g_state.sync_event.load(std::memory_order_acquire);
+    if (!sevt) {
+        return;
+    }
+    const int idx = atlas_get_stream_slot(stream);
+    if (idx < 0) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, sevt, 0));
+        return;
+    }
+    const uint64_t wgen = g_state.stream_slots[idx].waited_sync_gen.load(std::memory_order_acquire);
+    if (pgen != wgen) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, sevt, 0));
+        g_state.stream_slots[idx].waited_sync_gen.store(pgen, std::memory_order_release);
+    }
+}
+
+static void atlas_stream_wait_h2d_event(cudaStream_t stream) {
+    if (atlas_stream_is_capturing(stream)) {
+        return;
+    }
+    const uint64_t pgen = g_state.pending_h2d_gen.load(std::memory_order_acquire);
+    cudaEvent_t hevt = g_state.h2d_event.load(std::memory_order_acquire);
+    if (!hevt) {
+        return;
+    }
+    const int idx = atlas_get_stream_slot(stream);
+    if (idx < 0) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, hevt, 0));
+        return;
+    }
+    const uint64_t wgen = g_state.stream_slots[idx].waited_h2d_gen.load(std::memory_order_acquire);
+    if (pgen != wgen) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, hevt, 0));
+        g_state.stream_slots[idx].waited_h2d_gen.store(pgen, std::memory_order_release);
+    }
+}
+
+static void atlas_stream_record_compute_done(cudaStream_t stream) {
+    if (atlas_stream_is_capturing(stream)) {
+        return;
+    }
+    const int idx = atlas_get_stream_slot(stream);
+    if (idx >= 0 && g_state.stream_slots[idx].compute_done_evt) {
+        CUDA_CHECK(cudaEventRecord(g_state.stream_slots[idx].compute_done_evt, stream));
+        g_state.stream_slots[idx].has_compute_evt.store(true, std::memory_order_release);
+    }
+}
+
+static bool atlas_ensure_pilot_resources_locked() {
+    if (!g_state.h_pilot_mailbox_pinned.load(std::memory_order_relaxed)) {
+        int32_t * hp = nullptr;
+        const size_t bytes = (size_t) ATLAS_MAX_LAYERS * ATLAS_PILOT_RING_SLOTS * ATLAS_PILOT_MAX_K * sizeof(int32_t);
+        if (cudaHostAlloc(&hp, bytes, cudaHostAllocDefault) != cudaSuccess) {
+            return false;
+        }
+        std::memset(hp, 0xFF, bytes);
+        g_state.h_pilot_mailbox_pinned.store(hp, std::memory_order_release);
+    }
+    if (!g_state.d_pilot_topk.load(std::memory_order_relaxed)) {
+        int32_t * dp = nullptr;
+        const size_t bytes = (size_t) ATLAS_MAX_LAYERS * ATLAS_PILOT_RING_SLOTS * ATLAS_PILOT_MAX_K * sizeof(int32_t);
+        if (cudaMalloc(&dp, bytes) != cudaSuccess) {
+            return false;
+        }
+        cudaMemset(dp, 0xFF, bytes);
+        g_state.d_pilot_topk.store(dp, std::memory_order_release);
+    }
+    if (!g_state.d2h_stream) {
+        if (cudaStreamCreateWithFlags(&g_state.d2h_stream, cudaStreamNonBlocking) != cudaSuccess) {
+            g_state.d2h_stream = nullptr;
+            return false;
+        }
+    }
+    if (!g_state.pilot_compute_event) {
+        if (cudaEventCreateWithFlags(&g_state.pilot_compute_event, cudaEventDisableTiming) != cudaSuccess) {
+            g_state.pilot_compute_event = nullptr;
+            return false;
+        }
+    }
+    g_state.pilot_resources_ready.store(true, std::memory_order_release);
+    return true;
+}
+
+static bool atlas_ensure_scratch_resources_locked(size_t slot_stride) {
+    if (slot_stride == 0) {
+        return false;
+    }
+    if (!g_state.h2d_stream) {
+        if (cudaStreamCreateWithFlags(&g_state.h2d_stream, cudaStreamNonBlocking) != cudaSuccess) {
+            g_state.h2d_stream = nullptr;
+            return false;
+        }
+    }
+    if (!g_state.h2d_event.load(std::memory_order_relaxed)) {
+        cudaEvent_t evt = nullptr;
+        if (cudaEventCreateWithFlags(&evt, cudaEventDisableTiming) != cudaSuccess) {
+            return false;
+        }
+        g_state.h2d_event.store(evt, std::memory_order_release);
+    }
+    if (!g_state.h_scratch_val_pinned) {
+        if (cudaHostAlloc(&g_state.h_scratch_val_pinned, sizeof(int32_t) * ATLAS_SCRATCH_SLOTS, cudaHostAllocDefault) != cudaSuccess) {
+            g_state.h_scratch_val_pinned = nullptr;
+            return false;
+        }
+        for (int s = 0; s < ATLAS_SCRATCH_SLOTS; ++s) {
+            g_state.h_scratch_val_pinned[s] = s;
+        }
+    }
+    if (!g_state.h_scratch_neg1_pinned) {
+        if (cudaHostAlloc(&g_state.h_scratch_neg1_pinned, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+            g_state.h_scratch_neg1_pinned = nullptr;
+            return false;
+        }
+        *g_state.h_scratch_neg1_pinned = -1;
+    }
+    if (!g_state.d_scratch_lut.load(std::memory_order_relaxed)) {
+        int32_t * dlut = nullptr;
+        const size_t lut_bytes = sizeof(int32_t) * ATLAS_MAX_LAYERS * ATLAS_MAX_EXPERTS;
+        if (cudaMalloc(&dlut, lut_bytes) != cudaSuccess) {
+            return false;
+        }
+        cudaMemsetAsync(dlut, 0xFF, lut_bytes, g_state.h2d_stream);
+        g_state.d_scratch_lut.store(dlut, std::memory_order_release);
+    }
+    const char * cur_base = g_state.d_scratch_base.load(std::memory_order_relaxed);
+    if (!cur_base || g_state.scratch_slot_stride != slot_stride) {
+        if (cur_base) {
+            cudaStreamSynchronize(g_state.h2d_stream);
+            cudaFree((void *) cur_base);
+            g_state.d_scratch_base.store(nullptr, std::memory_order_release);
+        }
+        if (g_state.h_scratch_stage_pinned) {
+            cudaFreeHost(g_state.h_scratch_stage_pinned);
+            g_state.h_scratch_stage_pinned = nullptr;
+            g_state.scratch_stage_pinned_bytes = 0;
+        }
+        void * new_base = nullptr;
+        if (cudaMalloc(&new_base, slot_stride * ATLAS_SCRATCH_SLOTS) != cudaSuccess) {
+            g_state.scratch_slot_stride = 0;
+            return false;
+        }
+        g_state.scratch_slot_stride = slot_stride;
+        g_state.d_scratch_base.store((const char *) new_base, std::memory_order_release);
+    }
+    if (!g_state.h_scratch_stage_pinned) {
+        const size_t stage_bytes = slot_stride * ATLAS_SCRATCH_SLOTS;
+        uint8_t * h_stage = nullptr;
+        if (cudaHostAlloc(&h_stage, stage_bytes, cudaHostAllocDefault) == cudaSuccess && h_stage) {
+            g_state.h_scratch_stage_pinned = h_stage;
+            g_state.scratch_stage_pinned_bytes = stage_bytes;
+        } else {
+            g_state.h_scratch_stage_pinned = nullptr;
+            g_state.scratch_stage_pinned_bytes = 0;
+        }
+    }
+    for (int s = 0; s < ATLAS_SCRATCH_SLOTS; ++s) {
+        if (!g_state.scratch_slot_h2d_events[s]) {
+            if (cudaEventCreateWithFlags(&g_state.scratch_slot_h2d_events[s], cudaEventDisableTiming) != cudaSuccess) {
+                g_state.scratch_slot_h2d_events[s] = nullptr;
+            }
+        }
+    }
+    return true;
+}
+} // namespace
+
+template <ggml_type type, bool fused_gate_up>
+__launch_bounds__(128, 1)
+static __global__ void atlas_moe_cached_gate_up_kernel(
+        const char * __restrict__ vram_base,
+        const size_t slot_stride_bytes,
+        const char * __restrict__ scratch_base,
+        const int32_t * __restrict__ d_scratch_lut_layer,
+        const uint64_t up_offset,
+        const uint64_t gate_offset,
+        const int32_t * __restrict__ d_lut_layer,
+        const int32_t * __restrict__ d_flags,
+        const block_q8_1 * __restrict__ cur_q8_1,
+        const int32_t * __restrict__ ids,
+        float * __restrict__ dst,
+        const int ncols,
+        const int nrows,
+        const int K,
+        const int ids_stride,
+        const int cur_tok_blocks_stride,
+        const int tok_offset) {
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    if (row >= nrows) {
+        return;
+    }
+
+    const int k_idx = blockIdx.y;
+    const int tok   = tok_offset + blockIdx.z;
+
+    const size_t out_idx = ((size_t) tok * K + k_idx) * nrows + row;
+    if (!d_flags || !d_flags[0] || !d_flags[1]) {
+        if (threadIdx.x == 0) {
+            dst[out_idx] = 0.0f;
+        }
+        return;
+    }
+
+    const int32_t expert_id = ids[k_idx + tok * ids_stride];
+    const int32_t slot      = (d_lut_layer && expert_id >= 0 && expert_id < ATLAS_MAX_EXPERTS) ? d_lut_layer[expert_id] : -1;
+    const char * slot_base  = nullptr;
+    if (slot >= 0 && vram_base) {
+        slot_base = vram_base + (size_t) slot * slot_stride_bytes;
+    } else if (scratch_base && d_scratch_lut_layer && expert_id >= 0 && expert_id < ATLAS_MAX_EXPERTS) {
+        const int32_t sc_slot = d_scratch_lut_layer[expert_id];
+        if (sc_slot >= 0) {
+            slot_base = scratch_base + (size_t) sc_slot * slot_stride_bytes;
+        }
+    }
+    if (!slot_base) {
+        if (threadIdx.x == 0) {
+            dst[out_idx] = 0.0f;
+        }
+        return;
+    }
+
+    constexpr int warp_size = 32;
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = atlas_get_vdr(type);
+    constexpr atlas_vec_dot_q_cuda_t vec_dot = atlas_get_vec_dot_q_cuda(type);
+
+    const void * vx_up       = slot_base + up_offset;
+    const void * vx_gate     = slot_base + gate_offset;
+    const block_q8_1 * y     = cur_q8_1 + (size_t) tok * cur_tok_blocks_stride;
+
+    const int blocks_per_row  = ncols / qk;
+    const int kbx_offset      = row * blocks_per_row;
+    constexpr int blocks_per_iter = vdr * warp_size / qi;
+
+    float acc_up   = 0.0f;
+    float acc_gate = 0.0f;
+    for (int kbx = threadIdx.x / (qi / vdr); kbx < blocks_per_row; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (threadIdx.x % (qi / vdr));
+        if constexpr (fused_gate_up) {
+            acc_gate += vec_dot(vx_gate, &y[kby], kbx_offset + kbx, kqs);
+            acc_up   += vec_dot(vx_up,   &y[kby], kbx_offset + kbx, kqs);
+        } else {
+            acc_up   += vec_dot(vx_up,   &y[kby], kbx_offset + kbx, kqs);
+        }
+    }
+
+    acc_up = warp_reduce_sum<warp_size>(acc_up);
+    if constexpr (fused_gate_up) {
+        acc_gate = warp_reduce_sum<warp_size>(acc_gate);
+        if (threadIdx.x == 0) {
+            dst[out_idx] = ggml_cuda_op_silu_single(acc_gate) * acc_up;
+        }
+    } else {
+        if (threadIdx.x == 0) {
+            dst[out_idx] = acc_up;
+        }
+    }
+}
+
+__launch_bounds__(256, 1)
+static __global__ void atlas_moe_swiglu_elem_kernel(
+        const float * __restrict__ gate,
+        float * __restrict__ up_and_dst,
+        const size_t n) {
+    const size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        up_and_dst[idx] = ggml_cuda_op_silu_single(gate[idx]) * up_and_dst[idx];
+    }
+}
+
+template <ggml_type type>
+__launch_bounds__(128, 1)
+static __global__ void atlas_moe_cached_down_reduce_kernel(
+        const char * __restrict__ vram_base,
+        const size_t slot_stride_bytes,
+        const char * __restrict__ scratch_base,
+        const int32_t * __restrict__ d_scratch_lut_layer,
+        const uint64_t down_offset,
+        const int32_t * __restrict__ d_lut_layer,
+        const int32_t * __restrict__ d_flags,
+        const block_q8_1 * __restrict__ interm_q8_1,
+        const int32_t * __restrict__ ids,
+        const float * __restrict__ weights,
+        float * __restrict__ dst,
+        const int ncols,
+        const int nrows,
+        const int K,
+        const int ids_stride,
+        const int w_s1,
+        const int w_s2,
+        const int dst_s1,
+        const int interm_tok_k_blocks_stride,
+        const int tok_offset) {
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    if (row >= nrows) {
+        return;
+    }
+
+    const int tok = tok_offset + blockIdx.y;
+    const size_t dst_idx = (size_t) tok * dst_s1 + row;
+    if (!d_flags || !d_flags[0] || !d_flags[1]) {
+        if (threadIdx.x == 0) {
+            dst[dst_idx] = 0.0f;
+        }
+        return;
+    }
+
+    constexpr int warp_size = 32;
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = atlas_get_vdr(type);
+    constexpr atlas_vec_dot_q_cuda_t vec_dot = atlas_get_vec_dot_q_cuda(type);
+
+    const int blocks_per_row = ncols / qk;
+    const int kbx_offset     = row * blocks_per_row;
+    constexpr int blocks_per_iter = vdr * warp_size / qi;
+
+    float total = 0.0f;
+    for (int k_idx = 0; k_idx < K; ++k_idx) {
+        const int32_t expert_id = ids[k_idx + tok * ids_stride];
+        if (expert_id < 0 || expert_id >= ATLAS_MAX_EXPERTS) {
+            continue;
+        }
+        const int32_t slot = d_lut_layer ? d_lut_layer[expert_id] : -1;
+        const char * slot_base = nullptr;
+        if (slot >= 0 && vram_base) {
+            slot_base = vram_base + (size_t) slot * slot_stride_bytes;
+        } else if (scratch_base && d_scratch_lut_layer) {
+            const int32_t sc_slot = d_scratch_lut_layer[expert_id];
+            if (sc_slot >= 0) {
+                slot_base = scratch_base + (size_t) sc_slot * slot_stride_bytes;
+            }
+        }
+        if (!slot_base) {
+            continue;
+        }
+
+        const void * vx_down = slot_base + down_offset;
+        const block_q8_1 * y = interm_q8_1 + ((size_t) tok * K + k_idx) * interm_tok_k_blocks_stride;
+
+        float acc = 0.0f;
+        for (int kbx = threadIdx.x / (qi / vdr); kbx < blocks_per_row; kbx += blocks_per_iter) {
+            const int kby = kbx * (qk / QK8_1);
+            const int kqs = vdr * (threadIdx.x % (qi / vdr));
+            acc += vec_dot(vx_down, &y[kby], kbx_offset + kbx, kqs);
+        }
+
+        acc = warp_reduce_sum<warp_size>(acc);
+        if (threadIdx.x == 0) {
+            const float w = weights[k_idx * w_s1 + tok * w_s2];
+            total += acc * w;
+        }
+    }
+
+    if (threadIdx.x == 0) {
+        dst[dst_idx] = total;
+    }
+}
+
+template <ggml_type type, bool fused_gate_up>
+static void atlas_launch_gate_up_typed(
+        const char * vram_base,
+        size_t slot_stride_bytes,
+        const char * scratch_base,
+        const int32_t * d_scratch_lut_layer,
+        const ggml_atlas_moe_layer_meta_cuh & meta,
+        const int32_t * d_lut_layer,
+        const int32_t * d_flags,
+        const block_q8_1 * cur_q8_1,
+        const int32_t * ids,
+        float * dst,
+        int K, int n_tokens, int ids_stride, int cur_tok_blocks_stride,
+        cudaStream_t stream) {
+    const uint64_t up_off   = meta.up_offset;
+    const uint64_t gate_off = meta.gate_offset;
+    for (int t0 = 0; t0 < n_tokens; t0 += 32768) {
+        const int nt = std::min(n_tokens - t0, 32768);
+        const dim3 grid((meta.n_ff + 3) / 4, K, nt);
+        const dim3 block(32, 4, 1);
+        atlas_moe_cached_gate_up_kernel<type, fused_gate_up><<<grid, block, 0, stream>>>(
+            vram_base, slot_stride_bytes, scratch_base, d_scratch_lut_layer, up_off, gate_off,
+            d_lut_layer, d_flags, cur_q8_1, ids, dst,
+            (int) meta.n_embd, (int) meta.n_ff, K, ids_stride, cur_tok_blocks_stride, t0);
+    }
+}
+
+static void atlas_dispatch_gate_up(
+        const char * vram_base, size_t slot_stride_bytes, const char * scratch_base, const int32_t * d_scratch_lut_layer,
+        ggml_type type, bool fused, const ggml_atlas_moe_layer_meta_cuh & meta,
+        const int32_t * d_lut_layer, const int32_t * d_flags, const block_q8_1 * cur_q8_1, const int32_t * ids, float * dst,
+        int K, int n_tokens, int ids_stride, int cur_tok_blocks_stride, cudaStream_t stream) {
+#define ATLAS_CASE_GU(T, F) case T: atlas_launch_gate_up_typed<T, F>(vram_base, slot_stride_bytes, scratch_base, d_scratch_lut_layer, meta, d_lut_layer, d_flags, cur_q8_1, ids, dst, K, n_tokens, ids_stride, cur_tok_blocks_stride, stream); break
+    if (fused) {
+        switch (type) {
+            ATLAS_CASE_GU(GGML_TYPE_Q1_0, true);
+            ATLAS_CASE_GU(GGML_TYPE_Q2_0, true);
+            ATLAS_CASE_GU(GGML_TYPE_Q4_0, true);
+            ATLAS_CASE_GU(GGML_TYPE_Q4_1, true);
+            ATLAS_CASE_GU(GGML_TYPE_Q5_0, true);
+            ATLAS_CASE_GU(GGML_TYPE_Q5_1, true);
+            ATLAS_CASE_GU(GGML_TYPE_Q8_0, true);
+            ATLAS_CASE_GU(GGML_TYPE_MXFP4, true);
+            ATLAS_CASE_GU(GGML_TYPE_Q2_K, true);
+            ATLAS_CASE_GU(GGML_TYPE_Q3_K, true);
+            ATLAS_CASE_GU(GGML_TYPE_Q4_K, true);
+            ATLAS_CASE_GU(GGML_TYPE_Q5_K, true);
+            ATLAS_CASE_GU(GGML_TYPE_Q6_K, true);
+            ATLAS_CASE_GU(GGML_TYPE_IQ2_XXS, true);
+            ATLAS_CASE_GU(GGML_TYPE_IQ2_XS, true);
+            ATLAS_CASE_GU(GGML_TYPE_IQ2_S, true);
+            ATLAS_CASE_GU(GGML_TYPE_IQ3_XXS, true);
+            ATLAS_CASE_GU(GGML_TYPE_IQ1_S, true);
+            ATLAS_CASE_GU(GGML_TYPE_IQ1_M, true);
+            ATLAS_CASE_GU(GGML_TYPE_IQ4_NL, true);
+            ATLAS_CASE_GU(GGML_TYPE_IQ4_XS, true);
+            ATLAS_CASE_GU(GGML_TYPE_IQ3_S, true);
+            default: GGML_ABORT("atlas_dispatch_gate_up unsupported type");
+        }
+    } else {
+        switch (type) {
+            ATLAS_CASE_GU(GGML_TYPE_Q1_0, false);
+            ATLAS_CASE_GU(GGML_TYPE_Q2_0, false);
+            ATLAS_CASE_GU(GGML_TYPE_Q4_0, false);
+            ATLAS_CASE_GU(GGML_TYPE_Q4_1, false);
+            ATLAS_CASE_GU(GGML_TYPE_Q5_0, false);
+            ATLAS_CASE_GU(GGML_TYPE_Q5_1, false);
+            ATLAS_CASE_GU(GGML_TYPE_Q8_0, false);
+            ATLAS_CASE_GU(GGML_TYPE_MXFP4, false);
+            ATLAS_CASE_GU(GGML_TYPE_Q2_K, false);
+            ATLAS_CASE_GU(GGML_TYPE_Q3_K, false);
+            ATLAS_CASE_GU(GGML_TYPE_Q4_K, false);
+            ATLAS_CASE_GU(GGML_TYPE_Q5_K, false);
+            ATLAS_CASE_GU(GGML_TYPE_Q6_K, false);
+            ATLAS_CASE_GU(GGML_TYPE_IQ2_XXS, false);
+            ATLAS_CASE_GU(GGML_TYPE_IQ2_XS, false);
+            ATLAS_CASE_GU(GGML_TYPE_IQ2_S, false);
+            ATLAS_CASE_GU(GGML_TYPE_IQ3_XXS, false);
+            ATLAS_CASE_GU(GGML_TYPE_IQ1_S, false);
+            ATLAS_CASE_GU(GGML_TYPE_IQ1_M, false);
+            ATLAS_CASE_GU(GGML_TYPE_IQ4_NL, false);
+            ATLAS_CASE_GU(GGML_TYPE_IQ4_XS, false);
+            ATLAS_CASE_GU(GGML_TYPE_IQ3_S, false);
+            default: GGML_ABORT("atlas_dispatch_gate_up unsupported type");
+        }
+    }
+#undef ATLAS_CASE_GU
+}
+
+static void atlas_dispatch_down(
+        const char * vram_base, size_t slot_stride_bytes, const char * scratch_base, const int32_t * d_scratch_lut_layer,
+        ggml_type type, const ggml_atlas_moe_layer_meta_cuh & meta,
+        const int32_t * d_lut_layer, const int32_t * d_flags, const block_q8_1 * interm_q8_1,
+        const int32_t * ids, const float * weights, float * dst,
+        int K, int n_tokens, int ids_stride, int w_s1, int w_s2, int dst_s1, int interm_tok_k_blocks_stride,
+        cudaStream_t stream) {
+#define ATLAS_CASE_DN(T) case T: \
+    for (int t0 = 0; t0 < n_tokens; t0 += 32768) { \
+        const int nt = std::min(n_tokens - t0, 32768); \
+        const dim3 grid((meta.n_embd + 3) / 4, nt, 1); \
+        const dim3 block(32, 4, 1); \
+        atlas_moe_cached_down_reduce_kernel<T><<<grid, block, 0, stream>>>( \
+            vram_base, slot_stride_bytes, scratch_base, d_scratch_lut_layer, meta.down_offset, \
+            d_lut_layer, d_flags, interm_q8_1, ids, weights, dst, \
+            (int) meta.n_ff, (int) meta.n_embd, K, ids_stride, w_s1, w_s2, dst_s1, interm_tok_k_blocks_stride, t0); \
+    } break
+    switch (type) {
+        ATLAS_CASE_DN(GGML_TYPE_Q1_0);
+        ATLAS_CASE_DN(GGML_TYPE_Q2_0);
+        ATLAS_CASE_DN(GGML_TYPE_Q4_0);
+        ATLAS_CASE_DN(GGML_TYPE_Q4_1);
+        ATLAS_CASE_DN(GGML_TYPE_Q5_0);
+        ATLAS_CASE_DN(GGML_TYPE_Q5_1);
+        ATLAS_CASE_DN(GGML_TYPE_Q8_0);
+        ATLAS_CASE_DN(GGML_TYPE_MXFP4);
+        ATLAS_CASE_DN(GGML_TYPE_Q2_K);
+        ATLAS_CASE_DN(GGML_TYPE_Q3_K);
+        ATLAS_CASE_DN(GGML_TYPE_Q4_K);
+        ATLAS_CASE_DN(GGML_TYPE_Q5_K);
+        ATLAS_CASE_DN(GGML_TYPE_Q6_K);
+        ATLAS_CASE_DN(GGML_TYPE_IQ2_XXS);
+        ATLAS_CASE_DN(GGML_TYPE_IQ2_XS);
+        ATLAS_CASE_DN(GGML_TYPE_IQ2_S);
+        ATLAS_CASE_DN(GGML_TYPE_IQ3_XXS);
+        ATLAS_CASE_DN(GGML_TYPE_IQ1_S);
+        ATLAS_CASE_DN(GGML_TYPE_IQ1_M);
+        ATLAS_CASE_DN(GGML_TYPE_IQ4_NL);
+        ATLAS_CASE_DN(GGML_TYPE_IQ4_XS);
+        ATLAS_CASE_DN(GGML_TYPE_IQ3_S);
+        default: GGML_ABORT("atlas_dispatch_down unsupported type");
+    }
+#undef ATLAS_CASE_DN
+}
+
+bool ggml_cuda_atlas_moe_cache_supports_op(const ggml_tensor * op) {
+    if (!op || op->op != GGML_OP_CUSTOM) {
+        return false;
+    }
+    if ((uint32_t) op->op_params[6] != ATLAS_CUDA_CUSTOM_MAGIC_LO ||
+        (uint32_t) op->op_params[7] != ATLAS_CUDA_OP_MOE_CACHE) {
+        return false;
+    }
+    if (!op->src[0] || !op->src[1] || !op->src[2]) {
+        return false;
+    }
+    const int layer = op->op_params[8];
+    const uint64_t mask_lo = g_state.active_layer_mask.load(std::memory_order_acquire);
+    const uint64_t mask_hi = g_state.active_layer_mask_hi.load(std::memory_order_acquire);
+    if (!atlas_layer_mask_enabled(mask_lo, mask_hi, layer)) {
+        return false;
+    }
+    return op->src[0]->type == GGML_TYPE_F32 &&
+           op->src[1]->type == GGML_TYPE_I32 &&
+           op->src[2]->type == GGML_TYPE_F32 &&
+           op->type == GGML_TYPE_F32;
+}
+
+void ggml_cuda_op_atlas_moe_cache(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    cudaStream_t stream = ctx.stream();
+    const bool is_capturing = atlas_stream_is_capturing(stream);
+    const ggml_tensor * cur = dst->src[0];
+    const ggml_tensor * sel = dst->src[1];
+    const ggml_tensor * w   = dst->src[2];
+
+    const int layer        = dst->op_params[8];
+    const int64_t n_as_gpu = dst->op_params[9];
+    const int is_122b_gpu  = dst->op_params[10];
+    const int64_t n_embd   = dst->ne[0];
+    const int64_t n_tokens = dst->ne[1];
+    const int64_t K        = sel->ne[0];
+    const int64_t eff_K    = (n_as_gpu > 0)
+        ? std::max<int64_t>(0, std::min<int64_t>(K, ggml_atlas_get_moe_keep_k(layer, (int) K, n_as_gpu, is_122b_gpu, n_tokens, ggml_atlas_get_is_speculative())))
+        : K;
+
+    constexpr int64_t ATLAS_GPU_MOE_MAX_DECODE_TOKENS = 8;
+    const int is_active = g_state.active.load(std::memory_order_acquire);
+    const int is_decode = g_state.is_decode.load(std::memory_order_acquire);
+    const uint64_t layer_mask_lo = g_state.active_layer_mask.load(std::memory_order_acquire);
+    const uint64_t layer_mask_hi = g_state.active_layer_mask_hi.load(std::memory_order_acquire);
+
+    const char * vram_dev_base = g_state.vram_dev_base.load(std::memory_order_acquire);
+    const size_t slot_stride_bytes = g_state.slot_stride_bytes.load(std::memory_order_acquire);
+    int32_t * d_vram_lut       = g_state.d_vram_lut.load(std::memory_order_acquire);
+    int32_t * d_flags          = g_state.d_flags.load(std::memory_order_acquire);
+    const char * scratch_base  = g_state.d_scratch_base.load(std::memory_order_acquire);
+    int32_t * d_scratch_lut    = g_state.d_scratch_lut.load(std::memory_order_acquire);
+    int cached_count  = 0;
+    int scratch_count = 0;
+    ggml_atlas_moe_layer_meta_cuh meta = {};
+    bool has_meta = false;
+    if (layer >= 0 && layer < ATLAS_MAX_LAYERS) {
+        cached_count  = g_state.layer_cached_count[layer].load(std::memory_order_acquire);
+        scratch_count = g_state.layer_scratch_count[layer].load(std::memory_order_acquire);
+        has_meta      = atlas_read_layer_meta_lockless(layer, meta);
+    }
+
+    const bool host_skip = !is_active || !is_decode || (!is_capturing && cached_count == 0 && scratch_count == 0);
+    if (host_skip || (!vram_dev_base && !scratch_base) || slot_stride_bytes == 0 || !d_flags ||
+        (!d_vram_lut && !d_scratch_lut) ||
+        !atlas_layer_mask_enabled(layer_mask_lo, layer_mask_hi, layer) ||
+        !has_meta ||
+        n_embd <= 0 || n_tokens < 1 || n_tokens > ATLAS_GPU_MOE_MAX_DECODE_TOKENS ||
+        K <= 0 || eff_K <= 0 || sel->ne[1] < n_tokens ||
+        cur->ne[0] != n_embd || (cur->ne[1] < n_tokens && cur->ne[2] < n_tokens)) {
+        CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
+        return;
+    }
+
+    atlas_stream_wait_sync_event(stream);
+    atlas_stream_wait_h2d_event(stream);
+
+    if (meta.n_embd != n_embd || meta.n_ff <= 0 ||
+        !atlas_is_supported_quant_type(meta.gate_type) ||
+        !atlas_is_supported_quant_type(meta.up_type) ||
+        !atlas_is_supported_quant_type(meta.down_type)) {
+        CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
+        return;
+    }
+
+    const int64_t n_embd_padded = GGML_PAD(n_embd, MATRIX_ROW_PADDING);
+    const int64_t n_ff_padded   = GGML_PAD(meta.n_ff, MATRIX_ROW_PADDING);
+
+    ggml_cuda_pool_alloc<block_q8_1> cur_q8_1(ctx.pool(), (size_t) n_tokens * (n_embd_padded / QK8_1));
+    {
+        const int64_t cur_s12 = (cur->ne[2] >= n_tokens && cur->ne[1] == 1)
+            ? (cur->nb[2] / sizeof(float))
+            : (cur->nb[1] / sizeof(float));
+        quantize_row_q8_1_cuda(
+            (const float *) cur->data, nullptr, cur_q8_1.get(), GGML_TYPE_Q4_0,
+            n_embd, 0, cur_s12, 0, n_embd_padded, 1, n_tokens, 1, stream);
+    }
+
+    const int32_t * d_lut_layer         = d_vram_lut ? (d_vram_lut + (size_t) layer * ATLAS_MAX_EXPERTS) : nullptr;
+    const int32_t * d_scratch_lut_layer = d_scratch_lut ? (d_scratch_lut + (size_t) layer * ATLAS_MAX_EXPERTS) : nullptr;
+    const int32_t * ids_d               = (const int32_t *) sel->data;
+    const int ids_stride                = (int) (sel->nb[1] / sizeof(int32_t));
+    const int cur_tok_blocks            = (int) (n_embd_padded / QK8_1);
+
+    ggml_cuda_pool_alloc<float> interm_f32(ctx.pool(), (size_t) n_tokens * eff_K * meta.n_ff);
+    if (meta.gate_type == meta.up_type) {
+        atlas_dispatch_gate_up(
+            vram_dev_base, slot_stride_bytes, scratch_base, d_scratch_lut_layer,
+            (ggml_type) meta.gate_type, true, meta, d_lut_layer, d_flags, cur_q8_1.get(), ids_d,
+            interm_f32.get(), (int) eff_K, (int) n_tokens, ids_stride, cur_tok_blocks, stream);
+    } else {
+        ggml_cuda_pool_alloc<float> gate_f32(ctx.pool(), (size_t) n_tokens * eff_K * meta.n_ff);
+        ggml_atlas_moe_layer_meta_cuh gate_meta = meta;
+        gate_meta.up_offset = meta.gate_offset;
+        atlas_dispatch_gate_up(
+            vram_dev_base, slot_stride_bytes, scratch_base, d_scratch_lut_layer,
+            (ggml_type) meta.gate_type, false, gate_meta, d_lut_layer, d_flags, cur_q8_1.get(), ids_d,
+            gate_f32.get(), (int) eff_K, (int) n_tokens, ids_stride, cur_tok_blocks, stream);
+        atlas_dispatch_gate_up(
+            vram_dev_base, slot_stride_bytes, scratch_base, d_scratch_lut_layer,
+            (ggml_type) meta.up_type, false, meta, d_lut_layer, d_flags, cur_q8_1.get(), ids_d,
+            interm_f32.get(), (int) eff_K, (int) n_tokens, ids_stride, cur_tok_blocks, stream);
+        const size_t n_total = (size_t) n_tokens * eff_K * meta.n_ff;
+        atlas_moe_swiglu_elem_kernel<<<(n_total + 255) / 256, 256, 0, stream>>>(
+            gate_f32.get(), interm_f32.get(), n_total);
+    }
+
+    ggml_cuda_pool_alloc<block_q8_1> interm_q8_1(ctx.pool(), (size_t) n_tokens * eff_K * (n_ff_padded / QK8_1));
+    quantize_row_q8_1_cuda(
+        interm_f32.get(), nullptr, interm_q8_1.get(), GGML_TYPE_Q4_0,
+        meta.n_ff, meta.n_ff, meta.n_ff * eff_K, meta.n_ff * eff_K * n_tokens,
+        n_ff_padded, eff_K, n_tokens, 1, stream);
+
+    const bool w_is_3d = (w->ne[0] == 1 && w->ne[1] == K && (n_tokens == 1 || w->ne[2] == n_tokens));
+    const int w_s1 = w_is_3d ? (int)(w->nb[1] / sizeof(float)) : (int)(w->nb[0] / sizeof(float));
+    const int w_s2 = w_is_3d ? (int)(w->nb[2] / sizeof(float)) : (int)(w->nb[1] / sizeof(float));
+    const int dst_s1 = (int)(dst->nb[1] / sizeof(float));
+    atlas_dispatch_down(
+        vram_dev_base, slot_stride_bytes, scratch_base, d_scratch_lut_layer,
+        (ggml_type) meta.down_type, meta, d_lut_layer, d_flags, interm_q8_1.get(), ids_d,
+        (const float *) w->data, (float *) dst->data, (int) eff_K, (int) n_tokens, ids_stride,
+        w_s1, w_s2, dst_s1, (int)(n_ff_padded / QK8_1), stream);
+    CUDA_CHECK(cudaGetLastError());
+    atlas_stream_record_compute_done(stream);
+}
+
+template <ggml_type w_type>
+__launch_bounds__(256, 1)
+static __global__ void atlas_router_lookahead_dot_kernel(
+        const float * __restrict__ cur,
+        const char * __restrict__ gate_inp,
+        float * __restrict__ scores,
+        const int32_t * __restrict__ d_flags,
+        const int n_embd,
+        const int n_expert,
+        const int n_tok,
+        const int cur_s12,
+        const size_t gate_nb1) {
+    const int e = blockIdx.x * blockDim.y + threadIdx.y;
+    if (e >= n_expert) {
+        return;
+    }
+    if (d_flags && (!d_flags[0] || !d_flags[1] || !d_flags[2])) {
+        if (threadIdx.x == 0) {
+            scores[e] = -1e38f;
+        }
+        return;
+    }
+    const int lane = threadIdx.x;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if constexpr (w_type == GGML_TYPE_F32) {
+        const float * w = (const float *) (gate_inp + (size_t) e * gate_nb1);
+        for (int i = lane; i < n_embd; i += 32) {
+            const float wv = w[i];
+            for (int t = 0; t < n_tok; ++t) {
+                acc[t] += cur[(size_t) t * cur_s12 + i] * wv;
+            }
+        }
+    } else if constexpr (w_type == GGML_TYPE_F16) {
+        const half * w = (const half *) (gate_inp + (size_t) e * gate_nb1);
+        for (int i = lane; i < n_embd; i += 32) {
+            const float wv = __half2float(w[i]);
+            for (int t = 0; t < n_tok; ++t) {
+                acc[t] += cur[(size_t) t * cur_s12 + i] * wv;
+            }
+        }
+    } else if constexpr (w_type == GGML_TYPE_Q8_0) {
+        const block_q8_0 * w = (const block_q8_0 *) (gate_inp + (size_t) e * gate_nb1);
+        const int nb = n_embd / QK8_0;
+        for (int b = 0; b < nb; ++b) {
+            const float d  = __half2float(*(const half *) &w[b].d);
+            const float wv = d * (float) w[b].qs[lane];
+            const int i    = b * QK8_0 + lane;
+            for (int t = 0; t < n_tok; ++t) {
+                acc[t] += cur[(size_t) t * cur_s12 + i] * wv;
+            }
+        }
+    }
+
+    float best = -1e38f;
+    for (int t = 0; t < n_tok; ++t) {
+        const float s = warp_reduce_sum<32>(acc[t]);
+        if (lane == 0 && s > best) {
+            best = s;
+        }
+    }
+    if (lane == 0) {
+        scores[e] = best;
+    }
+}
+
+__launch_bounds__(256, 1)
+static __global__ void atlas_router_lookahead_topk_kernel(
+        const float * __restrict__ scores,
+        int32_t * __restrict__ dst,
+        int32_t * __restrict__ d_persistent_out,
+        const int32_t * __restrict__ d_flags,
+        const int n_expert,
+        const int top_k_pf,
+        const int dst_ne0,
+        const int dst_ne1,
+        const int dst_s1) {
+    __shared__ int32_t s_selected[ATLAS_PILOT_MAX_K];
+    __shared__ float   s_warp_val[8];
+    __shared__ int32_t s_warp_idx[8];
+
+    const bool enabled = (!d_flags || (d_flags[0] && d_flags[1] && d_flags[2]));
+    if (!enabled) {
+        if (threadIdx.x < dst_ne0) {
+            for (int r = 0; r < dst_ne1; ++r) {
+                dst[(size_t) r * dst_s1 + threadIdx.x] = -1;
+            }
+        }
+        if (d_persistent_out && threadIdx.x < top_k_pf) {
+            d_persistent_out[threadIdx.x] = -1;
+        }
+        return;
+    }
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+
+    for (int k = 0; k < top_k_pf; ++k) {
+        float best_v = -1e38f;
+        int32_t best_i = -1;
+        for (int e = threadIdx.x; e < n_expert; e += 256) {
+            bool already = false;
+            for (int p = 0; p < k; ++p) {
+                if (s_selected[p] == e) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) {
+                const float v = scores[e];
+                if (v > best_v) {
+                    best_v = v;
+                    best_i = e;
+                }
+            }
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float   other_v = __shfl_down_sync(0xFFFFFFFF, best_v, offset);
+            const int32_t other_i = __shfl_down_sync(0xFFFFFFFF, best_i, offset);
+            if (other_v > best_v || (other_v == best_v && other_i >= 0 && (best_i < 0 || other_i < best_i))) {
+                best_v = other_v;
+                best_i = other_i;
+            }
+        }
+        if (lane == 0) {
+            s_warp_val[warp_id] = best_v;
+            s_warp_idx[warp_id] = best_i;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float   gb_v = -1e38f;
+            int32_t gb_i = -1;
+            for (int w = 0; w < 8; ++w) {
+                const float   wv = s_warp_val[w];
+                const int32_t wi = s_warp_idx[w];
+                if (wi >= 0 && (wv > gb_v || (wv == gb_v && (gb_i < 0 || wi < gb_i)))) {
+                    gb_v = wv;
+                    gb_i = wi;
+                }
+            }
+            s_selected[k] = gb_i;
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x < dst_ne0) {
+        const int32_t val = (threadIdx.x < top_k_pf) ? s_selected[threadIdx.x] : -1;
+        for (int r = 0; r < dst_ne1; ++r) {
+            dst[(size_t) r * dst_s1 + threadIdx.x] = val;
+        }
+    }
+    if (d_persistent_out && threadIdx.x < top_k_pf) {
+        d_persistent_out[threadIdx.x] = s_selected[threadIdx.x];
+    }
+}
+
+bool ggml_cuda_atlas_router_lookahead_supports_op(const ggml_tensor * op) {
+    if (!op || op->op != GGML_OP_CUSTOM) {
+        return false;
+    }
+    if ((uint32_t) op->op_params[6] != ATLAS_CUDA_CUSTOM_MAGIC_LO ||
+        (uint32_t) op->op_params[7] != ATLAS_CUDA_OP_ROUTER_LOOKAHEAD) {
+        return false;
+    }
+    if (!op->src[0] || !op->src[1]) {
+        return false;
+    }
+    if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_I32) {
+        return false;
+    }
+    const ggml_type w_type = op->src[1]->type;
+    if (w_type != GGML_TYPE_F32 && w_type != GGML_TYPE_F16 && w_type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (op->src[0]->ne[0] != op->src[1]->ne[0] || op->src[0]->ne[0] <= 0 || op->src[1]->ne[1] <= 0) {
+        return false;
+    }
+    if (w_type == GGML_TYPE_Q8_0 && (op->src[0]->ne[0] % QK8_0) != 0) {
+        return false;
+    }
+    if (op->src[0]->nb[0] != sizeof(float) || op->src[1]->nb[0] != ggml_type_size(w_type)) {
+        return false;
+    }
+    return op->ne[0] >= 1 && op->ne[0] <= ATLAS_PILOT_MAX_K &&
+           op->ne[1] >= 1 && op->ne[1] <= 4 &&
+           op->ne[2] == 1 && op->ne[3] == 1;
+}
+
+void ggml_cuda_op_atlas_router_lookahead(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    cudaStream_t stream = ctx.stream();
+    const bool is_capturing = atlas_stream_is_capturing(stream);
+    const ggml_tensor * cur      = dst->src[0];
+    const ggml_tensor * gate_inp = dst->src[1];
+    const int target_layer       = dst->op_params[8];
+    const int req_top_k          = dst->op_params[9];
+    const int top_k_pf           = std::max(1, std::min<int>(ATLAS_PILOT_MAX_K, std::min<int>(req_top_k > 0 ? req_top_k : (int) dst->ne[0], (int) dst->ne[0])));
+    const int n_embd             = (int) cur->ne[0];
+    const int n_expert           = (int) gate_inp->ne[1];
+    const int n_tok              = (int) std::max<int64_t>(1, (cur->ne[2] > 1 && cur->ne[1] == 1) ? cur->ne[2] : cur->ne[1]);
+
+    const int is_active       = g_state.active.load(std::memory_order_acquire);
+    const int is_decode       = g_state.is_decode.load(std::memory_order_acquire);
+    const int pilot_lookahead = ggml_atlas_get_pilot_lookahead() ? 1 : 0;
+
+    if (target_layer < 0 || target_layer >= ATLAS_MAX_LAYERS || n_embd <= 0 || n_expert <= 0 || n_tok < 1 || n_tok > 4) {
+        CUDA_CHECK(cudaMemsetAsync(dst->data, 0xFF, ggml_nbytes(dst), stream));
+        return;
+    }
+
+    if (!is_capturing) {
+        if (!is_active || !is_decode || !pilot_lookahead) {
+            CUDA_CHECK(cudaMemsetAsync(dst->data, 0xFF, ggml_nbytes(dst), stream));
+            return;
+        }
+        if (!g_state.d_flags.load(std::memory_order_acquire) ||
+            g_state.last_pilot_flag_synced.load(std::memory_order_acquire) != pilot_lookahead) {
+            std::lock_guard<std::mutex> lk(g_state.mtx);
+            if (atlas_ensure_flags_locked() &&
+                g_state.last_pilot_flag_synced.load(std::memory_order_relaxed) != pilot_lookahead) {
+                atlas_sync_stream_prepare_h2d_locked();
+                g_state.h_flags_pinned[2] = pilot_lookahead;
+                g_state.last_pilot_flag_synced.store(pilot_lookahead, std::memory_order_release);
+                cudaMemcpyAsync(g_state.d_flags.load(std::memory_order_relaxed) + 2, &g_state.h_flags_pinned[2],
+                                sizeof(int32_t), cudaMemcpyHostToDevice, g_state.sync_stream);
+                atlas_sync_stream_finish_h2d_locked();
+            }
+        }
+        if (!g_state.pilot_resources_ready.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> plk(g_state.pilot_mtx);
+            atlas_ensure_pilot_resources_locked();
+        }
+        atlas_stream_wait_sync_event(stream);
+    }
+
+    int32_t * d_flags = g_state.d_flags.load(std::memory_order_acquire);
+    ggml_cuda_pool_alloc<float> d_scores(ctx.pool(), (size_t) n_expert);
+    const int cur_s12 = (int) ((cur->ne[2] >= n_tok && cur->ne[1] == 1) ? (cur->nb[2] / sizeof(float)) : (cur->nb[1] / sizeof(float)));
+    const size_t gate_nb1 = gate_inp->nb[1];
+    const dim3 dot_grid((n_expert + 7) / 8, 1, 1);
+    const dim3 dot_block(32, 8, 1);
+
+    switch (gate_inp->type) {
+        case GGML_TYPE_F32:
+            atlas_router_lookahead_dot_kernel<GGML_TYPE_F32><<<dot_grid, dot_block, 0, stream>>>(
+                (const float *) cur->data, (const char *) gate_inp->data, d_scores.get(),
+                d_flags, n_embd, n_expert, n_tok, cur_s12, gate_nb1);
+            break;
+        case GGML_TYPE_F16:
+            atlas_router_lookahead_dot_kernel<GGML_TYPE_F16><<<dot_grid, dot_block, 0, stream>>>(
+                (const float *) cur->data, (const char *) gate_inp->data, d_scores.get(),
+                d_flags, n_embd, n_expert, n_tok, cur_s12, gate_nb1);
+            break;
+        case GGML_TYPE_Q8_0:
+            atlas_router_lookahead_dot_kernel<GGML_TYPE_Q8_0><<<dot_grid, dot_block, 0, stream>>>(
+                (const float *) cur->data, (const char *) gate_inp->data, d_scores.get(),
+                d_flags, n_embd, n_expert, n_tok, cur_s12, gate_nb1);
+            break;
+        default:
+            CUDA_CHECK(cudaMemsetAsync(dst->data, 0xFF, ggml_nbytes(dst), stream));
+            return;
+    }
+
+    AtlasPilotLayerMailbox & mb = g_state.pilot_mailbox[target_layer];
+    uint64_t next_seq = 0;
+    int slot_idx = 0;
+    if (!is_capturing) {
+        std::lock_guard<std::mutex> plk(g_state.pilot_mtx);
+        next_seq = mb.write_seq.load(std::memory_order_relaxed) + 1;
+        slot_idx = (int) ((next_seq - 1) % ATLAS_PILOT_RING_SLOTS);
+        if (mb.done_events[slot_idx]) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, mb.done_events[slot_idx], 0));
+        }
+    }
+    int32_t * d_pilot_base = g_state.d_pilot_topk.load(std::memory_order_acquire);
+    int32_t * d_persistent_slot = d_pilot_base
+        ? (d_pilot_base + ((size_t) target_layer * ATLAS_PILOT_RING_SLOTS + slot_idx) * ATLAS_PILOT_MAX_K)
+        : nullptr;
+
+    const int dst_s1 = (int) (dst->nb[1] / sizeof(int32_t));
+    atlas_router_lookahead_topk_kernel<<<1, 256, 0, stream>>>(
+        d_scores.get(), (int32_t *) dst->data, d_persistent_slot, d_flags, n_expert, top_k_pf,
+        (int) dst->ne[0], (int) dst->ne[1], dst_s1);
+    CUDA_CHECK(cudaGetLastError());
+
+    int32_t * hp_base = g_state.h_pilot_mailbox_pinned.load(std::memory_order_acquire);
+    if (!hp_base || !d_persistent_slot) {
+        return;
+    }
+    const size_t copy_bytes = (size_t) top_k_pf * sizeof(int32_t);
+
+    if (is_capturing) {
+        int32_t * dst_host = hp_base + (size_t) target_layer * ATLAS_PILOT_RING_SLOTS * ATLAS_PILOT_MAX_K;
+        mb.graph_n_ids.store(top_k_pf, std::memory_order_release);
+        mb.via_graph.store(true, std::memory_order_release);
+        CUDA_CHECK(cudaMemcpyAsync(dst_host, d_persistent_slot, copy_bytes, cudaMemcpyDeviceToHost, stream));
+    } else {
+        std::lock_guard<std::mutex> plk(g_state.pilot_mtx);
+        mb.via_graph.store(false, std::memory_order_release);
+        if (g_state.d2h_stream && g_state.pilot_compute_event) {
+            if (!mb.done_events[slot_idx]) {
+                if (cudaEventCreateWithFlags(&mb.done_events[slot_idx], cudaEventDisableTiming) != cudaSuccess) {
+                    mb.done_events[slot_idx] = nullptr;
+                    return;
+                }
+            }
+            int32_t * dst_host = hp_base + ((size_t) target_layer * ATLAS_PILOT_RING_SLOTS + slot_idx) * ATLAS_PILOT_MAX_K;
+            CUDA_CHECK(cudaEventRecord(g_state.pilot_compute_event, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(g_state.d2h_stream, g_state.pilot_compute_event, 0));
+            CUDA_CHECK(cudaMemcpyAsync(dst_host, d_persistent_slot, copy_bytes, cudaMemcpyDeviceToHost, g_state.d2h_stream));
+            CUDA_CHECK(cudaEventRecord(mb.done_events[slot_idx], g_state.d2h_stream));
+            mb.slot_seqs[slot_idx]  = next_seq;
+            mb.slot_n_ids[slot_idx] = top_k_pf;
+            mb.write_seq.store(next_seq, std::memory_order_release);
+        }
+    }
+}
+
+static __device__ __forceinline__ bool atlas_is_expert_resident_dev(
+        const int32_t * __restrict__ d_lut_layer,
+        const uint64_t * __restrict__ d_ram_bits_layer,
+        int32_t eid) {
+    if (eid < 0 || eid >= ATLAS_MAX_EXPERTS) {
+        return false;
+    }
+    if (d_lut_layer && d_lut_layer[eid] >= 0) {
+        return true;
+    }
+    if (d_ram_bits_layer && ((d_ram_bits_layer[eid >> 6] >> (eid & 63)) & 1ULL) != 0ULL) {
+        return true;
+    }
+    return false;
+}
+
+static __device__ __forceinline__ bool atlas_can_entropy_k1_dev(
+        const float * w_loc,
+        const int K,
+        const int keep_k,
+        const int entropy_k1_active) {
+    if (!entropy_k1_active || keep_k < 2 || K < 2) {
+        return false;
+    }
+    const int top5_n = (K < 5) ? K : 5;
+    float sum_top5 = 0.0f;
+    for (int k = 0; k < top5_n; ++k) {
+        sum_top5 += w_loc[k];
+    }
+    return (isfinite(w_loc[0]) && isfinite(sum_top5) && w_loc[0] > 0.0f &&
+            w_loc[0] >= 0.45f * sum_top5 && w_loc[0] >= 2.5f * w_loc[1]);
+}
+
+template <int MAX_K>
+static __device__ __forceinline__ int atlas_car_rank1_anchor_swap_dev(
+        int32_t * ids_loc,
+        float * w_loc,
+        int8_t * perm_loc,
+        const int K,
+        const int keep_k,
+        const int n_tokens,
+        const int is_512e,
+        const int car_enabled,
+        const int coldcap_active,
+        const float car_ratio,
+        const int32_t * __restrict__ d_lut_layer,
+        const uint64_t * __restrict__ d_ram_bits_layer) {
+    if ((!car_enabled && !coldcap_active) || n_tokens < 1 || n_tokens > kCarMaxTokens || keep_k < 2 || keep_k >= K || K > MAX_K) {
+        return 0;
+    }
+    uint32_t res_mask = 0u;
+    for (int k = 0; k < K; ++k) {
+        if (atlas_is_expert_resident_dev(d_lut_layer, d_ram_bits_layer, ids_loc[k])) {
+            res_mask |= (1u << k);
+        }
+    }
+    const bool rank0_cold = ((res_mask & 1u) == 0u);
+    const bool coldcap_boost = (coldcap_active != 0 && rank0_cold);
+    float eff_ratio = (coldcap_boost && car_ratio < 5.0f) ? 5.0f : car_ratio;
+    float eff_floor = coldcap_boost ? 0.03f : 0.05f;
+    if (is_512e) {
+        eff_ratio = coldcap_boost ? fminf(car_ratio, 2.5f) : car_ratio;
+        eff_floor = 0.08f;
+    }
+    uint32_t used_mask = 0u;
+    for (int k = 0; k < keep_k; ++k) {
+        used_mask |= (1u << k);
+    }
+    int swaps = 0;
+    // Slot k=0 (Rank-0) is unconditionally anchored.
+    for (int k = 1; k < keep_k; ++k) {
+        if ((res_mask >> k) & 1u) {
+            continue;
+        }
+        int best_j = -1;
+        float best_w = -1.0f;
+        for (int j = keep_k; j < K; ++j) {
+            if ((used_mask >> j) & 1u) {
+                continue;
+            }
+            if (((res_mask >> j) & 1u) == 0u) {
+                continue;
+            }
+            const int32_t cand_id = ids_loc[j];
+            bool dup = false;
+            for (int m = 0; m < keep_k; ++m) {
+                if (m != k && ids_loc[m] == cand_id) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            const float cand_w = w_loc[j];
+            if (isfinite(cand_w) && cand_w >= eff_floor && cand_w * eff_ratio >= w_loc[k] && cand_w > best_w) {
+                best_w = cand_w;
+                best_j = j;
+            }
+        }
+        if (best_j >= 0) {
+            const int32_t tmp_id = ids_loc[k]; ids_loc[k] = ids_loc[best_j]; ids_loc[best_j] = tmp_id;
+            const float   tmp_w  = w_loc[k];   w_loc[k]   = w_loc[best_j];   w_loc[best_j]   = tmp_w;
+            if (perm_loc) {
+                const int8_t tmp_p = perm_loc[k]; perm_loc[k] = perm_loc[best_j]; perm_loc[best_j] = tmp_p;
+            }
+            const uint32_t bit_k = (res_mask >> k) & 1u;
+            const uint32_t bit_j = (res_mask >> best_j) & 1u;
+            if (bit_k != bit_j) {
+                res_mask ^= (1u << k) | (1u << best_j);
+            }
+            used_mask |= (1u << best_j);
+            swaps++;
+        }
+    }
+    return swaps;
+}
+
+__launch_bounds__(128, 1)
+static __global__ void atlas_moe_car_select_kernel(
+        const int32_t * __restrict__ src_ids,
+        const float * __restrict__ src_w,
+        int32_t * __restrict__ dst_ids,
+        const int32_t * __restrict__ d_lut_layer,
+        const uint64_t * __restrict__ d_ram_bits_layer,
+        int8_t * __restrict__ d_car_state,
+        const int K,
+        const int keep_k,
+        const int n_tokens,
+        const int is_512e,
+        const int car_enabled,
+        const int coldcap_active,
+        const int entropy_k1_active,
+        const float car_ratio,
+        const int ids_s0,
+        const int ids_s1,
+        const int w_s1,
+        const int w_s2,
+        const int dst_s0,
+        const int dst_s1) {
+    const int tok = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tok >= n_tokens) {
+        return;
+    }
+    constexpr int MAX_K = 16;
+    int8_t * state_row = (d_car_state && tok < kCarMaxTokens) ? (d_car_state + tok * kCarStateStride) : nullptr;
+    if ((!car_enabled && !coldcap_active && !entropy_k1_active) ||
+        n_tokens < 1 || n_tokens > kCarMaxTokens || keep_k < 2 || keep_k >= K || K > MAX_K || src_w == nullptr) {
+        for (int k = 0; k < K; ++k) {
+            dst_ids[(size_t) k * dst_s0 + (size_t) tok * dst_s1] =
+                src_ids[(size_t) k * ids_s0 + (size_t) tok * ids_s1];
+            if (state_row && k < MAX_K) {
+                state_row[2 + k] = (int8_t) k;
+            }
+        }
+        if (state_row) {
+            state_row[0] = 0;
+            state_row[1] = (int8_t) keep_k;
+        }
+        return;
+    }
+    int32_t ids_loc[MAX_K];
+    float   w_loc[MAX_K];
+    int8_t  perm_loc[MAX_K];
+    for (int k = 0; k < K; ++k) {
+        ids_loc[k]  = src_ids[(size_t) k * ids_s0 + (size_t) tok * ids_s1];
+        w_loc[k]    = src_w[(size_t) k * w_s1 + (size_t) tok * w_s2];
+        perm_loc[k] = (int8_t) k;
+    }
+    if (atlas_can_entropy_k1_dev(w_loc, K, keep_k, entropy_k1_active && !is_512e)) {
+        dst_ids[0 * dst_s0 + (size_t) tok * dst_s1] = ids_loc[0];
+        for (int k = 1; k < K; ++k) {
+            dst_ids[(size_t) k * dst_s0 + (size_t) tok * dst_s1] = -1;
+        }
+        if (state_row) {
+            state_row[0] = 1;
+            state_row[1] = (int8_t) keep_k;
+            for (int k = 0; k < K; ++k) state_row[2 + k] = (int8_t) k;
+        }
+        return;
+    }
+    int swapped = 0;
+    if (car_enabled || coldcap_active) {
+        swapped = atlas_car_rank1_anchor_swap_dev<MAX_K>(
+            ids_loc, w_loc, perm_loc, K, keep_k, n_tokens, is_512e, car_enabled, coldcap_active, car_ratio, d_lut_layer, d_ram_bits_layer);
+    }
+    for (int k = 0; k < K; ++k) {
+        dst_ids[(size_t) k * dst_s0 + (size_t) tok * dst_s1] = ids_loc[k];
+        if (state_row) {
+            state_row[2 + k] = perm_loc[k];
+        }
+    }
+    if (state_row) {
+        state_row[0] = (swapped > 0) ? 2 : 0;
+        state_row[1] = (int8_t) keep_k;
+    }
+}
+
+__launch_bounds__(128, 1)
+static __global__ void atlas_moe_renorm_weights_kernel(
+        const float * __restrict__ src,
+        const int32_t * __restrict__ src_ids,
+        float * __restrict__ dst,
+        const int32_t * __restrict__ d_lut_layer,
+        const uint64_t * __restrict__ d_ram_bits_layer,
+        const int8_t * __restrict__ d_car_state,
+        const int use_car_state,
+        const int K,
+        const int keep_k,
+        const int n_tokens,
+        const int is_512e,
+        const int car_enabled,
+        const int coldcap_active,
+        const int entropy_k1_active,
+        const float car_ratio,
+        const int src_s1,
+        const int src_s2,
+        const int ids_s0,
+        const int ids_s1,
+        const int dst_s1,
+        const int dst_s2) {
+    const int tok = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tok >= n_tokens) {
+        return;
+    }
+    if (keep_k <= 1 || keep_k >= K) {
+        for (int k = 0; k < K; ++k) {
+            dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] =
+                src[(size_t) k * src_s1 + (size_t) tok * src_s2];
+        }
+        return;
+    }
+    constexpr int MAX_K = 16;
+    if (use_car_state && d_car_state && tok < kCarMaxTokens && K <= MAX_K) {
+        const int8_t * state_row = d_car_state + tok * kCarStateStride;
+        float w_orig[MAX_K];
+        float w_loc[MAX_K];
+        float sum_all = 0.0f;
+        float orig_kept_sum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            const float v = src[(size_t) k * src_s1 + (size_t) tok * src_s2];
+            w_orig[k] = v;
+            sum_all += v;
+            if (k < keep_k) {
+                orig_kept_sum += v;
+            }
+        }
+        const int mode = (int) state_row[0];
+        if (mode == 1) {
+            const float max_s = is_512e ? 1.8f : 1.35f;
+            float s = (w_orig[0] > 1e-8f) ? (sum_all / w_orig[0]) : 1.0f;
+            if (!isfinite(s) || s < 0.25f) s = 1.0f;
+            if (s > max_s) s = max_s;
+            dst[0 * dst_s1 + (size_t) tok * dst_s2] = w_orig[0] * s;
+            for (int k = 1; k < K; ++k) {
+                dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = 0.0f;
+            }
+            return;
+        }
+        for (int k = 0; k < K; ++k) {
+            const int pk = (int) state_row[2 + k];
+            w_loc[k] = (pk >= 0 && pk < K) ? w_orig[pk] : w_orig[k];
+        }
+        if (!is_512e) {
+            if (mode == 2) {
+                float new_kept_sum = 0.0f;
+                for (int k = 0; k < keep_k; ++k) {
+                    new_kept_sum += w_loc[k];
+                }
+                float scale = (new_kept_sum > 1e-8f) ? (orig_kept_sum / new_kept_sum) : 1.0f;
+                if (!isfinite(scale) || scale < 1.0f) scale = 1.0f;
+                if (scale > 1.25f) scale = 1.25f;
+                for (int k = 0; k < K; ++k) {
+                    dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = (k < keep_k) ? (w_loc[k] * scale) : 0.0f;
+                }
+            } else {
+                for (int k = 0; k < K; ++k) {
+                    dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = w_orig[k];
+                }
+            }
+            return;
+        }
+        float sum_kept = 0.0f;
+        for (int k = 0; k < keep_k; ++k) {
+            sum_kept += w_loc[k];
+        }
+        float scale = (sum_kept > 1e-8f || sum_kept < -1e-8f) ? (sum_all / sum_kept) : 1.0f;
+        if (!isfinite(scale)) {
+            scale = 1.0f;
+        } else if (scale < 0.25f) {
+            scale = 0.25f;
+        } else if (scale > 2.5f) {
+            scale = 2.5f;
+        }
+        for (int k = 0; k < K; ++k) {
+            dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = (k < keep_k) ? (w_loc[k] * scale) : 0.0f;
+        }
+        return;
+    }
+    if ((car_enabled || coldcap_active || entropy_k1_active) &&
+        n_tokens >= 1 && n_tokens <= kCarMaxTokens && src_ids != nullptr && K <= MAX_K) {
+        int32_t ids_loc[MAX_K];
+        float   w_loc[MAX_K];
+        float sum_all = 0.0f;
+        float orig_kept_sum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            ids_loc[k] = src_ids[(size_t) k * ids_s0 + (size_t) tok * ids_s1];
+            const float v = src[(size_t) k * src_s1 + (size_t) tok * src_s2];
+            w_loc[k] = v;
+            sum_all += v;
+            if (k < keep_k) {
+                orig_kept_sum += v;
+            }
+        }
+        if (atlas_can_entropy_k1_dev(w_loc, K, keep_k, entropy_k1_active && !is_512e)) {
+            const float max_s = is_512e ? 1.8f : 1.35f;
+            float s = (w_loc[0] > 1e-8f) ? (sum_all / w_loc[0]) : 1.0f;
+            if (!isfinite(s) || s < 0.25f) s = 1.0f;
+            if (s > max_s) s = max_s;
+            dst[0 * dst_s1 + (size_t) tok * dst_s2] = w_loc[0] * s;
+            for (int k = 1; k < K; ++k) {
+                dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = 0.0f;
+            }
+            return;
+        }
+        int swapped = 0;
+        if (car_enabled || coldcap_active) {
+            swapped = atlas_car_rank1_anchor_swap_dev<MAX_K>(
+                ids_loc, w_loc, nullptr, K, keep_k, n_tokens, is_512e, car_enabled, coldcap_active, car_ratio, d_lut_layer, d_ram_bits_layer);
+        }
+        if (!is_512e) {
+            if (swapped > 0) {
+                float new_kept_sum = 0.0f;
+                for (int k = 0; k < keep_k; ++k) {
+                    new_kept_sum += w_loc[k];
+                }
+                float scale = (new_kept_sum > 1e-8f) ? (orig_kept_sum / new_kept_sum) : 1.0f;
+                if (!isfinite(scale) || scale < 1.0f) scale = 1.0f;
+                if (scale > 1.25f) scale = 1.25f;
+                for (int k = 0; k < K; ++k) {
+                    dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = (k < keep_k) ? (w_loc[k] * scale) : 0.0f;
+                }
+            } else {
+                for (int k = 0; k < K; ++k) {
+                    dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] =
+                        src[(size_t) k * src_s1 + (size_t) tok * src_s2];
+                }
+            }
+            return;
+        }
+        float sum_kept = 0.0f;
+        for (int k = 0; k < keep_k; ++k) {
+            sum_kept += w_loc[k];
+        }
+        float scale = (sum_kept > 1e-8f || sum_kept < -1e-8f) ? (sum_all / sum_kept) : 1.0f;
+        if (!isfinite(scale)) {
+            scale = 1.0f;
+        } else if (scale < 0.25f) {
+            scale = 0.25f;
+        } else if (scale > 2.5f) {
+            scale = 2.5f;
+        }
+        for (int k = 0; k < K; ++k) {
+            dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = (k < keep_k) ? (w_loc[k] * scale) : 0.0f;
+        }
+        return;
+    }
+    if (!is_512e) {
+        for (int k = 0; k < K; ++k) {
+            dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] =
+                src[(size_t) k * src_s1 + (size_t) tok * src_s2];
+        }
+        return;
+    }
+    float sum_all = 0.0f;
+    float sum_kept = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        const float v = src[(size_t) k * src_s1 + (size_t) tok * src_s2];
+        sum_all += v;
+        if (k < keep_k) {
+            sum_kept += v;
+        }
+    }
+    float scale = (sum_kept > 1e-8f || sum_kept < -1e-8f) ? (sum_all / sum_kept) : 1.0f;
+    if (!isfinite(scale)) {
+        scale = 1.0f;
+    } else if (scale < 0.25f) {
+        scale = 0.25f;
+    } else if (scale > 2.5f) {
+        scale = 2.5f;
+    }
+    for (int k = 0; k < K; ++k) {
+        dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = (k < keep_k)
+            ? (src[(size_t) k * src_s1 + (size_t) tok * src_s2] * scale)
+            : 0.0f;
+    }
+}
+
+void ggml_cuda_op_atlas_moe_car_select(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    cudaStream_t stream = ctx.stream();
+    const bool is_capturing = atlas_stream_is_capturing(stream);
+    const ggml_tensor * sel = dst->src[0];
+    const ggml_tensor * w   = dst->src[1];
+    const int layer         = dst->op_params[8];
+    const int64_t n_as      = dst->op_params[9];
+    const int is_122b       = dst->op_params[10];
+    const int K             = (int) dst->ne[0];
+    const int n_tokens      = (int) dst->ne[1];
+    const int keep_k        = ggml_atlas_get_moe_keep_k(layer, K, n_as, is_122b, n_tokens, ggml_atlas_get_is_speculative());
+
+    const int ids_s0 = (int) (sel->nb[0] / sizeof(int32_t));
+    const int ids_s1 = (int) (sel->nb[1] / sizeof(int32_t));
+    const int w_s1   = w ? (int) (w->nb[1] / sizeof(float)) : 0;
+    const int w_s2   = w ? (int) (w->nb[2] / sizeof(float)) : 0;
+    const int dst_s0 = (int) (dst->nb[0] / sizeof(int32_t));
+    const int dst_s1 = (int) (dst->nb[1] / sizeof(int32_t));
+
+    const int32_t * d_vram_lut_ptr = g_state.d_vram_lut.load(std::memory_order_acquire);
+    const uint64_t * d_ram_ptr     = g_state.d_ram_resident_bits.load(std::memory_order_acquire);
+    const int32_t * d_lut_layer = (d_vram_lut_ptr && layer >= 0 && layer < ATLAS_MAX_LAYERS)
+        ? (d_vram_lut_ptr + (size_t) layer * ATLAS_MAX_EXPERTS) : nullptr;
+    const uint64_t * d_ram_layer = (d_ram_ptr && layer >= 0 && layer < ATLAS_MAX_LAYERS)
+        ? (d_ram_ptr + (size_t) layer * 8) : nullptr;
+
+    const int is_512e = (n_as >= 512) ? 1 : 0;
+    const int n_layers_opt = ggml_atlas_get_n_layers();
+    const int max_opt_layer = (n_layers_opt > 4) ? (n_layers_opt - 2) : 46;
+    const int in_window = (ggml_atlas_get_is_decode() && ggml_atlas_get_decode_step() > 4 && layer >= 2 && layer < max_opt_layer) ? 1 : 0;
+    const int car_active = (in_window && ggml_atlas_get_car_enabled()) ? 1 : 0;
+    const int coldcap_active = (in_window && ggml_atlas_get_coldcap() && !ggml_atlas_get_syntax_guard()) ? 1 : 0;
+    const int ek1_active = (in_window && !is_512e && ggml_atlas_get_entropy_k1() && !ggml_atlas_get_syntax_guard()) ? 1 : 0;
+
+    int8_t * d_car_state_ptr = g_state.d_car_state.load(std::memory_order_acquire);
+    if (!d_car_state_ptr && !is_capturing) {
+        std::lock_guard<std::mutex> lk(g_state.mtx);
+        d_car_state_ptr = g_state.d_car_state.load(std::memory_order_relaxed);
+        if (!d_car_state_ptr) {
+            if (cudaMalloc(&d_car_state_ptr, (size_t) kCarMaxTokens * kCarStateStride) == cudaSuccess) {
+                g_state.d_car_state.store(d_car_state_ptr, std::memory_order_release);
+            } else {
+                d_car_state_ptr = nullptr;
+            }
+        }
+    }
+
+    atlas_stream_wait_sync_event(stream);
+    const int blocks = (n_tokens + 127) / 128;
+    atlas_moe_car_select_kernel<<<blocks, 128, 0, stream>>>(
+        (const int32_t *) sel->data,
+        w ? (const float *) w->data : nullptr,
+        (int32_t *) dst->data,
+        d_lut_layer,
+        d_ram_layer,
+        d_car_state_ptr,
+        K,
+        keep_k,
+        n_tokens,
+        is_512e,
+        car_active,
+        coldcap_active,
+        ek1_active,
+        ggml_atlas_get_car_ratio(),
+        ids_s0,
+        ids_s1,
+        w_s1,
+        w_s2,
+        dst_s0,
+        dst_s1);
+    CUDA_CHECK(cudaGetLastError());
+    {
+        std::lock_guard<std::mutex> lk(g_state.mtx);
+        g_state.last_car_valid   = (d_car_state_ptr != nullptr && n_tokens >= 1 && n_tokens <= kCarMaxTokens && K <= 16);
+        g_state.last_car_layer   = layer;
+        g_state.last_car_K       = K;
+        g_state.last_car_ntok    = n_tokens;
+        g_state.last_car_keep_k  = keep_k;
+        g_state.last_car_sel_ptr = sel->data;
+        g_state.last_car_w_ptr   = w ? w->data : nullptr;
+    }
+    atlas_stream_record_compute_done(stream);
+}
+
+void ggml_cuda_op_atlas_moe_renorm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    cudaStream_t stream = ctx.stream();
+    const ggml_tensor * src = dst->src[0];
+    const ggml_tensor * sel = (dst->src[1] && dst->src[1]->type == GGML_TYPE_I32) ? dst->src[1] : nullptr;
+    const int layer         = dst->op_params[8];
+    const int64_t n_as      = dst->op_params[9];
+    const int is_122b       = dst->op_params[10];
+    const int K             = (int) dst->ne[1];
+    const int n_tokens      = (int) dst->ne[2];
+
+    int8_t * d_car_state_ptr = g_state.d_car_state.load(std::memory_order_acquire);
+    int use_car_state = 0;
+    int keep_k = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_state.mtx);
+        if (g_state.last_car_valid &&
+            d_car_state_ptr != nullptr &&
+            g_state.last_car_layer == layer &&
+            g_state.last_car_K == K &&
+            g_state.last_car_ntok == n_tokens &&
+            sel != nullptr &&
+            g_state.last_car_sel_ptr == sel->data &&
+            g_state.last_car_w_ptr == src->data &&
+            n_tokens >= 1 && n_tokens <= kCarMaxTokens && K <= 16) {
+            use_car_state = 1;
+            keep_k = g_state.last_car_keep_k;
+        }
+        g_state.last_car_valid = false;
+    }
+    if (!use_car_state) {
+        keep_k = ggml_atlas_get_moe_keep_k(layer, K, n_as, is_122b, n_tokens, ggml_atlas_get_is_speculative());
+    }
+
+    const int src_s1 = (int) (src->nb[1] / sizeof(float));
+    const int src_s2 = (int) (src->nb[2] / sizeof(float));
+    const int ids_s0 = sel ? (int) (sel->nb[0] / sizeof(int32_t)) : 0;
+    const int ids_s1 = sel ? (int) (sel->nb[1] / sizeof(int32_t)) : 0;
+    const int dst_s1 = (int) (dst->nb[1] / sizeof(float));
+    const int dst_s2 = (int) (dst->nb[2] / sizeof(float));
+
+    const int32_t * d_vram_lut_ptr = g_state.d_vram_lut.load(std::memory_order_acquire);
+    const uint64_t * d_ram_ptr     = g_state.d_ram_resident_bits.load(std::memory_order_acquire);
+    const int32_t * d_lut_layer = (d_vram_lut_ptr && layer >= 0 && layer < ATLAS_MAX_LAYERS)
+        ? (d_vram_lut_ptr + (size_t) layer * ATLAS_MAX_EXPERTS) : nullptr;
+    const uint64_t * d_ram_layer = (d_ram_ptr && layer >= 0 && layer < ATLAS_MAX_LAYERS)
+        ? (d_ram_ptr + (size_t) layer * 8) : nullptr;
+
+    const int is_512e = (n_as >= 512) ? 1 : 0;
+    const int n_layers_opt = ggml_atlas_get_n_layers();
+    const int max_opt_layer = (n_layers_opt > 4) ? (n_layers_opt - 2) : 46;
+    const int in_window = (ggml_atlas_get_is_decode() && ggml_atlas_get_decode_step() > 4 && layer >= 2 && layer < max_opt_layer) ? 1 : 0;
+    const int car_active = (in_window && ggml_atlas_get_car_enabled()) ? 1 : 0;
+    const int coldcap_active = (in_window && ggml_atlas_get_coldcap() && !ggml_atlas_get_syntax_guard()) ? 1 : 0;
+    const int ek1_active = (in_window && !is_512e && ggml_atlas_get_entropy_k1() && !ggml_atlas_get_syntax_guard()) ? 1 : 0;
+
+    if (!use_car_state) {
+        atlas_stream_wait_sync_event(stream);
+    }
+    const int blocks = (n_tokens + 127) / 128;
+    atlas_moe_renorm_weights_kernel<<<blocks, 128, 0, stream>>>(
+        (const float *) src->data,
+        sel ? (const int32_t *) sel->data : nullptr,
+        (float *) dst->data,
+        d_lut_layer,
+        d_ram_layer,
+        d_car_state_ptr,
+        use_car_state,
+        K,
+        keep_k,
+        n_tokens,
+        is_512e,
+        car_active,
+        coldcap_active,
+        ek1_active,
+        ggml_atlas_get_car_ratio(),
+        src_s1,
+        src_s2,
+        ids_s0,
+        ids_s1,
+        dst_s1,
+        dst_s2);
+    CUDA_CHECK(cudaGetLastError());
+    atlas_stream_record_compute_done(stream);
+}
+
+extern "C" {
+
+GGML_BACKEND_API bool ggml_backend_cuda_atlas_moe_set_arena(
+        uint64_t vram_dev_base, size_t slot_stride_bytes, int n_layers) {
+    std::lock_guard<std::mutex> lk(g_state.mtx);
+    if (vram_dev_base == 0 || slot_stride_bytes == 0 || n_layers <= 0) {
+        g_state.vram_dev_base.store(nullptr, std::memory_order_release);
+        g_state.slot_stride_bytes.store(0, std::memory_order_release);
+        g_state.n_layers.store(0, std::memory_order_release);
+        g_state.last_car_valid    = false;
+        ggml_atlas_clear_vram_resident();
+        for (int l = 0; l < ATLAS_MAX_LAYERS; ++l) {
+            atlas_write_layer_meta_locked(l, 0, nullptr);
+            g_state.layer_cached_count[l].store(0, std::memory_order_release);
+        }
+        std::fill(&g_state.lut_shadow[0][0], &g_state.lut_shadow[0][0] + ATLAS_MAX_LAYERS * ATLAS_MAX_EXPERTS, -1);
+        int32_t * d_vlut = g_state.d_vram_lut.load(std::memory_order_relaxed);
+        if (d_vlut) {
+            if (atlas_ensure_sync_resources_locked()) {
+                atlas_sync_stream_prepare_h2d_locked();
+                cudaMemsetAsync(d_vlut, 0xFF, sizeof(int32_t) * ATLAS_MAX_LAYERS * ATLAS_MAX_EXPERTS, g_state.sync_stream);
+                atlas_sync_stream_finish_h2d_locked();
+            } else {
+                cudaMemset(d_vlut, 0xFF, sizeof(int32_t) * ATLAS_MAX_LAYERS * ATLAS_MAX_EXPERTS);
+            }
+        }
+        return true;
+    }
+    if (!atlas_ensure_sync_resources_locked()) {
+        return false;
+    }
+    if (!g_state.d_vram_lut.load(std::memory_order_relaxed)) {
+        int32_t * dlut = nullptr;
+        if (cudaMalloc(&dlut, sizeof(int32_t) * ATLAS_MAX_LAYERS * ATLAS_MAX_EXPERTS) != cudaSuccess) {
+            return false;
+        }
+        g_state.d_vram_lut.store(dlut, std::memory_order_release);
+    }
+    if (!g_state.h_lut_pinned) {
+        if (cudaHostAlloc(&g_state.h_lut_pinned, sizeof(int32_t) * ATLAS_MAX_LAYERS * ATLAS_MAX_EXPERTS, cudaHostAllocDefault) != cudaSuccess) {
+            g_state.h_lut_pinned = nullptr;
+            return false;
+        }
+    }
+    if (!atlas_ensure_flags_locked()) {
+        return false;
+    }
+    if (!g_state.d_car_state.load(std::memory_order_relaxed)) {
+        int8_t * dcar = nullptr;
+        if (cudaMalloc(&dcar, (size_t) kCarMaxTokens * kCarStateStride) == cudaSuccess) {
+            g_state.d_car_state.store(dcar, std::memory_order_release);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> plk(g_state.pilot_mtx);
+        atlas_ensure_pilot_resources_locked();
+    }
+    if (ggml_atlas_get_coexec_overlap() != 0) {
+        std::lock_guard<std::mutex> slk(g_state.scratch_mtx);
+        atlas_ensure_scratch_resources_locked(slot_stride_bytes);
+    }
+    const int pilot = ggml_atlas_get_pilot_lookahead() ? 1 : 0;
+    atlas_sync_stream_prepare_h2d_locked();
+    g_state.h_flags_pinned[0] = g_state.active.load(std::memory_order_acquire);
+    g_state.h_flags_pinned[1] = g_state.is_decode.load(std::memory_order_acquire);
+    g_state.h_flags_pinned[2] = pilot;
+    g_state.last_pilot_flag_synced.store(pilot, std::memory_order_release);
+    cudaMemcpyAsync(g_state.d_flags.load(std::memory_order_relaxed), g_state.h_flags_pinned, sizeof(int32_t) * 3, cudaMemcpyHostToDevice, g_state.sync_stream);
+    cudaMemsetAsync(g_state.d_vram_lut.load(std::memory_order_relaxed), 0xFF, sizeof(int32_t) * ATLAS_MAX_LAYERS * ATLAS_MAX_EXPERTS, g_state.sync_stream);
+    atlas_sync_stream_finish_h2d_locked();
+
+    std::fill(&g_state.lut_shadow[0][0], &g_state.lut_shadow[0][0] + ATLAS_MAX_LAYERS * ATLAS_MAX_EXPERTS, -1);
+    for (int l = 0; l < ATLAS_MAX_LAYERS; ++l) {
+        atlas_write_layer_meta_locked(l, 0, nullptr);
+        g_state.layer_cached_count[l].store(0, std::memory_order_release);
+    }
+    g_state.vram_dev_base.store((const char *) (uintptr_t) vram_dev_base, std::memory_order_release);
+    g_state.slot_stride_bytes.store(slot_stride_bytes, std::memory_order_release);
+    g_state.n_layers.store(std::min(n_layers, ATLAS_MAX_LAYERS), std::memory_order_release);
+    return true;
+}
+
+GGML_BACKEND_API bool ggml_backend_cuda_atlas_moe_set_layer_meta(
+        int layer, int32_t gate_type, int32_t up_type, int32_t down_type,
+        int64_t n_embd, int64_t n_ff,
+        uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset) {
+    std::lock_guard<std::mutex> lk(g_state.mtx);
+    if (layer < 0 || layer >= ATLAS_MAX_LAYERS || n_embd <= 0 || n_ff <= 0) {
+        return false;
+    }
+    if (!atlas_is_supported_quant_type(gate_type) ||
+        !atlas_is_supported_quant_type(up_type) ||
+        !atlas_is_supported_quant_type(down_type)) {
+        atlas_write_layer_meta_locked(layer, 0, nullptr);
+        return false;
+    }
+    if (n_embd % ggml_blck_size((ggml_type) gate_type) != 0 ||
+        n_embd % ggml_blck_size((ggml_type) up_type)   != 0 ||
+        n_ff   % ggml_blck_size((ggml_type) down_type) != 0) {
+        atlas_write_layer_meta_locked(layer, 0, nullptr);
+        return false;
+    }
+    ggml_atlas_moe_layer_meta_cuh m{};
+    m.gate_type   = gate_type;
+    m.up_type     = up_type;
+    m.down_type   = down_type;
+    m.n_embd      = n_embd;
+    m.n_ff        = n_ff;
+    m.gate_offset = gate_offset;
+    m.up_offset   = up_offset;
+    m.down_offset = down_offset;
+    atlas_write_layer_meta_locked(layer, 1, &m);
+    return true;
+}
+
+GGML_BACKEND_API void ggml_backend_cuda_atlas_moe_sync_lut(
+        const int32_t * lut_flat, int n_layers, int max_experts) {
+    std::lock_guard<std::mutex> lk(g_state.mtx);
+    int32_t * d_vlut = g_state.d_vram_lut.load(std::memory_order_relaxed);
+    if (!lut_flat || !d_vlut || n_layers <= 0 || max_experts <= 0) {
+        return;
+    }
+    if (!atlas_ensure_sync_resources_locked()) {
+        return;
+    }
+    if (!g_state.h_lut_pinned) {
+        if (cudaHostAlloc(&g_state.h_lut_pinned, sizeof(int32_t) * ATLAS_MAX_LAYERS * ATLAS_MAX_EXPERTS, cudaHostAllocDefault) != cudaSuccess) {
+            g_state.h_lut_pinned = nullptr;
+            return;
+        }
+    }
+    const int nl = std::min(n_layers, ATLAS_MAX_LAYERS);
+    const int ne = std::min(max_experts, ATLAS_MAX_EXPERTS);
+    bool any_dirty = false;
+    for (int l = 0; l < nl; ++l) {
+        const int32_t * row = lut_flat + (size_t) l * max_experts;
+        if (std::memcmp(g_state.lut_shadow[l], row, size_t(ne) * sizeof(int32_t)) != 0) {
+            if (!any_dirty) {
+                atlas_sync_stream_prepare_h2d_locked();
+                any_dirty = true;
+            }
+            int cnt = 0;
+            int32_t * pinned_row = g_state.h_lut_pinned + (size_t) l * ATLAS_MAX_EXPERTS;
+            for (int e = 0; e < ne; ++e) {
+                g_state.lut_shadow[l][e] = row[e];
+                pinned_row[e] = row[e];
+                if (row[e] >= 0) {
+                    ++cnt;
+                }
+            }
+            g_state.layer_cached_count[l].store(cnt, std::memory_order_release);
+            cudaMemcpyAsync(
+                d_vlut + (size_t) l * ATLAS_MAX_EXPERTS,
+                pinned_row,
+                size_t(ne) * sizeof(int32_t),
+                cudaMemcpyHostToDevice,
+                g_state.sync_stream);
+        }
+    }
+    if (any_dirty) {
+        atlas_sync_stream_finish_h2d_locked();
+        ggml_atlas_sync_vram_lut_i32(lut_flat, nl, max_experts);
+    }
+}
+
+GGML_BACKEND_API void ggml_backend_cuda_atlas_moe_set_active(int active) {
+    std::lock_guard<std::mutex> lk(g_state.mtx);
+    const int v = active ? 1 : 0;
+    g_state.active.store(v, std::memory_order_release);
+    int32_t * df = g_state.d_flags.load(std::memory_order_relaxed);
+    if (df && atlas_ensure_flags_locked()) {
+        atlas_sync_stream_prepare_h2d_locked();
+        g_state.h_flags_pinned[0] = v;
+        cudaMemcpyAsync(df, &g_state.h_flags_pinned[0], sizeof(int32_t), cudaMemcpyHostToDevice, g_state.sync_stream);
+        atlas_sync_stream_finish_h2d_locked();
+    }
+}
+
+GGML_BACKEND_API int ggml_backend_cuda_atlas_moe_is_active(void) {
+    return (g_state.active.load(std::memory_order_acquire) != 0 &&
+            (g_state.vram_dev_base.load(std::memory_order_acquire) != nullptr ||
+             g_state.d_scratch_base.load(std::memory_order_acquire) != nullptr) &&
+            (g_state.d_vram_lut.load(std::memory_order_acquire) != nullptr ||
+             g_state.d_scratch_lut.load(std::memory_order_acquire) != nullptr)) ? 1 : 0;
+}
+
+GGML_BACKEND_API void ggml_backend_cuda_atlas_moe_set_decode(int is_decode) {
+    std::lock_guard<std::mutex> lk(g_state.mtx);
+    const int v = is_decode ? 1 : 0;
+    g_state.is_decode.store(v, std::memory_order_release);
+    int32_t * df = g_state.d_flags.load(std::memory_order_relaxed);
+    if (df && atlas_ensure_flags_locked()) {
+        atlas_sync_stream_prepare_h2d_locked();
+        g_state.h_flags_pinned[1] = v;
+        cudaMemcpyAsync(df + 1, &g_state.h_flags_pinned[1], sizeof(int32_t), cudaMemcpyHostToDevice, g_state.sync_stream);
+        atlas_sync_stream_finish_h2d_locked();
+    }
+}
+
+GGML_BACKEND_API void ggml_backend_cuda_atlas_moe_set_layer_mask(uint64_t layer_mask) {
+    g_state.active_layer_mask.store(layer_mask, std::memory_order_release);
+}
+
+GGML_BACKEND_API uint64_t ggml_backend_cuda_atlas_moe_get_layer_mask(void) {
+    return g_state.active_layer_mask.load(std::memory_order_acquire);
+}
+
+GGML_BACKEND_API void ggml_backend_cuda_atlas_moe_get_layer_mask_128(uint64_t * out_lo, uint64_t * out_hi) {
+    if (out_lo) {
+        *out_lo = g_state.active_layer_mask.load(std::memory_order_acquire);
+    }
+    if (out_hi) {
+        *out_hi = g_state.active_layer_mask_hi.load(std::memory_order_acquire);
+    }
+}
+
+GGML_BACKEND_API void ggml_backend_cuda_atlas_moe_set_ram_bitmap(const uint64_t * bits_layers_x8) {
+    std::lock_guard<std::mutex> lk(g_state.mtx);
+    uint64_t * d_ram = g_state.d_ram_resident_bits.load(std::memory_order_relaxed);
+    if (!bits_layers_x8) {
+        if (d_ram && atlas_ensure_sync_resources_locked()) {
+            atlas_sync_stream_prepare_h2d_locked();
+            cudaMemsetAsync(d_ram, 0, sizeof(g_state.ram_bitmap_shadow), g_state.sync_stream);
+            atlas_sync_stream_finish_h2d_locked();
+        }
+        std::memset(g_state.ram_bitmap_shadow, 0, sizeof(g_state.ram_bitmap_shadow));
+        return;
+    }
+    if (!atlas_ensure_sync_resources_locked()) {
+        return;
+    }
+    if (!d_ram) {
+        if (cudaMalloc(&d_ram, sizeof(g_state.ram_bitmap_shadow)) != cudaSuccess) {
+            return;
+        }
+        g_state.d_ram_resident_bits.store(d_ram, std::memory_order_release);
+        std::memset(g_state.ram_bitmap_shadow, 0xFF, sizeof(g_state.ram_bitmap_shadow));
+    }
+    if (!g_state.h_ram_bitmap_pinned) {
+        if (cudaHostAlloc(&g_state.h_ram_bitmap_pinned, sizeof(g_state.ram_bitmap_shadow), cudaHostAllocDefault) != cudaSuccess) {
+            g_state.h_ram_bitmap_pinned = nullptr;
+            return;
+        }
+    }
+    const int n_l_cur = g_state.n_layers.load(std::memory_order_relaxed);
+    const int cfg_layers = (n_l_cur > 0) ? n_l_cur : ggml_atlas_get_n_layers();
+    const int copy_layers = std::max(1, std::min(cfg_layers, ATLAS_MAX_LAYERS));
+    const size_t copy_bytes = (size_t) copy_layers * 8u * sizeof(uint64_t);
+    bool dirty = (std::memcmp(g_state.ram_bitmap_shadow, bits_layers_x8, copy_bytes) != 0);
+    if (!dirty && copy_layers < ATLAS_MAX_LAYERS) {
+        for (int i = copy_layers * 8; i < ATLAS_MAX_LAYERS * 8; ++i) {
+            if (g_state.ram_bitmap_shadow[i] != 0ULL) {
+                dirty = true;
+                break;
+            }
+        }
+    }
+    if (dirty) {
+        atlas_sync_stream_prepare_h2d_locked();
+        std::memcpy(g_state.ram_bitmap_shadow, bits_layers_x8, copy_bytes);
+        if (copy_bytes < sizeof(g_state.ram_bitmap_shadow)) {
+            std::memset((char *) g_state.ram_bitmap_shadow + copy_bytes, 0, sizeof(g_state.ram_bitmap_shadow) - copy_bytes);
+        }
+        std::memcpy(g_state.h_ram_bitmap_pinned, g_state.ram_bitmap_shadow, sizeof(g_state.ram_bitmap_shadow));
+        cudaMemcpyAsync(
+            d_ram,
+            g_state.h_ram_bitmap_pinned,
+            sizeof(g_state.ram_bitmap_shadow),
+            cudaMemcpyHostToDevice,
+            g_state.sync_stream);
+        atlas_sync_stream_finish_h2d_locked();
+    }
+}
+
+GGML_BACKEND_API int ggml_backend_cuda_atlas_poll_pilot_mailbox(
+        int target_layer, int32_t * out_ids, int max_ids) {
+    if (target_layer < 0 || target_layer >= ATLAS_MAX_LAYERS || !out_ids || max_ids <= 0) {
+        return 0;
+    }
+    int32_t * hp_base = g_state.h_pilot_mailbox_pinned.load(std::memory_order_acquire);
+    if (!hp_base) {
+        return 0;
+    }
+    AtlasPilotLayerMailbox & mb = g_state.pilot_mailbox[target_layer];
+    if (mb.via_graph.load(std::memory_order_acquire)) {
+        const int n = std::min(max_ids, std::min(ATLAS_PILOT_MAX_K, mb.graph_n_ids.load(std::memory_order_acquire)));
+        if (n <= 0) {
+            return 0;
+        }
+        const int32_t * src = hp_base + (size_t) target_layer * ATLAS_PILOT_RING_SLOTS * ATLAS_PILOT_MAX_K;
+        int count = 0;
+        for (int i = 0; i < n; ++i) {
+            const int32_t id = src[i];
+            if (id < 0) {
+                break;
+            }
+            out_ids[count++] = id;
+        }
+        return count;
+    }
+    std::lock_guard<std::mutex> plk(g_state.pilot_mtx);
+    const uint64_t wseq = mb.write_seq.load(std::memory_order_acquire);
+    const uint64_t pseq = mb.polled_seq.load(std::memory_order_relaxed);
+    if (wseq == 0 || wseq == pseq) {
+        return 0;
+    }
+    for (uint64_t s = wseq; s > pseq && (wseq - s) < (uint64_t) ATLAS_PILOT_RING_SLOTS; --s) {
+        const int slot_idx = (int) ((s - 1) % ATLAS_PILOT_RING_SLOTS);
+        if (mb.slot_seqs[slot_idx] == s && mb.done_events[slot_idx]) {
+            if (cudaEventQuery(mb.done_events[slot_idx]) == cudaSuccess) {
+                const int n = std::min(max_ids, std::min(ATLAS_PILOT_MAX_K, mb.slot_n_ids[slot_idx]));
+                const int32_t * src = hp_base + ((size_t) target_layer * ATLAS_PILOT_RING_SLOTS + slot_idx) * ATLAS_PILOT_MAX_K;
+                int count = 0;
+                for (int i = 0; i < n; ++i) {
+                    if (src[i] < 0) {
+                        break;
+                    }
+                    out_ids[count++] = src[i];
+                }
+                mb.polled_seq.store(s, std::memory_order_release);
+                return count;
+            }
+        }
+    }
+    return 0;
+}
+
+GGML_BACKEND_API bool ggml_backend_cuda_atlas_moe_stage_miss_async(
+        int layer, int expert,
+        const void * gate_ptr, size_t gate_bytes,
+        const void * up_ptr, size_t up_bytes,
+        const void * down_ptr, size_t down_bytes) {
+    if (ggml_atlas_get_coexec_overlap() == 0) {
+        return false;
+    }
+    if (layer < 0 || layer >= ATLAS_MAX_LAYERS || expert < 0 || expert >= ATLAS_MAX_EXPERTS ||
+        !gate_ptr || gate_bytes == 0 || !up_ptr || up_bytes == 0 || !down_ptr || down_bytes == 0) {
+        return false;
+    }
+    ggml_atlas_moe_layer_meta_cuh meta = {};
+    if (!atlas_read_layer_meta_lockless(layer, meta)) {
+        return false;
+    }
+    const size_t slot_stride = g_state.slot_stride_bytes.load(std::memory_order_acquire);
+    const size_t exp_gate = ggml_row_size((ggml_type) meta.gate_type, meta.n_embd) * (size_t) meta.n_ff;
+    const size_t exp_up   = ggml_row_size((ggml_type) meta.up_type,   meta.n_embd) * (size_t) meta.n_ff;
+    const size_t exp_down = ggml_row_size((ggml_type) meta.down_type, meta.n_ff)   * (size_t) meta.n_embd;
+    if (gate_bytes != exp_gate || up_bytes != exp_up || down_bytes != exp_down) {
+        return false;
+    }
+    if (slot_stride == 0 ||
+        meta.gate_offset + gate_bytes > slot_stride ||
+        meta.up_offset   + up_bytes   > slot_stride ||
+        meta.down_offset + down_bytes > slot_stride) {
+        return false;
+    }
+    if (!g_state.d_flags.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(g_state.mtx);
+        if (!atlas_ensure_flags_locked()) {
+            return false;
+        }
+    }
+    std::lock_guard<std::mutex> slk(g_state.scratch_mtx);
+    if (!atlas_ensure_scratch_resources_locked(slot_stride)) {
+        return false;
+    }
+    if (g_state.scratch_lut_shadow[layer][expert] >= 0) {
+        return true;
+    }
+    int slot = -1;
+    for (int s = 0; s < ATLAS_SCRATCH_SLOTS; ++s) {
+        if (g_state.scratch_owner_layer[s] < 0) {
+            slot = s;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = g_state.scratch_next_slot;
+        g_state.scratch_next_slot = (g_state.scratch_next_slot + 1) % ATLAS_SCRATCH_SLOTS;
+    }
+    const int old_l = g_state.scratch_owner_layer[slot];
+    const int old_e = g_state.scratch_owner_expert[slot];
+    int32_t * dlut = g_state.d_scratch_lut.load(std::memory_order_relaxed);
+    if (old_l >= 0 && old_e >= 0) {
+        atlas_wait_all_compute_done(g_state.h2d_stream);
+        g_state.scratch_lut_shadow[old_l][old_e] = -1;
+        g_state.layer_scratch_count[old_l].fetch_sub(1, std::memory_order_release);
+        ggml_atlas_set_scratch_expert(old_l, old_e, 0);
+        if (dlut && g_state.h_scratch_neg1_pinned) {
+            cudaMemcpyAsync(
+                dlut + (size_t) old_l * ATLAS_MAX_EXPERTS + old_e,
+                g_state.h_scratch_neg1_pinned,
+                sizeof(int32_t),
+                cudaMemcpyHostToDevice,
+                g_state.h2d_stream);
+        }
+    }
+    g_state.scratch_owner_layer[slot]  = layer;
+    g_state.scratch_owner_expert[slot] = expert;
+    g_state.scratch_lut_shadow[layer][expert] = slot;
+    g_state.layer_scratch_count[layer].fetch_add(1, std::memory_order_release);
+    ggml_atlas_set_scratch_expert(layer, expert, 1);
+
+    char * slot_dst = (char *) g_state.d_scratch_base.load(std::memory_order_relaxed) + (size_t) slot * slot_stride;
+    if (g_state.h_scratch_stage_pinned && g_state.scratch_stage_pinned_bytes >= (size_t) (slot + 1) * slot_stride) {
+        cudaEvent_t slot_evt = g_state.scratch_slot_h2d_events[slot];
+        if (slot_evt && cudaEventQuery(slot_evt) == cudaErrorNotReady) {
+            cudaEventSynchronize(slot_evt);
+        }
+        uint8_t * stage_slot = g_state.h_scratch_stage_pinned + (size_t) slot * slot_stride;
+        std::memcpy(stage_slot + meta.gate_offset, gate_ptr, gate_bytes);
+        std::memcpy(stage_slot + meta.up_offset,   up_ptr,   up_bytes);
+        std::memcpy(stage_slot + meta.down_offset, down_ptr, down_bytes);
+        cudaMemcpyAsync(slot_dst + meta.gate_offset, stage_slot + meta.gate_offset, gate_bytes, cudaMemcpyHostToDevice, g_state.h2d_stream);
+        cudaMemcpyAsync(slot_dst + meta.up_offset,   stage_slot + meta.up_offset,   up_bytes,   cudaMemcpyHostToDevice, g_state.h2d_stream);
+        cudaMemcpyAsync(slot_dst + meta.down_offset, stage_slot + meta.down_offset, down_bytes, cudaMemcpyHostToDevice, g_state.h2d_stream);
+        if (slot_evt) {
+            cudaEventRecord(slot_evt, g_state.h2d_stream);
+        }
+    } else {
+        cudaMemcpyAsync(slot_dst + meta.gate_offset, gate_ptr, gate_bytes, cudaMemcpyHostToDevice, g_state.h2d_stream);
+        cudaMemcpyAsync(slot_dst + meta.up_offset,   up_ptr,   up_bytes,   cudaMemcpyHostToDevice, g_state.h2d_stream);
+        cudaMemcpyAsync(slot_dst + meta.down_offset, down_ptr, down_bytes, cudaMemcpyHostToDevice, g_state.h2d_stream);
+        cudaStreamSynchronize(g_state.h2d_stream);
+    }
+    cudaMemcpyAsync(
+        dlut + (size_t) layer * ATLAS_MAX_EXPERTS + expert,
+        &g_state.h_scratch_val_pinned[slot],
+        sizeof(int32_t),
+        cudaMemcpyHostToDevice,
+        g_state.h2d_stream);
+    cudaEvent_t hevt = g_state.h2d_event.load(std::memory_order_relaxed);
+    if (hevt) {
+        cudaEventRecord(hevt, g_state.h2d_stream);
+        g_state.pending_h2d_gen.fetch_add(1, std::memory_order_release);
+    }
+    return true;
+}
+
+GGML_BACKEND_API void ggml_backend_cuda_atlas_moe_clear_scratch_layer(int layer) {
+    if (layer < 0 || layer >= ATLAS_MAX_LAYERS) {
+        return;
+    }
+    if (g_state.layer_scratch_count[layer].load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> slk(g_state.scratch_mtx);
+    if (g_state.h2d_stream) {
+        atlas_wait_all_compute_done(g_state.h2d_stream);
+    }
+    for (int s = 0; s < ATLAS_SCRATCH_SLOTS; ++s) {
+        if (g_state.scratch_owner_layer[s] == layer) {
+            const int e = g_state.scratch_owner_expert[s];
+            if (e >= 0 && e < ATLAS_MAX_EXPERTS) {
+                g_state.scratch_lut_shadow[layer][e] = -1;
+            }
+            g_state.scratch_owner_layer[s]  = -1;
+            g_state.scratch_owner_expert[s] = -1;
+        }
+    }
+    g_state.layer_scratch_count[layer].store(0, std::memory_order_release);
+    ggml_atlas_clear_scratch_layer_experts(layer);
+    int32_t * dlut = g_state.d_scratch_lut.load(std::memory_order_relaxed);
+    if (dlut && g_state.h2d_stream) {
+        cudaMemsetAsync(dlut + (size_t) layer * ATLAS_MAX_EXPERTS, 0xFF, sizeof(int32_t) * ATLAS_MAX_EXPERTS, g_state.h2d_stream);
+        cudaEvent_t hevt = g_state.h2d_event.load(std::memory_order_relaxed);
+        if (hevt) {
+            cudaEventRecord(hevt, g_state.h2d_stream);
+            g_state.pending_h2d_gen.fetch_add(1, std::memory_order_release);
+        }
+    }
+}
+
+GGML_BACKEND_API void ggml_backend_cuda_atlas_moe_shutdown(void) {
+    std::lock_guard<std::mutex> lk(g_state.mtx);
+    std::lock_guard<std::mutex> slk(g_state.scratch_mtx);
+    std::lock_guard<std::mutex> plk(g_state.pilot_mtx);
+    g_state.active.store(0, std::memory_order_release);
+    g_state.is_decode.store(0, std::memory_order_release);
+    g_state.vram_dev_base.store(nullptr, std::memory_order_release);
+    g_state.slot_stride_bytes.store(0, std::memory_order_release);
+    g_state.n_layers.store(0, std::memory_order_release);
+
+    if (g_state.sync_stream) {
+        atlas_wait_all_compute_done(g_state.sync_stream);
+        cudaStreamSynchronize(g_state.sync_stream);
+    }
+    if (g_state.h2d_stream) {
+        atlas_wait_all_compute_done(g_state.h2d_stream);
+        cudaStreamSynchronize(g_state.h2d_stream);
+    }
+    if (g_state.d2h_stream) {
+        cudaStreamSynchronize(g_state.d2h_stream);
+    }
+
+    if (int32_t * p = g_state.d_vram_lut.exchange(nullptr, std::memory_order_acq_rel)) {
+        cudaFree(p);
+    }
+    if (int32_t * p = g_state.d_flags.exchange(nullptr, std::memory_order_acq_rel)) {
+        cudaFree(p);
+    }
+    if (uint64_t * p = g_state.d_ram_resident_bits.exchange(nullptr, std::memory_order_acq_rel)) {
+        cudaFree(p);
+    }
+    if (int8_t * p = g_state.d_car_state.exchange(nullptr, std::memory_order_acq_rel)) {
+        cudaFree(p);
+    }
+    if (const char * p = g_state.d_scratch_base.exchange(nullptr, std::memory_order_acq_rel)) {
+        cudaFree((void *) p);
+    }
+    if (int32_t * p = g_state.d_scratch_lut.exchange(nullptr, std::memory_order_acq_rel)) {
+        cudaFree(p);
+    }
+    g_state.scratch_slot_stride = 0;
+    g_state.last_car_valid = false;
+    ggml_atlas_clear_vram_resident();
+    if (g_state.h_lut_pinned) {
+        cudaFreeHost(g_state.h_lut_pinned);
+        g_state.h_lut_pinned = nullptr;
+    }
+    if (g_state.h_flags_pinned) {
+        cudaFreeHost(g_state.h_flags_pinned);
+        g_state.h_flags_pinned = nullptr;
+    }
+    if (g_state.h_ram_bitmap_pinned) {
+        cudaFreeHost(g_state.h_ram_bitmap_pinned);
+        g_state.h_ram_bitmap_pinned = nullptr;
+    }
+    if (g_state.h_scratch_val_pinned) {
+        cudaFreeHost(g_state.h_scratch_val_pinned);
+        g_state.h_scratch_val_pinned = nullptr;
+    }
+    if (g_state.h_scratch_neg1_pinned) {
+        cudaFreeHost(g_state.h_scratch_neg1_pinned);
+        g_state.h_scratch_neg1_pinned = nullptr;
+    }
+    if (g_state.h_scratch_stage_pinned) {
+        cudaFreeHost(g_state.h_scratch_stage_pinned);
+        g_state.h_scratch_stage_pinned = nullptr;
+        g_state.scratch_stage_pinned_bytes = 0;
+    }
+    for (int s = 0; s < ATLAS_SCRATCH_SLOTS; ++s) {
+        if (g_state.scratch_slot_h2d_events[s]) {
+            cudaEventDestroy(g_state.scratch_slot_h2d_events[s]);
+            g_state.scratch_slot_h2d_events[s] = nullptr;
+        }
+    }
+    if (int32_t * p = g_state.h_pilot_mailbox_pinned.exchange(nullptr, std::memory_order_acq_rel)) {
+        cudaFreeHost(p);
+    }
+    if (int32_t * p = g_state.d_pilot_topk.exchange(nullptr, std::memory_order_acq_rel)) {
+        cudaFree(p);
+    }
+    if (cudaEvent_t e = g_state.sync_event.exchange(nullptr, std::memory_order_acq_rel)) {
+        cudaEventDestroy(e);
+    }
+    for (int i = 0; i < ATLAS_MAX_TRACKED_STREAMS; ++i) {
+        AtlasStreamSyncSlot & slot = g_state.stream_slots[i];
+        if (slot.compute_done_evt) {
+            cudaEventDestroy(slot.compute_done_evt);
+            slot.compute_done_evt = nullptr;
+        }
+        slot.stream_key.store(0, std::memory_order_release);
+        slot.waited_sync_gen.store(0, std::memory_order_release);
+        slot.waited_h2d_gen.store(0, std::memory_order_release);
+        slot.has_compute_evt.store(false, std::memory_order_release);
+    }
+    if (cudaEvent_t e = g_state.h2d_event.exchange(nullptr, std::memory_order_acq_rel)) {
+        cudaEventDestroy(e);
+    }
+    if (g_state.pilot_compute_event) {
+        cudaEventDestroy(g_state.pilot_compute_event);
+        g_state.pilot_compute_event = nullptr;
+    }
+    for (int l = 0; l < ATLAS_MAX_LAYERS; ++l) {
+        AtlasPilotLayerMailbox & mb = g_state.pilot_mailbox[l];
+        for (int s = 0; s < ATLAS_PILOT_RING_SLOTS; ++s) {
+            if (mb.done_events[s]) {
+                cudaEventDestroy(mb.done_events[s]);
+                mb.done_events[s] = nullptr;
+            }
+            mb.slot_seqs[s]  = 0;
+            mb.slot_n_ids[s] = 0;
+        }
+        mb.write_seq.store(0, std::memory_order_release);
+        mb.polled_seq.store(0, std::memory_order_release);
+        mb.via_graph.store(false, std::memory_order_release);
+        mb.graph_n_ids.store(0, std::memory_order_release);
+    }
+    if (g_state.sync_stream) {
+        cudaStreamDestroy(g_state.sync_stream);
+        g_state.sync_stream = nullptr;
+    }
+    if (g_state.h2d_stream) {
+        cudaStreamDestroy(g_state.h2d_stream);
+        g_state.h2d_stream = nullptr;
+    }
+    if (g_state.d2h_stream) {
+        cudaStreamDestroy(g_state.d2h_stream);
+        g_state.d2h_stream = nullptr;
+    }
+    g_state.pending_sync_gen.store(0, std::memory_order_release);
+    g_state.pending_h2d_gen.store(0, std::memory_order_release);
+    g_state.last_pilot_flag_synced.store(-1, std::memory_order_release);
+    g_state.pilot_resources_ready.store(false, std::memory_order_release);
+    for (int l = 0; l < ATLAS_MAX_LAYERS; ++l) {
+        atlas_write_layer_meta_locked(l, 0, nullptr);
+        g_state.layer_cached_count[l].store(0, std::memory_order_release);
+        g_state.layer_scratch_count[l].store(0, std::memory_order_release);
+        ggml_atlas_clear_scratch_layer_experts(l);
+    }
+    std::memset(g_state.ram_bitmap_shadow, 0, sizeof(g_state.ram_bitmap_shadow));
+    std::fill(&g_state.lut_shadow[0][0], &g_state.lut_shadow[0][0] + ATLAS_MAX_LAYERS * ATLAS_MAX_EXPERTS, -1);
+    std::fill(&g_state.scratch_lut_shadow[0][0], &g_state.scratch_lut_shadow[0][0] + ATLAS_MAX_LAYERS * ATLAS_MAX_EXPERTS, -1);
+    std::fill(g_state.scratch_owner_layer, g_state.scratch_owner_layer + ATLAS_SCRATCH_SLOTS, -1);
+    std::fill(g_state.scratch_owner_expert, g_state.scratch_owner_expert + ATLAS_SCRATCH_SLOTS, -1);
+    g_state.scratch_next_slot = 0;
+}
+
+} // extern "C"

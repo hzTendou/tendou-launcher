@@ -131,6 +131,100 @@ export interface TelemetrySnapshot {
     queued_by_priority?: Record<string, number>;
     active_req_ids?: string[];
   };
+  atlas_warm_hydrated?: number;
+  pilot_hit_rate?: number;
+  pilot_dedup_waits?: number;
+  coexec_overlap_pct?: number;
+  coexec_gpu_misses?: number;
+  kv_quant_mode?: string;
+  cuda_graph_active?: boolean;
+  atlas?: {
+    atlas_warm_hydrated: number;
+    pilot_hit_rate: number;
+    pilot_dedup_waits: number;
+    coexec_overlap_pct: number;
+    coexec_gpu_misses: number;
+    kv_quant_mode: string;
+    cuda_graph_active: boolean;
+  };
+}
+
+export type AtlasKvQuantMode = 'auto' | 'f16' | 'fp8' | 'turbo4' | 'turbo3';
+
+export interface ExpertAtlasExpert {
+  expert: number;
+  ema_heat: number;
+  count: number;
+  last_epoch: number;
+  entropy: number;
+  role: 'specialist' | 'generalist';
+  dominant_domain_id: number;
+  dominant_domain: string;
+  domain_counts: number[];
+}
+
+export interface ExpertAtlasLayer {
+  layer: number;
+  concentration_score: number;
+  total_activations: number;
+  active_experts: number;
+  specialist_count: number;
+  generalist_count: number;
+  top_experts: ExpertAtlasExpert[];
+}
+
+export interface ExpertAtlasLayerSummary {
+  layer: number;
+  total_activations: number;
+  concentration_score: number;
+  specialist_count: number;
+  generalist_count: number;
+  active_experts: number;
+}
+
+export interface ExpertAtlasResponse {
+  status: string;
+  source: 'ipc' | 'file' | 'mock' | 'offline' | string;
+  engine_online: boolean;
+  file_path?: string | null;
+  version: number;
+  model_fingerprint: number;
+  model_fingerprint_hex: string;
+  n_layers: number;
+  n_experts: number;
+  total_tokens: number;
+  epoch: number;
+  domains: string[];
+  layers: ExpertAtlasLayer[];
+  summary: {
+    specialist_count: number;
+    generalist_count: number;
+    active_experts: number;
+    top_layer: number | null;
+    top_layer_concentration: number;
+    top_layer_activations: number;
+    top_layers: ExpertAtlasLayerSummary[];
+  };
+  pilot_stats: {
+    hit_rate: number;
+    dedup_waits: number;
+    [key: string]: unknown;
+  };
+  coexec_stats: {
+    overlap_pct: number;
+    gpu_misses: number;
+    [key: string]: unknown;
+  };
+  overlap_stats: Record<string, unknown>;
+  telemetry: {
+    atlas_warm_hydrated: number;
+    pilot_hit_rate: number;
+    pilot_dedup_waits: number;
+    coexec_overlap_pct: number;
+    coexec_gpu_misses: number;
+    kv_quant_mode: string;
+    cuda_graph_active: boolean;
+  };
 }
 
 export interface StudioState {
@@ -200,6 +294,8 @@ export interface LocalModelEntry {
     expert_layer_vram_mb: number;
     gpu_layer_policy: string;
     kv_policy: string;
+    atlas_usage_path?: string;
+    atlas_kv_quant?: string;
   };
 }
 

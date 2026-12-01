@@ -190,6 +190,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
     if (draft.atlas_coldcap) parts.push('--atlas-coldcap');
     if (Number(draft.atlas_relax_alpha ?? 0) > 0) parts.push('--atlas-relax-alpha', String(draft.atlas_relax_alpha));
     if (draft.atlas_entropy_k1) parts.push('--atlas-entropy-k1');
+    if (draft.atlas_usage_path) parts.push('--atlas-usage-path', String(draft.atlas_usage_path));
+    if (draft.atlas_export_json) parts.push('--atlas-export-json', String(draft.atlas_export_json));
+    parts.push(
+      '--atlas-pilot-lookahead', draft.atlas_pilot_lookahead === false ? '0' : '1',
+      '--atlas-coexec-overlap', draft.atlas_coexec_overlap === false ? '0' : '1',
+      '--atlas-kv-quant', String(draft.atlas_kv_quant ?? 'auto'),
+      '--atlas-cuda-graph', draft.atlas_cuda_graph === true ? '1' : '0',
+      '--atlas-adaptive-draft', draft.atlas_adaptive_draft === false ? '0' : '1',
+    );
 
     const prefix = cliPlatform === 'windows' ? 'start_server.cmd ' : './start_server.sh ';
     const quoteArg = (p: string) =>
@@ -520,7 +529,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
   );
   const effectiveTotalFlags = schema?.total_flags
     ? Math.max(schema.total_flags, allFields.length)
-    : 60;
+    : 67;
 
   return (
     <div className="h-full flex flex-col overflow-hidden">
@@ -618,6 +627,64 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
             {toast.msg}
           </div>
         )}
+
+        {/* v0.18.0 Quick Execution & KV Controls */}
+        <div className="td-card p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div>
+            <div className="text-[12.5px] font-semibold" style={{ color: 'var(--td-ink)' }}>
+              v0.18.0 Execution &amp; KV Quant Controls
+            </div>
+            <div className="text-[11px]" style={{ color: 'var(--td-ink-3)' }}>
+              Quick toggles for PILOT-Next lookahead, Co-Exec split-miss overlap, CUDA Graph MoE, Adaptive Draft, and FlashAttn KV mode.
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {(
+              [
+                { key: 'atlas_pilot_lookahead', label: 'PILOT-Next', def: true },
+                { key: 'atlas_coexec_overlap', label: 'Co-Exec Overlap', def: true },
+                { key: 'atlas_adaptive_draft', label: 'Adaptive Draft', def: true },
+                { key: 'atlas_cuda_graph', label: 'CUDA Graph MoE', def: false },
+              ] as const
+            ).map((item) => {
+              const active = draft[item.key] === undefined ? item.def : Boolean(draft[item.key]);
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => setField(item.key, !active)}
+                  className="px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer transition-colors"
+                  style={{
+                    background: active ? 'var(--td-accent-soft)' : 'var(--td-surface-2)',
+                    color: active ? 'var(--td-accent)' : 'var(--td-ink-3)',
+                    border: '1px solid var(--td-border)',
+                  }}
+                >
+                  {item.label}: {active ? 'ON' : 'OFF'}
+                </button>
+              );
+            })}
+            <label className="flex items-center gap-1.5 text-[11px] font-mono-num" style={{ color: 'var(--td-ink-2)' }}>
+              <span>KV:</span>
+              <select
+                value={String(draft.atlas_kv_quant ?? 'auto')}
+                onChange={(e) => setField('atlas_kv_quant', e.target.value)}
+                className="rounded-full px-2.5 py-1 text-[11px] font-mono-num focus:outline-none"
+                style={{
+                  background: 'var(--td-surface-2)',
+                  border: '1px solid var(--td-border)',
+                  color: 'var(--td-ink)',
+                }}
+              >
+                {(['auto', 'f16', 'fp8', 'turbo4', 'turbo3'] as const).map((m) => (
+                  <option key={m} value={m}>
+                    {m === 'turbo4' ? 'turbo4 (Q4_0+Had)' : m}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        </div>
 
         {/* Segmented Category Tabs */}
         <div className="flex flex-wrap gap-1.5 pb-3" style={{ borderBottom: '1px solid var(--td-border)' }}>

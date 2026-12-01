@@ -3,7 +3,7 @@ setlocal enabledelayedexpansion
 
 cd /d "%~dp0.."
 set "ROOT_DIR=%CD%"
-set "TENDOU_VERSION=0.17.1-stable"
+set "TENDOU_VERSION=0.18.0-stable"
 if exist "%ROOT_DIR%\VERSION.txt" (
     for /f "usebackq delims=" %%v in ("%ROOT_DIR%\VERSION.txt") do (
         if not "%%v"=="" set "TENDOU_VERSION=%%v"
@@ -14,7 +14,7 @@ title Tendou Launcher v%TENDOU_VERSION% — Windows Full Build (MSVC + CUDA)
 echo ============================================================================
 echo   TENDOU LAUNCHER v%TENDOU_VERSION% — WINDOWS FULL NATIVE BUILD
 echo   Targets: ggml-cuda.dll, ggml-cpu.dll (AVX-512 IQ4_XS_x4 + IQ3_XXS_x4 + IQ3_S_x4),
-echo            llama.dll, tendou-engine.exe, atlas-native-tests.exe (Gates 1-58)
+echo            llama.dll, tendou-engine.exe, atlas-native-tests.exe (Gates 1-63)
 echo ============================================================================
 echo.
 
@@ -87,6 +87,7 @@ copy /y "src\atlas\atlas-moe-cache.h"    "llama.cpp\examples\atlas-engine\atlas-
 copy /y "src\atlas\atlas-iouring-dma.h"  "llama.cpp\examples\atlas-engine\atlas-iouring-dma.h" >nul || exit /b 1
 copy /y "src\atlas\atlas-ple-cache.h"    "llama.cpp\examples\atlas-engine\atlas-ple-cache.h" >nul || exit /b 1
 copy /y "src\atlas\atlas-direct-arena.h" "llama.cpp\examples\atlas-engine\atlas-direct-arena.h" >nul || exit /b 1
+copy /y "src\atlas\atlas-expert-atlas.h" "llama.cpp\examples\atlas-engine\atlas-expert-atlas.h" >nul || exit /b 1
 copy /y "src\atlas\CMakeLists.txt"       "llama.cpp\examples\atlas-engine\CMakeLists.txt" >nul || exit /b 1
 
 :: 3. Configure CMake (Clean Ninja if available, otherwise default VS multi-config)
@@ -171,8 +172,8 @@ if defined CUDA_PATH (
     )
 )
 
-:: 5. Compile & Run Native Tests (Gates 1-58 + Partition Tests)
-echo [6/6] Compiling and running native tests (Gates 1-58)...
+:: 5. Compile & Run Native Tests (Gates 1-63 + Partition Tests)
+echo [6/6] Compiling and running native tests (Gates 1-63)...
 if "%USE_NINJA%"=="1" (
     set "L_COMMON=!LIB_BASE!\common\llama-common.lib"
     set "L_LLAMA=!LIB_BASE!\src\llama.lib"
@@ -217,7 +218,7 @@ if errorlevel 1 exit /b 1
 
 echo.
 echo ============================================================================
-echo   [SUCCESS] tendou-v%TENDOU_VERSION% Windows build + Gates 1-58 PASSED!
+echo   [SUCCESS] tendou-v%TENDOU_VERSION% Windows build + Gates 1-63 PASSED!
 echo   Binaries: %REL_BIN%\tendou-engine.exe
 echo   Next:     Run start_server.cmd --port 8000 and open http://127.0.0.1:8000
 echo ============================================================================

@@ -6,6 +6,7 @@
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
 #include "atlas-moe-cache.h"
+#include "atlas-expert-atlas.h"
 
 #include <cstdint>
 #include <string>
@@ -380,6 +381,15 @@ struct Config {
     float       relax_alpha         = 0.0f;   // v0.17.0 Faz 3: syntax-guarded relaxed speculative verify alpha
     bool        entropy_k1_enabled  = false;  // v0.17.0 Faz 3: Overdrive confidence-gated K=1 interior routing
     int         n_parallel          = 1;      // P2: 1..8 concurrent continuous-batching IPC slots (--parallel / --atlas-parallel)
+
+    // v0.18.0: Expert Atlas, PILOT-Next, Co-Exec MoE v2, TurboQuant KV, CUDA Graph MoE, Adaptive Draft
+    std::string atlas_usage_path      = "";     // Empty + aexp active => auto-derive data/atlas_usage/<fingerprint>.atlas_usage
+    std::string atlas_export_json     = "";     // Optional path to export Expert Atlas JSON
+    bool        atlas_pilot_lookahead = true;   // Phase 2: GPU router lookahead + PILOT-Next prefetch
+    bool        atlas_coexec_overlap  = true;   // Phase 3: CPU/GPU split-miss co-execution overlap
+    std::string atlas_kv_quant        = "auto"; // auto | f16 | fp8 | turbo4 | turbo3
+    bool        atlas_cuda_graph      = false;  // Phase 5: CUDA Graph capture with MoE cache (default false)
+    bool        atlas_adaptive_draft  = true;   // Phase 5: EMA + syntax-guard adaptive speculative draft depth
 };
 using AtlasEngineConfig = Config;
 
@@ -391,6 +401,7 @@ struct AtlasSyntaxGuard {
     int bracket_depth = 0;
     bool in_fence     = false;
     bool in_json_kv   = false;
+    bool in_reasoning = false;
     std::string tail;
 
     void reset() {
@@ -398,6 +409,7 @@ struct AtlasSyntaxGuard {
         bracket_depth = 0;
         in_fence = false;
         in_json_kv = false;
+        in_reasoning = false;
         tail.clear();
     }
 
@@ -416,6 +428,10 @@ struct AtlasSyntaxGuard {
             } else if (tail.size() >= 2 &&
                        (tail.compare(tail.size() - 2, 2, "\":") == 0 || tail.compare(tail.size() - 2, 2, "':") == 0)) {
                 in_json_kv = true;
+            } else if (tail.size() >= 7 && tail.compare(tail.size() - 7, 7, "<think>") == 0) {
+                in_reasoning = true;
+            } else if (tail.size() >= 8 && tail.compare(tail.size() - 8, 8, "</think>") == 0) {
+                in_reasoning = false;
             }
         }
         if (brace_depth == 0 && bracket_depth == 0 && !in_fence) {
@@ -425,6 +441,20 @@ struct AtlasSyntaxGuard {
 
     bool active() const noexcept {
         return brace_depth > 0 || bracket_depth > 0 || in_fence || in_json_kv;
+    }
+
+    /** Infer ExpertAtlas domain ID: 0=prose, 1=code, 2=tool_json, 3=reasoning. */
+    int domain_id() const noexcept {
+        if (in_json_kv || ((brace_depth > 0 || bracket_depth > 0) && !in_fence)) {
+            return 2;
+        }
+        if (in_fence) {
+            return 1;
+        }
+        if (in_reasoning) {
+            return 3;
+        }
+        return 0;
     }
 };
 
@@ -4250,10 +4280,57 @@ struct Runtime {
         }
     }
 
-    // Quality & Self-Learning (Phases 10 & 11)
+    // Quality & Self-Learning (Phases 10 & 11 + v0.18.0 Expert Atlas)
     QualityEstimator quality_estimator;
-    SelfLearningLocality learning_locality;
+    ExpertAtlas expert_atlas;
     PromptLookupDraftEngine pld_engine;
+    size_t atlas_warm_hydrated = 0;
+    std::string resolved_atlas_usage_path;
+    std::string resolved_kv_quant_mode = "auto";
+    std::atomic<int> current_domain_id{0};
+    std::atomic<uint64_t> last_atlas_flush_tokens{0};
+    std::mutex atlas_flush_mtx;
+
+    // v0.18.0 Phase 1/3: Zero-alloc deferred ExpertAtlas buffer & Co-Exec MoE v2 scratch tracking
+    struct FixedLayerIds {
+        int32_t ids[16] = {};
+        int     count   = 0;
+        void clear() noexcept { count = 0; }
+        void push(int32_t v) noexcept { if (count < 16) ids[count++] = v; }
+    };
+    struct PendingAtlasLayer {
+        int ids[16] = {};
+        int count   = 0;
+        int dom_id  = 0;
+    };
+    PendingAtlasLayer pending_atlas_layers[GGML_ATLAS_MAX_LAYERS];
+    uint64_t pending_atlas_mask_lo = 0ULL;
+    uint64_t pending_atlas_mask_hi = 0ULL;
+
+    std::atomic<uint64_t> coexec_gpu_misses{0};
+    uint64_t staged_scratch_bits[GGML_ATLAS_MAX_LAYERS][8] = {};
+    bool     staged_scratch_any[GGML_ATLAS_MAX_LAYERS] = {};
+    FixedLayerIds last_layer_misses[GGML_ATLAS_MAX_LAYERS];
+    int      last_step_cpu_experts = 0;
+    bool     last_step_cold_burst = false;
+    bool     last_step_was_verify = false;
+
+    bool is_scratch_staged(int layer, int expert) const noexcept {
+        if (layer < 0 || layer >= GGML_ATLAS_MAX_LAYERS || expert < 0 || expert >= 512) return false;
+        return (staged_scratch_bits[layer][size_t(expert >> 6)] & (1ULL << (expert & 63))) != 0ULL;
+    }
+
+    void mark_scratch_staged(int layer, int expert) noexcept {
+        if (layer < 0 || layer >= GGML_ATLAS_MAX_LAYERS || expert < 0 || expert >= 512) return;
+        staged_scratch_bits[layer][size_t(expert >> 6)] |= (1ULL << (expert & 63));
+        staged_scratch_any[layer] = true;
+    }
+
+    void clear_scratch_tracking(int layer) noexcept {
+        if (layer < 0 || layer >= GGML_ATLAS_MAX_LAYERS) return;
+        for (int w = 0; w < 8; ++w) staged_scratch_bits[layer][w] = 0ULL;
+        staged_scratch_any[layer] = false;
+    }
 
     // Staging & Cost Model (Sections 3 & 5)
     PinnedHostStagingPool host_staging_pool;
@@ -4296,6 +4373,8 @@ struct Runtime {
 
     void unlock_hot_ram();
     void flush_telemetry();
+    void flush_expert_atlas(bool export_json_if_set = true);
+    void maybe_flush_expert_atlas();
 
     void record_trace_line(const char * phase, long long call_idx, int layer, int k, int n_tok, const int * expert_ids);
     void finish_token_timeline(int token_idx, double total_decode_ms, double sampling_ms, double cuda_sync_ms);

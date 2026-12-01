@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import re
 import shlex
 import struct
 import uuid
@@ -146,6 +147,10 @@ class EngineSettingsModel(BaseModel):
     ram_lock_policy: Optional[Literal["auto", "on", "off"]] = Field(default="auto", description="Host RAM mlock/VirtualLock policy")
     prompt_cache_mb: int = Field(default=768, ge=0, le=16384, description="Multi-turn PrefixCache RAM budget (MB)")
     fp8_kv: Optional[bool] = Field(default=None, description="Force FP8 E4M3 KV cache (None = Adaptive: q8_0 <=8K, f8_e4m3 >=16K)")
+    atlas_kv_quant: Literal["auto", "f16", "fp8", "turbo4", "turbo3"] = Field(
+        default="auto",
+        description="v0.18.0 KV cache quantization mode (auto, f16, fp8, turbo4=Q4_0+Hadamard, turbo3=Q4_0+Hadamard)",
+    )
     cache_type_k: Optional[str] = Field(default=None, description="KV Cache K quant ('auto'/None, q8_0, f8_e4m3, q4_0, f16)")
     cache_type_v: Optional[str] = Field(default=None, description="KV Cache V quant ('auto'/None, q8_0, f8_e4m3, q4_0, f16)")
     cuda_sched: Literal["yield", "blocking", "spin", "auto"] = Field(default="yield", description="CUDA primary context scheduling mode")
@@ -202,6 +207,14 @@ class EngineSettingsModel(BaseModel):
     atlas_relax_alpha: float = Field(default=0.0, ge=0.0, le=0.5, description="Relaxed speculative verification tolerance outside JSON/code")
     atlas_entropy_k1: bool = Field(default=False, description="Overdrive low-entropy K=1 collapse on interior MoE layers (SyntaxGuard protected)")
 
+    # 7. v0.18.0 Expert Atlas, PILOT-Next, Co-Exec MoE v2, CUDA Graph & Adaptive Draft
+    atlas_usage_path: str = Field(default="", description="Path to persistent .atlas_usage Expert Atlas cache (empty = auto-derive)")
+    atlas_export_json: str = Field(default="", description="Optional path to export Expert Atlas analytics JSON")
+    atlas_pilot_lookahead: bool = Field(default=True, description="Enable PILOT-Next CUDA router lookahead prefetch")
+    atlas_coexec_overlap: bool = Field(default=True, description="Enable live CPU/GPU split-miss co-execution overlap")
+    atlas_cuda_graph: bool = Field(default=False, description="Enable CUDA Graph capture for MoE decode (experimental)")
+    atlas_adaptive_draft: bool = Field(default=True, description="Enable SyntaxGuard-aware adaptive MTP draft depth")
+
     @field_validator("vram_layer_cap", mode="before")
     @classmethod
     def _validate_vram_layer_cap(cls, v: Any) -> Optional[str]:
@@ -238,6 +251,21 @@ class EngineSettingsModel(BaseModel):
             raise ValueError(f"moe_cache_cpu_share must be finite and in [0.0, 1.0] (got {fv})")
         return f"{fv:g}"
 
+    @field_validator("atlas_usage_path", "atlas_export_json", mode="before")
+    @classmethod
+    def _validate_optional_str_path(cls, v: Any) -> str:
+        if v is None:
+            return ""
+        return str(v).strip()
+
+    @field_validator("atlas_kv_quant", mode="before")
+    @classmethod
+    def _validate_atlas_kv_quant(cls, v: Any) -> str:
+        if v is None:
+            return "auto"
+        s = str(v).strip().lower()
+        return s or "auto"
+
     def normalized_kv(self) -> tuple[Optional[str], Optional[str]]:
         k = None if (self.cache_type_k in (None, "", "auto")) else self.cache_type_k
         v = None if (self.cache_type_v in (None, "", "auto")) else self.cache_type_v
@@ -250,7 +278,7 @@ SETTINGS_GROUPS: List[Dict[str, str]] = [
     {"id": "moe_cache", "label": "MoE Cache & Dynamic-K", "description": "3-tier MoE residency, Boost Dynamic-K pruning, and FFN chunking"},
     {"id": "prefetch_io", "label": "Prefetch & Async I/O", "description": "OD-MoE lead, SPICE confidence thresholds, P2/P3 async pipelines"},
     {"id": "speculative_tlep", "label": "Speculative (MTP) & TLEP", "description": "Opt-in MTP drafting (default OFF) and TLEP lookahead controls"},
-    {"id": "v17_turbo", "label": "v0.17 Turbo & .aexp", "description": "DirectExpertArena (.aexp), CAR-R1Anc, ColdCap, and Overdrive hardware limits"},
+    {"id": "v17_turbo", "label": "v0.18 Turbo & Atlas", "description": "DirectExpertArena (.aexp), Expert Atlas, PILOT-Next, Co-Exec, CUDA Graph & CAR"},
     {"id": "cli_profiles", "label": "CLI Preview & Profiles", "description": "Live Linux/Windows command serializer and profile management"},
 ]
 
@@ -287,6 +315,7 @@ def get_settings_schema(ram_total_gb: float = 16.0, vram_total_mb: float = 8151.
         {"key": "ram_lock_policy", "label": "RAM Pinning Policy", "cli_flag": "--ram-lock-policy", "group": "gpu_kv", "type": "select", "choices": ["auto", "on", "off"], "nullable": True, "description": "v0.16.3 Zero-Copy Hot-RAM THP pinning ('auto' pins RAM-fitting MoE layers & reclaims GPU shadow pages)"},
         {"key": "prompt_cache_mb", "label": "PrefixCache Budget (MB)", "cli_flag": "--prompt-cache-mb", "group": "gpu_kv", "type": "slider", "min": 0, "max": 4096, "step": 64, "description": "16-slot hierarchical KV tree prefix cache budget"},
         {"key": "fp8_kv", "label": "FP8 E4M3 KV Override", "cli_flag": "--fp8-kv", "group": "gpu_kv", "type": "tribool", "nullable": True, "description": "Auto (None): q8_0 <=8K, f8_e4m3 >=16K; True/False forces override"},
+        {"key": "atlas_kv_quant", "label": "KV Quant Mode (v0.18)", "cli_flag": "--atlas-kv-quant", "group": "gpu_kv", "type": "select", "choices": ["auto", "f16", "fp8", "turbo4", "turbo3"], "description": "auto/fp8 is fastest on short-to-medium prompts; turbo4/turbo3 (Q4_0 + Hadamard FA) maximizes long-context (16K-131K) VRAM savings"},
         {"key": "cache_type_k", "label": "KV Cache K Quant", "cli_flag": "--cache-type-k", "group": "gpu_kv", "type": "select", "choices": ["auto", "q8_0", "f8_e4m3", "q4_0", "f16"], "nullable": True, "description": "Key cache quantization type"},
         {"key": "cache_type_v", "label": "KV Cache V Quant", "cli_flag": "--cache-type-v", "group": "gpu_kv", "type": "select", "choices": ["auto", "q8_0", "f8_e4m3", "q4_0", "f16"], "nullable": True, "description": "Value cache quantization type"},
         {"key": "cuda_sched", "label": "CUDA Context Scheduler", "cli_flag": "--cuda-sched", "group": "gpu_kv", "type": "select", "choices": ["yield", "blocking", "spin", "auto"], "description": "CUDA primary context synchronization mode"},
@@ -327,8 +356,9 @@ def get_settings_schema(ram_total_gb: float = 16.0, vram_total_mb: float = 8151.
         {"key": "tlep_depth", "label": "TLEP Max Depth", "cli_flag": "--tlep-depth", "group": "speculative_tlep", "type": "slider", "min": 1, "max": 12, "step": 1, "description": "Maximum lookahead horizon"},
         {"key": "tlep_guard", "label": "TLEP Slack Guard (ms)", "cli_flag": "--tlep-guard", "group": "speculative_tlep", "type": "slider", "min": 0.0, "max": 10.0, "step": 0.25, "description": "Minimum slack guard margin"},
         {"key": "tlep_bw", "label": "TLEP Bandwidth Budget (MB)", "cli_flag": "--tlep-bw", "group": "speculative_tlep", "type": "slider", "min": 32, "max": 1024, "step": 32, "description": "Predictive prefetch bandwidth budget"},
+        {"key": "atlas_adaptive_draft", "label": "Adaptive Draft Depth", "cli_flag": "--atlas-adaptive-draft", "group": "speculative_tlep", "type": "boolean", "description": "Dynamically adjust MTP draft horizon via acceptance EMA and SyntaxGuard"},
 
-        # v0.17 Turbo & .aexp
+        # v0.17 / v0.18 Turbo, .aexp & Expert Atlas
         {"key": "aexp_path", "label": ".aexp Expert Container Path", "cli_flag": "--aexp-path", "group": "v17_turbo", "type": "string", "nullable": True, "description": "4 KiB-aligned DirectExpertArena (.aexp) container path for zero-overhead NVMe/SLRU expert loading"},
         {"key": "mtp_aexp_path", "label": "MTP blk.48 .aexp Container", "cli_flag": "--mtp-aexp-path", "group": "v17_turbo", "type": "string", "nullable": True, "description": "Packed Q2_0 .aexp container for blk.48 MTP draft head (~0.66 GiB)"},
         {"key": "atlas_car", "label": "Cache-Aware Router (CAR-R1Anc)", "cli_flag": "--atlas-car", "group": "v17_turbo", "type": "boolean", "description": "Prefer RAM-resident candidates within weight ratio when Ranks>=1 are cold (Rank-0 & edge layers locked)"},
@@ -336,6 +366,11 @@ def get_settings_schema(ram_total_gb: float = 16.0, vram_total_mb: float = 8151.
         {"key": "atlas_coldcap", "label": "ColdCap(1,5) Boost", "cli_flag": "--atlas-coldcap", "group": "v17_turbo", "type": "boolean", "description": "Temporarily widen CAR swap window to R=5.0/floor=0.03 when Rank-0 is cold outside JSON/code syntax"},
         {"key": "atlas_relax_alpha", "label": "Relaxed Verify Alpha", "cli_flag": "--atlas-relax-alpha", "group": "v17_turbo", "type": "slider", "min": 0.0, "max": 0.5, "step": 0.05, "description": "Allow near-argmax speculative draft acceptance in prose (strictly disabled inside JSON/code brackets)"},
         {"key": "atlas_entropy_k1", "label": "Overdrive Entropy-K1 Collapse", "cli_flag": "--atlas-entropy-k1", "group": "v17_turbo", "type": "boolean", "description": "Collapse peaked interior MoE routing to K=1 outside JSON/code (extreme speed boost with slight prose trade-off)"},
+        {"key": "atlas_usage_path", "label": "Expert Atlas Usage Path", "cli_flag": "--atlas-usage-path", "group": "v17_turbo", "type": "string", "placeholder": "Auto (data/atlas_usage/<model>.atlas_usage)", "description": "Persistent binary .atlas_usage file for warm SLRU hydration and co-occurrence prediction"},
+        {"key": "atlas_export_json", "label": "Expert Atlas JSON Export Path", "cli_flag": "--atlas-export-json", "group": "v17_turbo", "type": "string", "placeholder": "Optional path to experts_atlas.json", "description": "Export layer specialization and co-occurrence analytics JSON on flush/shutdown"},
+        {"key": "atlas_pilot_lookahead", "label": "PILOT-Next Lookahead", "cli_flag": "--atlas-pilot-lookahead", "group": "v17_turbo", "type": "boolean", "description": "Async CUDA router lookahead mailbox prefetching L+1/L+2 experts"},
+        {"key": "atlas_coexec_overlap", "label": "Co-Exec CPU/GPU Overlap", "cli_flag": "--atlas-coexec-overlap", "group": "v17_turbo", "type": "boolean", "description": "Overlap GPU split-miss execution with adaptive CPU MoE execution"},
+        {"key": "atlas_cuda_graph", "label": "CUDA Graph MoE (Experimental)", "cli_flag": "--atlas-cuda-graph", "group": "v17_turbo", "type": "boolean", "description": "Enable CUDA Graph capture for MoE decode kernels"},
     ]
 
     return {
@@ -500,13 +535,111 @@ def _is_36b_asset(path_val: Optional[str]) -> bool:
     return any(k in p for k in ("qwen3.6", "qwen36", "35b", "36b"))
 
 
+_CROSS_OS_PATH_FIELDS = (
+    "exe_path",
+    "model_path",
+    "mtp_path",
+    "aexp_path",
+    "mtp_aexp_path",
+    "physical_map",
+    "atlas_usage_path",
+    "atlas_export_json",
+)
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def normalize_cross_os_paths(
+    data: Dict[str, Any],
+    repo_root: Path = REPO_ROOT,
+    platform_is_nt: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Remaps persisted Windows <-> Linux paths across a shared NTFS repo drive."""
+    out = dict(data)
+    is_nt = (os.name == "nt") if platform_is_nt is None else bool(platform_is_nt)
+    repo_marker = "tendou-launcher/"
+
+    for key in _CROSS_OS_PATH_FIELDS:
+        raw = out.get(key)
+        if not isinstance(raw, str):
+            continue
+        val = raw.strip()
+        if not val:
+            continue
+
+        if not is_nt:
+            has_win_prefix = bool(_WIN_DRIVE_RE.match(val)) or "\\" in val
+            if not has_win_prefix:
+                continue
+            slash = val.replace("\\", "/")
+            lower_slash = slash.lower()
+            idx = lower_slash.find(repo_marker)
+            if idx != -1:
+                rel = slash[idx + len(repo_marker):].lstrip("/")
+                cand = repo_root / rel
+                if key == "exe_path":
+                    if cand.is_file():
+                        out[key] = str(cand)
+                    elif rel.lower().endswith(".exe") and (repo_root / rel[:-4]).is_file():
+                        out[key] = str(repo_root / rel[:-4])
+                    else:
+                        out[key] = None
+                else:
+                    out[key] = str(cand)
+                continue
+            hf_idx = lower_slash.find("huggingface/")
+            if hf_idx != -1:
+                hf_rel = slash[hf_idx + len("huggingface/"):].lstrip("/")
+                for hf_base in (repo_root.parent.parent / "huggingface", Path.home() / ".cache" / "huggingface"):
+                    hf_cand = hf_base / hf_rel
+                    if hf_cand.exists():
+                        out[key] = str(hf_cand)
+                        break
+                continue
+            if key == "exe_path":
+                out[key] = None
+        else:
+            if not val.startswith("/"):
+                continue
+            lower_val = val.lower()
+            idx = lower_val.find(repo_marker)
+            if idx != -1:
+                rel = val[idx + len(repo_marker):].lstrip("/")
+                cand = repo_root / rel
+                if key == "exe_path":
+                    if cand.is_file() and cand.suffix.lower() in (".exe", ".com"):
+                        out[key] = str(cand)
+                    elif (repo_root / (rel + ".exe")).is_file():
+                        out[key] = str(repo_root / (rel + ".exe"))
+                    else:
+                        out[key] = None
+                else:
+                    out[key] = str(cand)
+                continue
+            hf_idx = lower_val.find("huggingface/")
+            if hf_idx != -1:
+                hf_rel = val[hf_idx + len("huggingface/"):].lstrip("/")
+                for hf_base in (repo_root.parent.parent / "huggingface", Path.home() / ".cache" / "huggingface"):
+                    hf_cand = hf_base / hf_rel
+                    if hf_cand.exists():
+                        out[key] = str(hf_cand)
+                        break
+                continue
+            if key == "exe_path":
+                out[key] = None
+
+    sched = out.get("cuda_sched")
+    if sched is None or str(sched).strip() == "":
+        out["cuda_sched"] = "spin" if is_nt else "yield"
+    return out
+
+
 def sanitize_settings_for_model(
     settings: Dict[str, Any],
     model_path: Optional[str] = None,
     model_alias: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Removes or remaps cross-model .aexp and MTP draft paths so hot-swapping 38B <-> 36B never crashes."""
-    out = dict(settings)
+    out = normalize_cross_os_paths(settings, repo_root=REPO_ROOT)
     if out.get("n_parallel") is not None:
         try:
             out["n_parallel"] = max(1, min(8, int(out["n_parallel"])))
@@ -672,6 +805,7 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
                 "atlas_coldcap": False,
                 "atlas_relax_alpha": 0.0,
                 "atlas_entropy_k1": False,
+                "atlas_cuda_graph": False,
                 "aggressive_prefetch": False,
                 "odmoe_lead": 2,
                 "prefetch_candidates": 10,
@@ -713,6 +847,7 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
                 "atlas_coldcap": False,
                 "atlas_relax_alpha": 0.0,
                 "atlas_entropy_k1": False,
+                "atlas_cuda_graph": False,
                 "aggressive_prefetch": False,
                 "odmoe_lead": 2,
                 "prefetch_candidates": 10,
@@ -767,6 +902,7 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
                 "atlas_coldcap": True,
                 "atlas_relax_alpha": 0.25 if is_36b else 0.10,
                 "atlas_entropy_k1": False,
+                "atlas_cuda_graph": True if is_36b else False,
                 "aggressive_prefetch": False,
                 "odmoe_lead": 2,
                 "prefetch_candidates": 10,
@@ -810,6 +946,7 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
                 "atlas_coldcap": True,
                 "atlas_relax_alpha": 0.30 if is_36b else 0.15,
                 "atlas_entropy_k1": True if is_36b else False,
+                "atlas_cuda_graph": True if is_36b else False,
                 "aggressive_prefetch": True,
                 "odmoe_lead": 4,
                 "prefetch_candidates": 16,
@@ -847,6 +984,7 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
                 "atlas_coldcap": False,
                 "atlas_relax_alpha": 0.0,
                 "atlas_entropy_k1": False,
+                "atlas_cuda_graph": False,
                 "aggressive_prefetch": False,
                 "odmoe_lead": 2,
                 "prefetch_candidates": 10,
@@ -886,6 +1024,7 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
                 "atlas_coldcap": False,
                 "atlas_relax_alpha": 0.0,
                 "atlas_entropy_k1": False,
+                "atlas_cuda_graph": False,
                 "aggressive_prefetch": False,
                 "odmoe_lead": 2,
                 "prefetch_candidates": 10,
@@ -1022,6 +1161,17 @@ def serialize_to_cli_args(
         args.extend(["--atlas-relax-alpha", str(cfg.atlas_relax_alpha)])
     if cfg.atlas_entropy_k1:
         args.append("--atlas-entropy-k1")
+    if cfg.atlas_usage_path:
+        args.extend(["--atlas-usage-path", str(cfg.atlas_usage_path)])
+    if cfg.atlas_export_json:
+        args.extend(["--atlas-export-json", str(cfg.atlas_export_json)])
+    args.extend([
+        "--atlas-pilot-lookahead", "1" if cfg.atlas_pilot_lookahead else "0",
+        "--atlas-coexec-overlap", "1" if cfg.atlas_coexec_overlap else "0",
+        "--atlas-kv-quant", str(cfg.atlas_kv_quant),
+        "--atlas-cuda-graph", "1" if cfg.atlas_cuda_graph else "0",
+        "--atlas-adaptive-draft", "1" if cfg.atlas_adaptive_draft else "0",
+    ])
 
     if platform == "windows":
         def _win_q(s: str) -> str:
@@ -1082,6 +1232,13 @@ def serialize_to_cli_args(
         "atlas_coldcap": cfg.atlas_coldcap,
         "atlas_relax_alpha": cfg.atlas_relax_alpha,
         "atlas_entropy_k1": cfg.atlas_entropy_k1,
+        "atlas_usage_path": cfg.atlas_usage_path,
+        "atlas_export_json": cfg.atlas_export_json,
+        "atlas_pilot_lookahead": cfg.atlas_pilot_lookahead,
+        "atlas_coexec_overlap": cfg.atlas_coexec_overlap,
+        "atlas_kv_quant": cfg.atlas_kv_quant,
+        "atlas_cuda_graph": cfg.atlas_cuda_graph,
+        "atlas_adaptive_draft": cfg.atlas_adaptive_draft,
     }
     if cfg.exe_path:
         backend_kwargs["exe_path"] = cfg.exe_path
@@ -1113,6 +1270,8 @@ def settings_from_backend(backend: Any, host: str = "127.0.0.1", port: int = 800
         "vram_layer_cap", "ram_lock_policy",
         "aexp_path", "mtp_aexp_path", "atlas_car", "atlas_car_ratio",
         "atlas_coldcap", "atlas_relax_alpha", "atlas_entropy_k1",
+        "atlas_usage_path", "atlas_export_json", "atlas_pilot_lookahead",
+        "atlas_coexec_overlap", "atlas_kv_quant", "atlas_cuda_graph", "atlas_adaptive_draft",
     ]
     for attr in mapping:
         if attr == "boost_level" and hasattr(backend, "_explicit_boost_level"):
@@ -1153,6 +1312,7 @@ class ProfileStore:
         if self.profile_path.is_file():
             try:
                 raw = json.loads(self.profile_path.read_text(encoding="utf-8"))
+                raw = normalize_cross_os_paths(raw, repo_root=REPO_ROOT)
                 return EngineSettingsModel(**raw)
             except Exception:
                 pass

@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import platform
+import re
 import struct
 import subprocess
 import sys
@@ -522,6 +523,24 @@ class AutoTuneConfig:
     cache_type_v: str = "f8_e4m3"
     vram_layer_cap: str = "auto"
     ram_lock_policy: str = "auto"
+    atlas_usage_path: str = ""
+    atlas_kv_quant: str = "auto"
+
+
+def derive_atlas_usage_path(
+    model_path: Optional[str | Path],
+    base_dir: Optional[Path] = None,
+    explicit_path: Optional[str] = None,
+) -> str:
+    """Derives a deterministic .atlas_usage file path under data/atlas_usage/."""
+    if explicit_path is not None and str(explicit_path).strip():
+        return str(explicit_path).strip()
+    if not model_path:
+        return ""
+    raw_name = Path(str(model_path)).stem
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._-") or "model"
+    root = base_dir if base_dir is not None else Path(__file__).resolve().parents[2]
+    return str(root / "data" / "atlas_usage" / f"{safe_stem}.atlas_usage")
 
 
 def solve_optimal_configuration(
@@ -690,6 +709,9 @@ def solve_optimal_configuration(
         "speculative": f"{mtp_mode.upper()} mode with draft_n={mtp_draft_n}",
     }
 
+    usage_path = derive_atlas_usage_path(model.model_path, base_dir=base_dir) if model.is_moe else ""
+    rationale["atlas_usage_path"] = usage_path
+
     return AutoTuneConfig(
         threads=threads,
         gpu_layers=gpu_layers,
@@ -708,6 +730,8 @@ def solve_optimal_configuration(
         cache_type_v="f8_e4m3",
         vram_layer_cap="auto",
         ram_lock_policy="auto",
+        atlas_usage_path=usage_path,
+        atlas_kv_quant="auto",
     )
 
 
@@ -753,11 +777,14 @@ def compute_auto_plan(
     explicit_cache_type_k: Optional[str] = None,
     explicit_cache_type_v: Optional[str] = None,
     explicit_fp8_kv: Optional[bool] = None,
+    explicit_kv_quant: Optional[str] = None,
+    explicit_usage_path: Optional[str] = None,
 ) -> AutoTuneConfig:
     """
-    v0.16.2 Model-Aware AutoTune Planner:
+    v0.18.0 Model-Aware AutoTune Planner:
       - Adaptive KV Cache: q8_0 for ctx <= 8192 (fastest short-ctx FlashAttn),
-        f8_e4m3 for ctx >= 16384 (~50% KV VRAM reduction without Q4_0 quality loss).
+        f8_e4m3 for ctx >= 16384 (~50% KV VRAM reduction without Q4_0 quality loss),
+        and turbo4 (Q4_0 + Hadamard FA) option on 8 GiB VRAM cards at ctx >= 65536.
       - Model-Aware GPU MoE Layer Placement:
         * Computes actual expert_layer_vram_mb from GGUF metadata and available VRAM
           after dense layers, KV budget, and 1024 MiB safety headroom.
@@ -792,11 +819,32 @@ def compute_auto_plan(
         and trunk_blocks <= 40
     )
 
-    # 1. Context-Based Adaptive KV Cache (Stage 0.3)
+    dense_vram_mb = (
+        6200.0 if (is_122b and "mxfp4" in model.quant_type.lower())
+        else (4900.0 if is_122b else (3100.0 if is_38b else 2560.0))
+    )
+    safety_headroom_mb = 1024.0
+    is_8gb_gpu = hw.has_gpu and hw.vram_total_mb <= 9216.0
+    kv_mode_norm = str(explicit_kv_quant or "auto").strip().lower()
+    eff_kv_quant = kv_mode_norm if kv_mode_norm in ("auto", "f16", "fp8", "turbo4", "turbo3") else "auto"
+
+    # 1. Context-Based Adaptive KV Cache (Stage 0.3 + v0.18.0 turbo4 Q4_0+Hadamard option)
     if explicit_cache_type_k is not None or explicit_cache_type_v is not None:
         kv_k = explicit_cache_type_k or explicit_cache_type_v or ("q8_0" if ctx_size <= 8192 else "f8_e4m3")
         kv_v = explicit_cache_type_v or explicit_cache_type_k or kv_k
         kv_policy = "explicit"
+    elif eff_kv_quant in ("turbo4", "turbo3"):
+        kv_k = "q4_0"
+        kv_v = "q4_0"
+        kv_policy = f"explicit_{eff_kv_quant}_q4_0_hadamard"
+    elif eff_kv_quant == "f16":
+        kv_k = "f16"
+        kv_v = "f16"
+        kv_policy = "explicit_f16"
+    elif eff_kv_quant == "fp8":
+        kv_k = "f8_e4m3"
+        kv_v = "f8_e4m3"
+        kv_policy = "explicit_fp8"
     elif explicit_fp8_kv is True:
         kv_k = "f8_e4m3"
         kv_v = "f8_e4m3"
@@ -810,17 +858,23 @@ def compute_auto_plan(
         kv_v = "q8_0"
         kv_policy = "adaptive_short_q8_0"
     else:
-        kv_k = "f8_e4m3"
-        kv_v = "f8_e4m3"
-        kv_policy = "adaptive_long_f8_e4m3"
+        fp8_budget = _estimate_kv_budget_mb(model, ctx_size, "f8_e4m3", "f8_e4m3")
+        if (
+            is_8gb_gpu
+            and ctx_size >= 65536
+            and (ctx_size >= 131072 or (hw.vram_free_mb - dense_vram_mb - fp8_budget - safety_headroom_mb) < 0.0)
+        ):
+            kv_k = "q4_0"
+            kv_v = "q4_0"
+            kv_policy = "adaptive_8gb_turbo4_q4_0"
+            eff_kv_quant = "turbo4"
+        else:
+            kv_k = "f8_e4m3"
+            kv_v = "f8_e4m3"
+            kv_policy = "adaptive_long_f8_e4m3"
 
     # 2. Compute per-layer MoE VRAM size & safe headroom (1024 MiB)
-    dense_vram_mb = (
-        6200.0 if (is_122b and "mxfp4" in model.quant_type.lower())
-        else (4900.0 if is_122b else (3100.0 if is_38b else 2560.0))
-    )
     kv_budget_mb = _estimate_kv_budget_mb(model, ctx_size, kv_k, kv_v)
-    safety_headroom_mb = 1024.0
 
     meta_layer_mb = (float(model.expert_slice_bytes) * float(max(1, model.expert_count))) / (1024.0 * 1024.0)
     size_layer_mb = max(0.0, (model.file_size_gb * 1024.0) - dense_vram_mb) / float(max(1, model.block_count))
@@ -915,9 +969,16 @@ def compute_auto_plan(
 
     rec_boost_level = 1 if (is_38b or is_122b) else base_cfg.boost_level
 
+    usage_path = (
+        derive_atlas_usage_path(model.model_path, base_dir=base_dir, explicit_path=explicit_usage_path)
+        if (explicit_usage_path or model.is_moe)
+        else ""
+    )
+    turbo4_budget_mb = _estimate_kv_budget_mb(model, ctx_size, "q4_0", "q4_0")
+
     rationale = dict(base_cfg.rationale)
     rationale.update({
-        "autotune_version": "0.17.1",
+        "autotune_version": "0.18.0",
         "expert_layer_vram_mb": round(expert_layer_vram_mb, 1),
         "dense_vram_mb": round(dense_vram_mb, 1),
         "kv_budget_mb": round(kv_budget_mb, 1),
@@ -929,6 +990,10 @@ def compute_auto_plan(
         "gpu_layer_policy": layer_policy,
         "kv_policy": kv_policy,
         "kv_cache": f"{kv_k}/{kv_v} ({kv_policy}, ctx={ctx_size})",
+        "turbo4_kv_available": bool(is_8gb_gpu and ctx_size >= 65536),
+        "turbo4_kv_budget_mb": round(turbo4_budget_mb, 1),
+        "atlas_usage_path": usage_path,
+        "atlas_kv_quant": eff_kv_quant,
         "vram_layer_cap": vram_layer_cap,
         "boost_level": f"Level {rec_boost_level} ({'Quality-Safe 512E/122B' if rec_boost_level == 1 else 'Turbo'})",
         "hot_ram_policy": (
@@ -965,6 +1030,8 @@ def compute_auto_plan(
         cache_type_v=kv_v,
         vram_layer_cap=vram_layer_cap,
         ram_lock_policy=base_cfg.ram_lock_policy,
+        atlas_usage_path=usage_path,
+        atlas_kv_quant=eff_kv_quant,
     )
 
 

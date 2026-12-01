@@ -8,6 +8,7 @@ import type {
   ChatSummary,
   ConfigPreset,
   ConfigResponse,
+  ExpertAtlasResponse,
   LocalModelEntry,
   OpenAiModelsResponse,
   QuickBenchmarkResult,
@@ -149,6 +150,7 @@ export function clampParallelSlots(value: number): number {
 
 export const studioApi = {
   getState: (opts?: RequestOptions) => requestJson<StudioState>('/api/ui/state', opts),
+  getExpertAtlas: (opts?: RequestOptions) => requestJson<ExpertAtlasResponse>('/api/ui/expert-atlas', opts),
   getModels: (ctxSize = 65536, opts?: RequestOptions) =>
     requestJson<{ models: LocalModelEntry[]; count: number; active_model_path: string | null; extra_dirs: string[] }>(
       `/api/ui/models?ctx_size=${ctxSize}`,

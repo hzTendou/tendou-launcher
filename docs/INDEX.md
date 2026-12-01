@@ -26,6 +26,7 @@ Geliştirme sürecinin derinlemesine analizi, mühendislik kararları ve Ar-Ge s
 - **`specs/`**:
   - [`V1_RUNTIME_SPEC.md`](specs/V1_RUNTIME_SPEC.md): Çalışma zamanı mimari spesifikasyonu.
   - [`LLAMA4_ARCHITECTURE_AND_OPTIMIZATION_PLAN.md`](specs/LLAMA4_ARCHITECTURE_AND_OPTIMIZATION_PLAN.md): Llama-4 Scout (Top-1 + Shared Expert) mimari desteği, optimizasyon, stabilite ve benchmark planı.
+  - [`DEEPSEEK_V41_1017_PHASE4_PLAN.md`](specs/DEEPSEEK_V41_1017_PHASE4_PLAN.md): DeepSeek-V4.1-Flash-1017 (~750–763B, 384E Top-6, Engram, mHC, DSA/QSA) Phase 4 entegrasyon, `EngramLruCache`, CUDA/tooling ve Gate 62 doğrulama planı.
 
 ---
 
@@ -45,8 +46,10 @@ Geliştirme sürecinin derinlemesine analizi, mühendislik kararları ve Ar-Ge s
 ---
 
 ## 📊 Araştırma ve Doğrulama Verileri (`docs/json/`)
-Dokümantasyonlardaki tüm iddia ve metrikleri doğrulayan 18 adet kanıt JSON veri seti:
+Dokümantasyonlardaki tüm iddia ve metrikleri doğrulayan kanıt JSON veri setleri:
 - [`docs/json/README.md`](json/README.md): Doğrulama dosyaları kataloğu.
+- [`docs/json/benchmark_v18_0_win11.json`](json/benchmark_v18_0_win11.json): `v0.18.0-stable` Windows 11 RTX 5060 `35B`/`38B` A/B benchmark veri seti.
+- [`docs/json/benchmark_v18_0_kubuntu.json`](json/benchmark_v18_0_kubuntu.json): `v0.18.0-stable` Kubuntu 26.04 RTX 5060 `35B`/`38B` A/B benchmark veri seti.
 
 ---
 

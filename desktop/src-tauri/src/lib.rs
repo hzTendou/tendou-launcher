@@ -316,6 +316,7 @@ fn spawn_backend_if_needed() -> ManagedBackend {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
         let mut dll_dirs: Vec<PathBuf> = [
+            root.join("releases").join("tendou-v0.18.0-stable").join("bin"),
             root.join("releases").join("tendou-v0.17.1-stable").join("bin"),
             root.join("llama.cpp").join("build").join("bin").join("Release"),
             root.join(".cuda-win").join("toolkit").join("bin"),

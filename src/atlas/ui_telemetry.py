@@ -153,6 +153,15 @@ class TelemetryHub:
         self._prefix_cache_slots_used: int = 0
         self._prefix_cache_max_slots: int = 16
 
+        # v0.18.0 Expert Atlas, PILOT-Next, Co-Exec & CUDA Graph Telemetry
+        self._atlas_warm_hydrated: int = 0
+        self._pilot_hit_rate: float = 0.0
+        self._pilot_dedup_waits: int = 0
+        self._coexec_overlap_pct: float = 0.0
+        self._coexec_gpu_misses: int = 0
+        self._kv_quant_mode: str = "auto"
+        self._cuda_graph_active: bool = False
+
         # Log Ring Buffer (last 500 lines)
         self._logs: Deque[Dict[str, Any]] = deque(maxlen=log_capacity)
         self._log_seq: int = 0
@@ -396,6 +405,55 @@ class TelemetryHub:
                 return round(self._live_decode_tps, 2)
             return 0.0
 
+    def _apply_v18_metrics_locked(
+        self,
+        *,
+        atlas_warm_hydrated: Optional[int] = None,
+        pilot_hit_rate: Optional[float] = None,
+        pilot_dedup_waits: Optional[int] = None,
+        coexec_overlap_pct: Optional[float] = None,
+        coexec_gpu_misses: Optional[int] = None,
+        kv_quant_mode: Optional[str] = None,
+        cuda_graph_active: Optional[bool] = None,
+    ) -> None:
+        if atlas_warm_hydrated is not None:
+            self._atlas_warm_hydrated = max(0, int(atlas_warm_hydrated))
+        if pilot_hit_rate is not None:
+            self._pilot_hit_rate = round(max(0.0, float(pilot_hit_rate)), 4)
+        if pilot_dedup_waits is not None:
+            self._pilot_dedup_waits = max(0, int(pilot_dedup_waits))
+        if coexec_overlap_pct is not None:
+            self._coexec_overlap_pct = round(max(0.0, min(100.0, float(coexec_overlap_pct))), 2)
+        if coexec_gpu_misses is not None:
+            self._coexec_gpu_misses = max(0, int(coexec_gpu_misses))
+        if kv_quant_mode is not None and str(kv_quant_mode).strip():
+            self._kv_quant_mode = str(kv_quant_mode).strip()
+        if cuda_graph_active is not None:
+            self._cuda_graph_active = bool(cuda_graph_active)
+
+    def update_v18_metrics(
+        self,
+        *,
+        atlas_warm_hydrated: Optional[int] = None,
+        pilot_hit_rate: Optional[float] = None,
+        pilot_dedup_waits: Optional[int] = None,
+        coexec_overlap_pct: Optional[float] = None,
+        coexec_gpu_misses: Optional[int] = None,
+        kv_quant_mode: Optional[str] = None,
+        cuda_graph_active: Optional[bool] = None,
+    ) -> None:
+        """Thread-safe update of v0.18.0 Expert Atlas, PILOT-Next, Co-Exec, and CUDA Graph metrics."""
+        with self._lock:
+            self._apply_v18_metrics_locked(
+                atlas_warm_hydrated=atlas_warm_hydrated,
+                pilot_hit_rate=pilot_hit_rate,
+                pilot_dedup_waits=pilot_dedup_waits,
+                coexec_overlap_pct=coexec_overlap_pct,
+                coexec_gpu_misses=coexec_gpu_misses,
+                kv_quant_mode=kv_quant_mode,
+                cuda_graph_active=cuda_graph_active,
+            )
+
     def on_request_done(
         self,
         prompt_tokens: int = 0,
@@ -414,6 +472,13 @@ class TelemetryHub:
         spec_acceptance_rate: Optional[float] = None,
         spec_draft_tokens: Optional[int] = None,
         spec_accepted_tokens: Optional[int] = None,
+        atlas_warm_hydrated: Optional[int] = None,
+        pilot_hit_rate: Optional[float] = None,
+        pilot_dedup_waits: Optional[int] = None,
+        coexec_overlap_pct: Optional[float] = None,
+        coexec_gpu_misses: Optional[int] = None,
+        kv_quant_mode: Optional[str] = None,
+        cuda_graph_active: Optional[bool] = None,
         failed: bool = False,
         request_id: Optional[str] = None,
     ) -> None:
@@ -497,6 +562,15 @@ class TelemetryHub:
                 self._last_spec_draft_tokens = max(0, int(spec_draft_tokens))
             if spec_accepted_tokens is not None:
                 self._last_spec_accepted_tokens = max(0, int(spec_accepted_tokens))
+            self._apply_v18_metrics_locked(
+                atlas_warm_hydrated=atlas_warm_hydrated,
+                pilot_hit_rate=pilot_hit_rate,
+                pilot_dedup_waits=pilot_dedup_waits,
+                coexec_overlap_pct=coexec_overlap_pct,
+                coexec_gpu_misses=coexec_gpu_misses,
+                kv_quant_mode=kv_quant_mode,
+                cuda_graph_active=cuda_graph_active,
+            )
 
             if not self._active_reqs:
                 self._is_generating = False
@@ -847,6 +921,13 @@ class TelemetryHub:
             self._moe_tier2_nvme_misses = 0
             self._avg_dynamic_k = 0.0
             self._prefix_cache_slots_used = 0
+            self._atlas_warm_hydrated = 0
+            self._pilot_hit_rate = 0.0
+            self._pilot_dedup_waits = 0
+            self._coexec_overlap_pct = 0.0
+            self._coexec_gpu_misses = 0
+            self._kv_quant_mode = "auto"
+            self._cuda_graph_active = False
             self._gpu_peak_mb = 0.0
             self._hot_ram_mb = 0.0
             self._hot_ram_mode = "mmap"
@@ -1062,6 +1143,22 @@ class TelemetryHub:
                     "active_session_id": gate_state.get("active_session_id"),
                     "last_session_id": gate_state.get("last_session_id"),
                     "waiters": gate_state.get("waiters", []),
+                },
+                "atlas_warm_hydrated": self._atlas_warm_hydrated,
+                "pilot_hit_rate": self._pilot_hit_rate,
+                "pilot_dedup_waits": self._pilot_dedup_waits,
+                "coexec_overlap_pct": self._coexec_overlap_pct,
+                "coexec_gpu_misses": self._coexec_gpu_misses,
+                "kv_quant_mode": self._kv_quant_mode,
+                "cuda_graph_active": self._cuda_graph_active,
+                "atlas": {
+                    "atlas_warm_hydrated": self._atlas_warm_hydrated,
+                    "pilot_hit_rate": self._pilot_hit_rate,
+                    "pilot_dedup_waits": self._pilot_dedup_waits,
+                    "coexec_overlap_pct": self._coexec_overlap_pct,
+                    "coexec_gpu_misses": self._coexec_gpu_misses,
+                    "kv_quant_mode": self._kv_quant_mode,
+                    "cuda_graph_active": self._cuda_graph_active,
                 },
             }
 

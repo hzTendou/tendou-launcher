@@ -4,13 +4,19 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+TENDOU_VERSION="0.18.0-stable"
+if [ -f VERSION.txt ]; then
+    TENDOU_VERSION="$(tr -d '\r\n' < VERSION.txt)"
+fi
+DEB_VER="${TENDOU_VERSION%%-*}"
+
 INSTALL_DEB=0
 if [ "${1:-}" = "--install" ]; then
     INSTALL_DEB=1
 fi
 
 echo "============================================================================"
-echo "  TENDOU STUDIO v0.17.1 — LINUX TAURI v2 DESKTOP BUILD"
+echo "  TENDOU STUDIO v${TENDOU_VERSION} — LINUX TAURI v2 DESKTOP BUILD"
 echo "============================================================================"
 
 # 1. Verify GTK / WebKit2GTK / AppIndicator system libraries
@@ -49,8 +55,8 @@ fi
 
 if [ "$INSTALL_DEB" -eq 1 ]; then
     DEB_PKG=""
-    if compgen -G "desktop/src-tauri/target/release/bundle/deb/*_0.17.1_*.deb" >/dev/null; then
-        DEB_PKG="$(ls -t desktop/src-tauri/target/release/bundle/deb/*_0.17.1_*.deb | head -n 1)"
+    if compgen -G "desktop/src-tauri/target/release/bundle/deb/*_${DEB_VER}_*.deb" >/dev/null; then
+        DEB_PKG="$(ls -t desktop/src-tauri/target/release/bundle/deb/*_${DEB_VER}_*.deb | head -n 1)"
     elif compgen -G "desktop/src-tauri/target/release/bundle/deb/*.deb" >/dev/null; then
         DEB_PKG="$(ls -t desktop/src-tauri/target/release/bundle/deb/*.deb | head -n 1)"
     fi
@@ -65,6 +71,6 @@ if [ "$INSTALL_DEB" -eq 1 ]; then
             kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
         fi
     else
-        echo "[WARN] Could not find v0.17.1 .deb package to install."
+        echo "[WARN] Could not find v${DEB_VER} .deb package to install."
     fi
 fi

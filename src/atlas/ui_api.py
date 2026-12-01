@@ -202,6 +202,7 @@ class StudioRuntimeContext:
 
         self._autotune_cache_key: Optional[tuple] = None
         self._autotune_cache_val: Optional[Dict[str, Any]] = None
+        self._pending_settings: Optional[EngineSettingsModel] = None
         self.last_benchmark_result: Optional[Dict[str, Any]] = None
         self.benchmark_running: bool = False
 
@@ -267,6 +268,8 @@ class StudioRuntimeContext:
                 ck,
                 cv,
                 self.running_settings.fp8_kv,
+                self.running_settings.atlas_kv_quant,
+                self.running_settings.atlas_usage_path,
             )
             if self._autotune_cache_key == cache_key:
                 return self._autotune_cache_val
@@ -281,6 +284,8 @@ class StudioRuntimeContext:
                     explicit_cache_type_k=ck,
                     explicit_cache_type_v=cv,
                     explicit_fp8_kv=self.running_settings.fp8_kv,
+                    explicit_kv_quant=self.running_settings.atlas_kv_quant,
+                    explicit_usage_path=self.running_settings.atlas_usage_path,
                 )
                 result = asdict(plan)
                 self._autotune_cache_key = cache_key
@@ -290,9 +295,32 @@ class StudioRuntimeContext:
                 return None
         return None
 
+    def _validate_launch_paths(self, cfg: EngineSettingsModel) -> None:
+        """Validates engine binary and model GGUF existence BEFORE stopping a healthy backend."""
+        if cfg.mock:
+            return
+        if cfg.exe_path:
+            if not os.path.isfile(cfg.exe_path):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Engine binary not found: {cfg.exe_path}. Clear exe_path to auto-resolve.",
+                )
+        if cfg.model_path:
+            if not os.path.isfile(cfg.model_path):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Model GGUF file not found: {cfg.model_path}",
+                )
+        elif not cfg.model:
+            raise HTTPException(
+                status_code=400,
+                detail="No model_path or model alias configured",
+            )
+
     async def start_engine(self, req: Optional[EngineActionRequest] = None) -> Dict[str, Any]:
         async with self.lifecycle_lock:
             target_cfg = self._resolve_target_settings(req)
+            self._validate_launch_paths(target_cfg)
 
             cur = getattr(self.app.state, "backend", None)
             if cur is not None and self.compute_current_status() == "ready" and not compute_settings_diff(self.running_settings, target_cfg):
@@ -304,6 +332,7 @@ class StudioRuntimeContext:
                         logger.warning("Failed to save studio profile: %s", exc)
                 return {"status": "ready", "message": "Engine is already running with the requested configuration."}
 
+            self._pending_settings = target_cfg.model_copy(deep=True)
             self.engine_status = "starting"
             self.last_error = None
             await self._drain_active_requests(timeout_s=5.0)
@@ -333,13 +362,18 @@ class StudioRuntimeContext:
                     level="INFO",
                 )
                 return {"status": "ready", "model": self.active_model_id()}
+            except HTTPException:
+                raise
             except Exception as exc:
+                logger.exception("[STUDIO] Engine start failed: %s", exc)
                 self.app.state.backend = None
                 self.engine_status = "error"
                 self.last_error = str(exc)
                 self.telemetry.set_engine_pid(None)
                 self.telemetry.push_log(f"[STUDIO] Engine start failed: {exc}", source="server", level="ERROR")
                 raise HTTPException(status_code=500, detail=f"Engine failed to start: {exc}")
+            finally:
+                self._pending_settings = None
 
     async def _drain_active_requests(self, timeout_s: float = 5.0) -> None:
         deadline = time.monotonic() + max(0.0, timeout_s)
@@ -377,8 +411,10 @@ class StudioRuntimeContext:
     async def restart_engine(self, req: Optional[EngineActionRequest] = None) -> Dict[str, Any]:
         async with self.lifecycle_lock:
             target_cfg = self._resolve_target_settings(req)
+            self._validate_launch_paths(target_cfg)
             diffs = compute_settings_diff(self.running_settings, target_cfg)
 
+            self._pending_settings = target_cfg.model_copy(deep=True)
             self.engine_status = "stopping"
             self.last_error = None
             await self._drain_active_requests(timeout_s=5.0)
@@ -417,13 +453,18 @@ class StudioRuntimeContext:
                     "model": self.active_model_id(),
                     "applied_diff": diffs,
                 }
+            except HTTPException:
+                raise
             except Exception as exc:
+                logger.exception("[STUDIO] Hot-swap restart failed: %s", exc)
                 self.app.state.backend = None
                 self.engine_status = "error"
                 self.last_error = str(exc)
                 self.telemetry.set_engine_pid(None)
                 self.telemetry.push_log(f"[STUDIO] Hot-swap restart failed: {exc}", source="server", level="ERROR")
                 raise HTTPException(status_code=500, detail=f"Engine restart failed: {exc}")
+            finally:
+                self._pending_settings = None
 
     def _resolve_target_settings(self, req: Optional[EngineActionRequest]) -> EngineSettingsModel:
         base = self.saved_settings.model_dump()
@@ -453,6 +494,8 @@ def _load_benchmark_history() -> Dict[str, Any]:
         ("v0.16.1", json_dir / "benchmark_v16_1_kubuntu_report.json"),
         ("v0.16.2", json_dir / "benchmark_v16_2_kubuntu_report.json"),
         ("v0.16.3", json_dir / "benchmark_v16_3_kubuntu_report.json"),
+        ("v0.17.1", json_dir / "benchmark_v17_1_kubuntu_report.json"),
+        ("v0.18.0", json_dir / "benchmark_v18_0_kubuntu.json"),
     ]
     versions: List[Dict[str, Any]] = []
     for label, fpath in version_files:
@@ -464,31 +507,66 @@ def _load_benchmark_history() -> Dict[str, Any]:
             continue
         results = raw.get("results", {})
         models_summary: Dict[str, Any] = {}
-        for mkey, mval in results.items():
-            workloads = []
-            for wl in mval.get("workloads", []):
-                wl_entry: Dict[str, Any] = {
-                    "workload_id": wl.get("workload_id"),
-                    "category": wl.get("category"),
-                    "name": wl.get("name"),
+        if isinstance(results, dict) and results:
+            for mkey, mval in results.items():
+                workloads = []
+                for wl in mval.get("workloads", []):
+                    wl_entry: Dict[str, Any] = {
+                        "workload_id": wl.get("workload_id"),
+                        "category": wl.get("category"),
+                        "name": wl.get("name"),
+                    }
+                    for proto in ("opencode", "claude_code", "cline"):
+                        p = wl.get(proto)
+                        if isinstance(p, dict):
+                            wl_entry[proto] = {
+                                "cold_ttft_ms": p.get("cold_ttft_ms", 0.0),
+                                "warm_ttft_ms": p.get("warm_ttft_ms", 0.0),
+                                "warm_decode_tps": p.get("warm_decode_tps", 0.0),
+                                "best_decode_tps": p.get("best_decode_tps", 0.0),
+                                "cold_decode_tps": p.get("cold_decode_tps", 0.0),
+                            }
+                    workloads.append(wl_entry)
+                models_summary[mkey] = {
+                    "vram_peak_mib": mval.get("vram_peak_mib", 0.0),
+                    "gpu_layers": (mval.get("plan") or {}).get("gpu_layers"),
+                    "cache_type_k": (mval.get("plan") or {}).get("cache_type_k"),
+                    "workloads": workloads,
                 }
-                for proto in ("opencode", "claude_code", "cline"):
-                    p = wl.get(proto)
-                    if isinstance(p, dict):
-                        wl_entry[proto] = {
-                            "cold_ttft_ms": p.get("cold_ttft_ms", 0.0),
-                            "warm_ttft_ms": p.get("warm_ttft_ms", 0.0),
-                            "warm_decode_tps": p.get("warm_decode_tps", 0.0),
-                            "best_decode_tps": p.get("best_decode_tps", 0.0),
-                            "cold_decode_tps": p.get("cold_decode_tps", 0.0),
-                        }
-                workloads.append(wl_entry)
-            models_summary[mkey] = {
-                "vram_peak_mib": mval.get("vram_peak_mib", 0.0),
-                "gpu_layers": (mval.get("plan") or {}).get("gpu_layers"),
-                "cache_type_k": (mval.get("plan") or {}).get("cache_type_k"),
-                "workloads": workloads,
-            }
+        elif isinstance(raw.get("runs"), list):
+            for r in raw["runs"]:
+                rlbl = str(r.get("label", ""))
+                if rlbl not in ("35b_v18_0_default", "38b_v18_0_default"):
+                    continue
+                mkey = "qwen3.6-35b-a3b" if rlbl.startswith("35b_") else "qwen3.8-flash-next"
+                wls = r.get("workloads") or []
+                gen_w = next((w for w in wls if w.get("kind") == "gen"), None)
+                tool_w = next((w for w in wls if w.get("kind") == "tool_json"), None)
+                workloads = []
+                if gen_w:
+                    tps = float(gen_w.get("decode_tps", 0.0))
+                    ttft = float(gen_w.get("ttft_ms", 0.0))
+                    workloads.append({
+                        "workload_id": "workload-1-refactor",
+                        "category": "gen",
+                        "name": "W1 · Code Refactor",
+                        "opencode": {"cold_ttft_ms": ttft, "warm_ttft_ms": ttft, "warm_decode_tps": tps, "best_decode_tps": tps, "cold_decode_tps": tps},
+                    })
+                if tool_w:
+                    tps = float(tool_w.get("decode_tps", 0.0))
+                    ttft = float(tool_w.get("ttft_ms", 0.0))
+                    workloads.append({
+                        "workload_id": "workload-3-tool-calling",
+                        "category": "tool_json",
+                        "name": "W3 · Tool Stream",
+                        "opencode": {"cold_ttft_ms": ttft, "warm_ttft_ms": ttft, "warm_decode_tps": tps, "best_decode_tps": tps, "cold_decode_tps": tps},
+                    })
+                models_summary[mkey] = {
+                    "vram_peak_mib": r.get("vram_peak_mib", 0.0),
+                    "gpu_layers": 2 if mkey.startswith("qwen3.8") else 6,
+                    "cache_type_k": (r.get("flags") or {}).get("kv_quant", "fp8"),
+                    "workloads": workloads,
+                }
         versions.append({
             "label": label,
             "version": raw.get("version", label),
@@ -497,6 +575,143 @@ def _load_benchmark_history() -> Dict[str, Any]:
             "models": models_summary,
         })
     return {"versions": versions, "count": len(versions)}
+
+
+def _resolve_expert_atlas_export_candidates(ctx: StudioRuntimeContext) -> List[Path]:
+    """Returns ordered candidate paths for exported experts_atlas.json files."""
+    candidates: List[Path] = []
+    for raw in (ctx.running_settings.atlas_export_json, ctx.saved_settings.atlas_export_json):
+        s = str(raw or "").strip()
+        if s:
+            p = Path(s).expanduser()
+            if not p.is_absolute():
+                p = REPO_ROOT / p
+            candidates.append(p)
+    candidates.extend([
+        REPO_ROOT / "data" / "atlas_usage" / "experts_atlas.json",
+        REPO_ROOT / "data" / "experts_atlas.json",
+        REPO_ROOT / "experts_atlas.json",
+    ])
+    seen: set[str] = set()
+    unique: List[Path] = []
+    for c in candidates:
+        key = str(c)
+        if key not in seen:
+            seen.add(key)
+            unique.append(c)
+    return unique
+
+
+def _normalize_expert_atlas_payload(
+    raw: Optional[Dict[str, Any]],
+    *,
+    source: str,
+    engine_online: bool,
+    status: str,
+    snap: Dict[str, Any],
+    file_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Normalizes Expert Atlas IPC / file payloads into a stable schema for Studio UI."""
+    base_raw = raw if isinstance(raw, dict) else {}
+    atlas_obj = base_raw.get("atlas") if isinstance(base_raw.get("atlas"), dict) else base_raw
+    layers_raw = atlas_obj.get("layers") if isinstance(atlas_obj.get("layers"), list) else []
+
+    total_specialists = 0
+    total_generalists = 0
+    total_active_experts = 0
+    layer_summaries: List[Dict[str, Any]] = []
+    for item in layers_raw:
+        if not isinstance(item, dict):
+            continue
+        spec = int(item.get("specialist_count", 0) or 0)
+        gen = int(item.get("generalist_count", 0) or 0)
+        act = int(item.get("active_experts", spec + gen) or 0)
+        acts = int(item.get("total_activations", 0) or 0)
+        conc = float(item.get("concentration_score", 0.0) or 0.0)
+        total_specialists += spec
+        total_generalists += gen
+        total_active_experts += act
+        layer_summaries.append({
+            "layer": int(item.get("layer", 0) or 0),
+            "total_activations": acts,
+            "concentration_score": round(conc, 4),
+            "specialist_count": spec,
+            "generalist_count": gen,
+            "active_experts": act,
+        })
+
+    layer_summaries.sort(
+        key=lambda x: (x["total_activations"], x["concentration_score"]),
+        reverse=True,
+    )
+    top_layer_entry = layer_summaries[0] if layer_summaries else None
+
+    pilot_raw = base_raw.get("pilot_stats") if isinstance(base_raw.get("pilot_stats"), dict) else {}
+    coexec_raw = base_raw.get("coexec_stats") if isinstance(base_raw.get("coexec_stats"), dict) else {}
+    overlap_raw = base_raw.get("overlap_stats") if isinstance(base_raw.get("overlap_stats"), dict) else {}
+
+    pilot_hit_rate = float(
+        base_raw.get("pilot_hit_rate", pilot_raw.get("hit_rate", snap.get("pilot_hit_rate", 0.0))) or 0.0
+    )
+    pilot_dedup_waits = int(
+        base_raw.get("pilot_dedup_waits", pilot_raw.get("dedup_waits", snap.get("pilot_dedup_waits", 0))) or 0
+    )
+    coexec_overlap_pct = float(
+        base_raw.get("coexec_overlap_pct", coexec_raw.get("overlap_pct", snap.get("coexec_overlap_pct", 0.0))) or 0.0
+    )
+    coexec_gpu_misses = int(
+        base_raw.get("coexec_gpu_misses", coexec_raw.get("gpu_misses", snap.get("coexec_gpu_misses", 0))) or 0
+    )
+    atlas_warm_hydrated = int(
+        base_raw.get("atlas_warm_hydrated", snap.get("atlas_warm_hydrated", 0)) or 0
+    )
+    kv_quant_mode = str(base_raw.get("kv_quant_mode", snap.get("kv_quant_mode", "auto")) or "auto")
+    cuda_graph_active = bool(base_raw.get("cuda_graph_active", snap.get("cuda_graph_active", False)))
+
+    return {
+        "status": status,
+        "source": source,
+        "engine_online": engine_online,
+        "file_path": file_path,
+        "version": int(atlas_obj.get("version", 1) or 1),
+        "model_fingerprint": int(atlas_obj.get("model_fingerprint", 0) or 0),
+        "model_fingerprint_hex": str(atlas_obj.get("model_fingerprint_hex", "0x0000000000000000")),
+        "n_layers": int(atlas_obj.get("n_layers", len(layers_raw)) or 0),
+        "n_experts": int(atlas_obj.get("n_experts", 0) or 0),
+        "total_tokens": int(atlas_obj.get("total_tokens", 0) or 0),
+        "epoch": int(atlas_obj.get("epoch", 0) or 0),
+        "domains": list(atlas_obj.get("domains") or ["prose", "code", "tool_json", "reasoning"]),
+        "layers": layers_raw,
+        "summary": {
+            "specialist_count": total_specialists,
+            "generalist_count": total_generalists,
+            "active_experts": total_active_experts,
+            "top_layer": top_layer_entry["layer"] if top_layer_entry else None,
+            "top_layer_concentration": top_layer_entry["concentration_score"] if top_layer_entry else 0.0,
+            "top_layer_activations": top_layer_entry["total_activations"] if top_layer_entry else 0,
+            "top_layers": layer_summaries[:5],
+        },
+        "pilot_stats": {
+            "hit_rate": round(pilot_hit_rate, 4),
+            "dedup_waits": pilot_dedup_waits,
+            **pilot_raw,
+        },
+        "coexec_stats": {
+            "overlap_pct": round(coexec_overlap_pct, 2),
+            "gpu_misses": coexec_gpu_misses,
+            **coexec_raw,
+        },
+        "overlap_stats": overlap_raw,
+        "telemetry": {
+            "atlas_warm_hydrated": atlas_warm_hydrated,
+            "pilot_hit_rate": round(pilot_hit_rate, 4),
+            "pilot_dedup_waits": pilot_dedup_waits,
+            "coexec_overlap_pct": round(coexec_overlap_pct, 2),
+            "coexec_gpu_misses": coexec_gpu_misses,
+            "kv_quant_mode": kv_quant_mode,
+            "cuda_graph_active": cuda_graph_active,
+        },
+    }
 
 
 def create_ui_router(ctx: StudioRuntimeContext) -> APIRouter:
@@ -541,6 +756,84 @@ def create_ui_router(ctx: StudioRuntimeContext) -> APIRouter:
             "pending_restart": len(compute_settings_diff(ctx.running_settings, ctx.saved_settings)) > 0,
             "telemetry": snap,
         }
+
+    @router.get("/expert-atlas")
+    async def get_expert_atlas():
+        backend = getattr(ctx.app.state, "backend", None)
+        status = ctx.compute_current_status()
+        engine_online = bool(
+            backend is not None
+            and status == "ready"
+            and (not hasattr(backend, "is_healthy") or backend.is_healthy())
+        )
+        snap = ctx.telemetry.snapshot(
+            backend=backend,
+            engine_status=status,
+            active_http_requests=getattr(ctx.app.state, "active_requests", 0),
+            record_history=False,
+        )
+
+        raw_ipc: Optional[Dict[str, Any]] = None
+        if engine_online and hasattr(backend, "query_expert_atlas"):
+            try:
+                raw_ipc = await backend.query_expert_atlas()
+            except Exception as exc:
+                logger.debug("Expert Atlas IPC query failed: %s", exc)
+                raw_ipc = None
+
+        is_mock = backend is not None and backend.__class__.__name__ == "MockAtlasBackend"
+        if isinstance(raw_ipc, dict) and (not is_mock or len(raw_ipc.get("layers") or []) > 0):
+            normalized = _normalize_expert_atlas_payload(
+                raw_ipc,
+                source="ipc",
+                engine_online=True,
+                status=status,
+                snap=snap,
+            )
+            t_v18 = normalized["telemetry"]
+            ctx.telemetry.update_v18_metrics(
+                atlas_warm_hydrated=t_v18.get("atlas_warm_hydrated"),
+                pilot_hit_rate=t_v18.get("pilot_hit_rate"),
+                pilot_dedup_waits=t_v18.get("pilot_dedup_waits"),
+                coexec_overlap_pct=t_v18.get("coexec_overlap_pct"),
+                coexec_gpu_misses=t_v18.get("coexec_gpu_misses"),
+                kv_quant_mode=t_v18.get("kv_quant_mode"),
+                cuda_graph_active=t_v18.get("cuda_graph_active"),
+            )
+            return normalized
+
+        for cand in _resolve_expert_atlas_export_candidates(ctx):
+            if cand.is_file():
+                try:
+                    raw_file = json.loads(cand.read_text(encoding="utf-8"))
+                    if isinstance(raw_file, dict):
+                        return _normalize_expert_atlas_payload(
+                            raw_file,
+                            source="file",
+                            engine_online=engine_online,
+                            status=status if engine_online else "offline",
+                            snap=snap,
+                            file_path=str(cand),
+                        )
+                except Exception as exc:
+                    logger.warning("Failed reading Expert Atlas export %s: %s", cand, exc)
+
+        if isinstance(raw_ipc, dict):
+            return _normalize_expert_atlas_payload(
+                raw_ipc,
+                source="mock" if is_mock else "ipc",
+                engine_online=engine_online,
+                status=status,
+                snap=snap,
+            )
+
+        return _normalize_expert_atlas_payload(
+            None,
+            source="offline",
+            engine_online=False,
+            status="offline",
+            snap=snap,
+        )
 
     @router.get("/telemetry/stream")
     async def stream_telemetry(request: Request):
@@ -620,13 +913,14 @@ def create_ui_router(ctx: StudioRuntimeContext) -> APIRouter:
 
     @router.get("/config")
     async def get_config():
+        effective_saved = ctx._pending_settings or ctx.saved_settings
         return {
-            "settings": ctx.saved_settings.model_dump(),
+            "settings": effective_saved.model_dump(),
             "running_settings": ctx.running_settings.model_dump(),
-            "diff_from_running": compute_settings_diff(ctx.running_settings, ctx.saved_settings),
+            "diff_from_running": compute_settings_diff(ctx.running_settings, effective_saved),
             "cli": {
-                "linux": serialize_to_cli_args(ctx.saved_settings, platform="linux")["command"],
-                "windows": serialize_to_cli_args(ctx.saved_settings, platform="windows")["command"],
+                "linux": serialize_to_cli_args(effective_saved, platform="linux")["command"],
+                "windows": serialize_to_cli_args(effective_saved, platform="windows")["command"],
             },
             "profile_path": str(ctx.profile_store.profile_path),
         }

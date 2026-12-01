@@ -4,18 +4,73 @@ import asyncio
 from pathlib import Path
 import re
 
-from src.atlas.server import AtlasSubprocessBackend, _PriorityEngineGate
-from src.atlas.ui_config import EngineSettingsModel
+from src.atlas.server import AtlasSubprocessBackend, _PriorityEngineGate, create_parser
+from src.atlas.ui_config import EngineSettingsModel, get_settings_schema, serialize_to_cli_args, settings_from_backend
 from src.atlas.ui_telemetry import TelemetryHub
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_ssot_60_flags_model_to_cli_and_cpp_parser() -> None:
-    """Verifies the 60-flag SSOT contract across EngineSettingsModel, _build_cmd, and atlas-engine.cpp."""
+    """Verifies the expanded v0.18.0 (67-flag) SSOT contract across EngineSettingsModel, _build_cmd, and atlas-engine.cpp."""
     fields = set(EngineSettingsModel.model_fields.keys())
-    assert len(fields) == 60, f"Expected 60 SSOT fields (59 + n_parallel), got {len(fields)}"
+    assert len(fields) == 67, f"Expected 67 SSOT fields (60 + 7 v0.18.0 flags), got {len(fields)}"
     assert "n_parallel" in fields
+    v18_fields = {
+        "atlas_usage_path",
+        "atlas_export_json",
+        "atlas_pilot_lookahead",
+        "atlas_coexec_overlap",
+        "atlas_kv_quant",
+        "atlas_cuda_graph",
+        "atlas_adaptive_draft",
+    }
+    assert v18_fields.issubset(fields)
+
+    schema = get_settings_schema()
+    schema_keys = {f["key"] for f in schema["fields"]}
+    assert len(schema_keys) == 67
+    assert v18_fields.issubset(schema_keys)
+
+    # Verify EngineSettingsModel -> serialize_to_cli_args -> create_parser roundtrip for v0.18.0 flags
+    cfg = EngineSettingsModel(
+        atlas_usage_path="data/atlas_usage/test.atlas_usage",
+        atlas_export_json="data/atlas_usage/experts_atlas.json",
+        atlas_pilot_lookahead=False,
+        atlas_coexec_overlap=False,
+        atlas_kv_quant="turbo4",
+        atlas_cuda_graph=True,
+        atlas_adaptive_draft=False,
+    )
+    ser = serialize_to_cli_args(cfg, platform="linux")
+    for flag in (
+        "--atlas-usage-path",
+        "--atlas-export-json",
+        "--atlas-pilot-lookahead",
+        "--atlas-coexec-overlap",
+        "--atlas-kv-quant",
+        "--atlas-cuda-graph",
+        "--atlas-adaptive-draft",
+    ):
+        assert flag in ser["args"]
+    parsed = create_parser().parse_args(
+        [
+            "--atlas-usage-path", "data/atlas_usage/test.atlas_usage",
+            "--atlas-export-json", "data/atlas_usage/experts_atlas.json",
+            "--atlas-pilot-lookahead", "0",
+            "--atlas-coexec-overlap", "0",
+            "--atlas-kv-quant", "turbo4",
+            "--atlas-cuda-graph", "1",
+            "--atlas-adaptive-draft", "0",
+        ]
+    )
+    assert parsed.atlas_usage_path == "data/atlas_usage/test.atlas_usage"
+    assert parsed.atlas_export_json == "data/atlas_usage/experts_atlas.json"
+    assert parsed.atlas_pilot_lookahead is False
+    assert parsed.atlas_coexec_overlap is False
+    assert parsed.atlas_kv_quant == "turbo4"
+    assert parsed.atlas_cuda_graph is True
+    assert parsed.atlas_adaptive_draft is False
 
     # Instantiate backend with all engine-bound flags populated to verify every emitted CLI flag
     backend = AtlasSubprocessBackend(
@@ -68,10 +123,32 @@ def test_ssot_60_flags_model_to_cli_and_cpp_parser() -> None:
         atlas_coldcap=True,
         atlas_relax_alpha=0.3,
         atlas_entropy_k1=True,
+        atlas_usage_path="data/atlas_usage/test.atlas_usage",
+        atlas_export_json="data/atlas_usage/experts_atlas.json",
+        atlas_pilot_lookahead=True,
+        atlas_coexec_overlap=True,
+        atlas_kv_quant="turbo4",
+        atlas_cuda_graph=True,
+        atlas_adaptive_draft=True,
     )
+    ser_backend = AtlasSubprocessBackend(**ser["backend_kwargs"])
+    snap_cfg = settings_from_backend(ser_backend)
+    assert snap_cfg.atlas_kv_quant == "turbo4"
+    assert snap_cfg.atlas_cuda_graph is True
+    assert snap_cfg.atlas_usage_path == "data/atlas_usage/test.atlas_usage"
+
     cmd = backend._build_cmd()
     assert "--atlas-parallel" in cmd
     assert cmd[cmd.index("--atlas-parallel") + 1] == "2"
+    assert cmd[cmd.index("--atlas-kv-quant") + 1] == "turbo4"
+    assert cmd[cmd.index("-ctk") + 1] == "q4_0"
+    assert cmd[cmd.index("-ctv") + 1] == "q4_0"
+    assert cmd[cmd.index("--atlas-usage-path") + 1] == "data/atlas_usage/test.atlas_usage"
+    assert cmd[cmd.index("--atlas-export-json") + 1] == "data/atlas_usage/experts_atlas.json"
+    assert cmd[cmd.index("--atlas-pilot-lookahead") + 1] == "1"
+    assert cmd[cmd.index("--atlas-coexec-overlap") + 1] == "1"
+    assert cmd[cmd.index("--atlas-cuda-graph") + 1] == "1"
+    assert cmd[cmd.index("--atlas-adaptive-draft") + 1] == "1"
 
     # Extract every --flag emitted by _build_cmd() and verify atlas-engine.cpp or common/arg.cpp parses it
     cpp_src = (ROOT / "src" / "atlas" / "atlas-engine.cpp").read_text(encoding="utf-8", errors="ignore")

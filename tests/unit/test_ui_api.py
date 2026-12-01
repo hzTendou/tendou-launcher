@@ -44,7 +44,7 @@ def test_engine_settings_model_covers_all_cli_flags_and_serializers():
     assert linux_ser["backend_kwargs"]["gpu_layers"] == 6
 
     schema = get_settings_schema(ram_total_gb=14.9, vram_total_mb=8151.0)
-    assert schema["total_flags"] >= 56
+    assert schema["total_flags"] >= 67
     assert len(schema["groups"]) == 7
     mtp_field = next(f for f in schema["fields"] if f["key"] == "mtp")
     assert mtp_field["safety_warning"] is not None
@@ -142,14 +142,15 @@ def test_ui_api_endpoints_end_to_end(tmp_path):
         assert r_state.status_code == 200
         st = r_state.json()
         assert st["status"] == "ready"
-        assert st["version"] == "0.17.1-stable"
+        expected_version = (Path(__file__).resolve().parents[2] / "VERSION.txt").read_text(encoding="utf-8").strip()
+        assert st["version"] == expected_version
         assert st["os"] in ("linux", "windows")
         assert "telemetry" in st
 
         # 2. /api/ui/config/schema & /presets
         r_schema = client.get("/api/ui/config/schema")
         assert r_schema.status_code == 200
-        assert r_schema.json()["total_flags"] >= 56
+        assert r_schema.json()["total_flags"] >= 67
 
         r_presets = client.get("/api/ui/config/presets")
         assert r_presets.status_code == 200
@@ -914,6 +915,219 @@ def test_stop_engine_cancels_active_requests_and_clears_backend(tmp_path):
         assert backend.cancelled_all is True
         assert backend.stopped is True
         assert app.state.backend is None
+
+
+def test_expert_atlas_endpoint_offline_file_and_ipc_plus_v18_telemetry(tmp_path):
+    import json
+    from fastapi.testclient import TestClient
+    from src.atlas.server import create_app
+    from src.atlas.ui_config import ProfileStore
+
+    # 1. TelemetryHub exposes v0.18.0 metrics and resets cleanly
+    hub = TelemetryHub()
+    hub.on_request_start("r1", prompt_tokens=10)
+    hub.on_request_done(
+        prompt_tokens=10,
+        completion_tokens=20,
+        atlas_warm_hydrated=48,
+        pilot_hit_rate=0.8125,
+        pilot_dedup_waits=3,
+        coexec_overlap_pct=64.5,
+        coexec_gpu_misses=12,
+        kv_quant_mode="turbo4",
+        cuda_graph_active=True,
+        request_id="r1",
+    )
+    snap = hub.snapshot(engine_status="ready", record_history=False)
+    assert snap["atlas_warm_hydrated"] == 48
+    assert snap["pilot_hit_rate"] == 0.8125
+    assert snap["pilot_dedup_waits"] == 3
+    assert snap["coexec_overlap_pct"] == 64.5
+    assert snap["coexec_gpu_misses"] == 12
+    assert snap["kv_quant_mode"] == "turbo4"
+    assert snap["cuda_graph_active"] is True
+    assert snap["atlas"]["pilot_hit_rate"] == 0.8125
+
+    # 2. Offline when engine is stopped and no export file exists
+    app = create_app(backend=None, host="127.0.0.1", port=18133)
+    app.state.studio.profile_store = ProfileStore(tmp_path / "p.json")
+    app.state.backend = None
+    with TestClient(app) as client:
+        r_off = client.get("/api/ui/expert-atlas")
+        assert r_off.status_code == 200
+        d_off = r_off.json()
+        assert d_off["status"] == "offline"
+        assert d_off["engine_online"] is False
+        assert d_off["layers"] == []
+        assert d_off["summary"]["specialist_count"] == 0
+
+        # 3. Exported JSON fallback when engine is stopped
+        export_file = tmp_path / "experts_atlas.json"
+        export_file.write_text(
+            json.dumps({
+                "version": 1,
+                "model_fingerprint": 12345,
+                "model_fingerprint_hex": "0x0000000000003039",
+                "n_layers": 2,
+                "n_experts": 256,
+                "total_tokens": 1024,
+                "epoch": 4,
+                "domains": ["prose", "code", "tool_json", "reasoning"],
+                "layers": [
+                    {
+                        "layer": 0,
+                        "concentration_score": 0.42,
+                        "total_activations": 500,
+                        "active_experts": 12,
+                        "specialist_count": 7,
+                        "generalist_count": 5,
+                        "top_experts": [],
+                    },
+                    {
+                        "layer": 1,
+                        "concentration_score": 0.68,
+                        "total_activations": 900,
+                        "active_experts": 10,
+                        "specialist_count": 8,
+                        "generalist_count": 2,
+                        "top_experts": [],
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
+        app.state.studio.running_settings.atlas_export_json = str(export_file)
+        r_file = client.get("/api/ui/expert-atlas")
+        assert r_file.status_code == 200
+        d_file = r_file.json()
+        assert d_file["source"] == "file"
+        assert d_file["total_tokens"] == 1024
+        assert d_file["summary"]["specialist_count"] == 15
+        assert d_file["summary"]["generalist_count"] == 7
+        assert d_file["summary"]["top_layer"] == 1
+
+        # 4. Live IPC query when engine backend is healthy
+        class _AtlasIpcBackend:
+            model_id = "qwen3.6-35b"
+            mtp = "off"
+            telemetry_hub = None
+            prefix_fork_counts = {"root_anchor": 0, "turn_boundary": 0, "exact": 0, "cold": 0}
+
+            async def stop(self):
+                return None
+
+            def is_healthy(self):
+                return True
+
+            async def query_expert_atlas(self):
+                return {
+                    "event": "expert_atlas",
+                    "version": 1,
+                    "model_fingerprint": 999,
+                    "model_fingerprint_hex": "0x00000000000003e7",
+                    "n_layers": 1,
+                    "n_experts": 256,
+                    "total_tokens": 2048,
+                    "epoch": 8,
+                    "layers": [
+                        {
+                            "layer": 3,
+                            "concentration_score": 0.77,
+                            "total_activations": 1500,
+                            "active_experts": 8,
+                            "specialist_count": 6,
+                            "generalist_count": 2,
+                            "top_experts": [],
+                        }
+                    ],
+                    "pilot_stats": {"hit_rate": 0.91, "dedup_waits": 5},
+                    "coexec_stats": {"overlap_pct": 72.5, "gpu_misses": 9},
+                    "atlas_warm_hydrated": 64,
+                    "kv_quant_mode": "turbo4",
+                    "cuda_graph_active": True,
+                }
+
+        app.state.backend = _AtlasIpcBackend()
+        app.state.studio.engine_status = "ready"
+        r_ipc = client.get("/api/ui/expert-atlas")
+        assert r_ipc.status_code == 200
+        d_ipc = r_ipc.json()
+        assert d_ipc["source"] == "ipc"
+        assert d_ipc["engine_online"] is True
+        assert d_ipc["summary"]["top_layer"] == 3
+        assert d_ipc["pilot_stats"]["hit_rate"] == 0.91
+        assert d_ipc["coexec_stats"]["overlap_pct"] == 72.5
+        assert d_ipc["telemetry"]["kv_quant_mode"] == "turbo4"
+        assert d_ipc["telemetry"]["cuda_graph_active"] is True
+
+
+def test_cross_os_profile_path_normalization(tmp_path):
+    import json
+    from src.atlas.ui_config import normalize_cross_os_paths
+
+    fake_repo = tmp_path / "tendou-launcher"
+    (fake_repo / "releases" / "tendou-v0.18.0-stable" / "bin").mkdir(parents=True)
+    linux_exe = fake_repo / "releases" / "tendou-v0.18.0-stable" / "bin" / "tendou-engine"
+    linux_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    win_exe = fake_repo / "releases" / "tendou-v0.18.0-stable" / "bin" / "tendou-engine.exe"
+    win_exe.write_text("MZ", encoding="utf-8")
+    (fake_repo / "models" / "test").mkdir(parents=True)
+    gguf = fake_repo / "models" / "test" / "model.gguf"
+    gguf.write_text("GGUF", encoding="utf-8")
+
+    # Windows profile loaded on Linux
+    win_raw = {
+        "exe_path": r"F:\WebProjects\tendou-launcher\releases\tendou-v0.18.0-stable\bin\tendou-engine.exe",
+        "model_path": r"F:\WebProjects\tendou-launcher\models\test\model.gguf",
+    }
+    linux_exe.chmod(0o755)
+    # Remove win_exe when testing .exe stripping fallback
+    win_exe.unlink()
+    norm_linux = normalize_cross_os_paths(win_raw, repo_root=fake_repo, platform_is_nt=False)
+    assert norm_linux["exe_path"] == str(linux_exe)
+    assert norm_linux["model_path"] == str(gguf)
+
+    # Non-existent exe falls back cleanly to None
+    missing_raw = {"exe_path": r"D:\Missing\tendou-engine.exe"}
+    assert normalize_cross_os_paths(missing_raw, repo_root=fake_repo, platform_is_nt=False)["exe_path"] is None
+
+    # Linux profile loaded on Windows
+    win_exe.write_text("MZ", encoding="utf-8")
+    lin_raw = {
+        "exe_path": "/mnt/Ortak/WebProjects/tendou-launcher/releases/tendou-v0.18.0-stable/bin/tendou-engine",
+        "model_path": "/mnt/Ortak/WebProjects/tendou-launcher/models/test/model.gguf",
+    }
+    norm_win = normalize_cross_os_paths(lin_raw, repo_root=fake_repo, platform_is_nt=True)
+    assert norm_win["exe_path"] == str(win_exe)
+    assert norm_win["model_path"] == str(gguf)
+
+    # ProfileStore.load() normalizes automatically
+    pstore = ProfileStore(tmp_path / "studio_profile.json")
+    pstore.profile_path.write_text(
+        json.dumps({"model_path": r"F:\WebProjects\tendou-launcher\models\test\model.gguf"}),
+        encoding="utf-8",
+    )
+    loaded = pstore.load()
+    assert "tendou-launcher/models/test/model.gguf" in (loaded.model_path or "").replace("\\", "/")
+
+
+def test_restart_invalid_model_path_preserves_healthy_backend(tmp_path):
+    app = create_app(backend=MockAtlasBackend(model_id="healthy-mock"), host="127.0.0.1", port=8099)
+    app.state.studio.profile_store = ProfileStore(tmp_path / "p.json")
+    with TestClient(app) as client:
+        # Force mock=False with missing model_path so path validation triggers HTTP 400 BEFORE stopping backend
+        bad_path = str(tmp_path / "does_not_exist.gguf")
+        res = client.post(
+            "/api/ui/engine/restart",
+            json={"settings": {"mock": False, "model_path": bad_path}, "save_profile": False},
+        )
+        assert res.status_code == 400
+        body = res.json()
+        err_msg = body.get("detail") or (body.get("error") or {}).get("message", "")
+        assert "not found" in str(err_msg).lower()
+        assert app.state.backend is not None
+        assert app.state.backend.is_healthy() is True
+
 
 
 
