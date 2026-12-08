@@ -442,3 +442,72 @@ def test_v18_autotune_atlas_usage_path_and_turbo4_kv(tmp_path):
     assert plan_128k.atlas_kv_quant == "turbo4"
 
 
+def test_server_v18_turbo4_auto_plan_wiring_and_122b_preset(tmp_path, monkeypatch):
+    from src.atlas import autotune as _autotune
+    from src.atlas import server as _server
+    from src.atlas.autotune import HardwareProfile, ModelTopology
+    from src.atlas.server import AtlasSubprocessBackend, resolve_model_preset
+
+    hw_8gb = HardwareProfile(
+        has_gpu=True,
+        gpu_name="NVIDIA GeForce RTX 5060 Laptop GPU",
+        vram_total_mb=8151.0,
+        vram_free_mb=7000.0,
+        cpu_cores_physical=8,
+        cpu_cores_logical=16,
+        has_avx512_vnni=True,
+        has_avx512_vbmi=True,
+        has_avx2=True,
+        ram_total_gb=16.0,
+        ram_avail_gb=10.0,
+        is_windows=False,
+        directstorage_supported=False,
+    )
+    model_35b_gguf = tmp_path / "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"
+    model_35b_gguf.touch()
+    topo_35b = ModelTopology(
+        model_path=str(model_35b_gguf),
+        model_name="Qwen3.6-35B-A3B-UD-IQ4_XS",
+        architecture="qwen2moe",
+        block_count=40,
+        expert_count=256,
+        expert_used_count=8,
+        intermediate_size=512,
+        file_size_gb=16.51,
+        quant_type="IQ4_XS",
+        expert_slice_bytes=1458176,
+        is_moe=True,
+    )
+    monkeypatch.setattr(_autotune, "probe_hardware", lambda: hw_8gb)
+    monkeypatch.setattr(_server, "probe_hardware", lambda: hw_8gb)
+    monkeypatch.setattr(_autotune, "inspect_model_topology", lambda _p: topo_35b)
+    monkeypatch.setattr(_server, "inspect_model_topology", lambda _p: topo_35b)
+
+    # At 131K on 8 GB GPU with atlas_kv_quant="auto", _build_cmd() resolves turbo4 and avoids f8_e4m3
+    sub = AtlasSubprocessBackend(
+        exe_path="/bin/true",
+        model_path=str(model_35b_gguf),
+        ctx_size=131072,
+        gpu=True,
+        atlas_kv_quant="auto",
+    )
+    cmd = sub._build_cmd()
+    assert cmd[cmd.index("--atlas-kv-quant") + 1] == "turbo4"
+    assert cmd[cmd.index("-ctk") + 1] == "q4_0"
+    assert cmd[cmd.index("-ctv") + 1] == "q4_0"
+    assert "f8_e4m3" not in cmd
+
+    # resolve_model_preset("122b") scans HF hub cache for 122B GGUF
+    hub_dir = tmp_path / "hf_hub" / "models--unsloth--Qwen3.5-122B-A10B-GGUF" / "snapshots" / "snap1"
+    hub_dir.mkdir(parents=True)
+    gguf_122 = hub_dir / "Qwen3.5-122B-A10B-Q4_K_M-00001-of-00002.gguf"
+    gguf_122.touch()
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hf_hub"))
+    monkeypatch.delenv("HF_HOME", raising=False)
+    res_122 = resolve_model_preset("122b")
+    assert res_122 is not None
+    assert Path(res_122[0]) == gguf_122
+    assert res_122[1] == "qwen3.5-122b"
+
+
+

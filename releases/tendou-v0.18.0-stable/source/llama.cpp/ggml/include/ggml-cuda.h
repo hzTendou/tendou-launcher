@@ -67,6 +67,10 @@ GGML_BACKEND_API bool ggml_backend_cuda_atlas_moe_stage_miss_async(
     const void * down_ptr, size_t down_bytes);
 GGML_BACKEND_API void ggml_backend_cuda_atlas_moe_clear_scratch_layer(int layer);
 
+// Stage A Track A1: CUDA Graph pre/post launch sync & dynamic step parameter update hooks
+GGML_BACKEND_API void ggml_backend_cuda_atlas_graph_pre_launch(void * cuda_stream, int n_tokens);
+GGML_BACKEND_API void ggml_backend_cuda_atlas_graph_post_launch(void * cuda_stream);
+
 // Phase 18: FlashAttention kernel-selection inspection helper
 GGML_BACKEND_API bool ggml_backend_cuda_fattn_uses_vec_for_shape(
     int device, int head_dim, int n_kv, int gqa_ratio, int n_q,

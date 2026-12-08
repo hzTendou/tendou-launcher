@@ -36,21 +36,26 @@ MAX_OUTPUT_TOKENS = int(os.environ.get("TENDOU_MAX_OUTPUT_TOKENS", 65536))  # Co
 TENDOU_AUX_FASTLANE = os.environ.get("TENDOU_AUX_FASTLANE", "1") == "1"
 
 
-def _resolve_version() -> str:
-    if os.environ.get("TENDOU_VERSION"):
-        return os.environ["TENDOU_VERSION"].strip()
-    version_file = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-        "VERSION.txt",
-    )
+def _read_repo_version_tag(base_dir: str) -> str:
+    version_file = os.path.join(base_dir, "VERSION.txt")
     try:
         with open(version_file, "r", encoding="utf-8") as f:
             val = f.read().strip()
             if val:
-                return val
+                return val[1:] if val.startswith("v") else val
     except OSError:
         pass
-    return "0.18.0-stable"
+    return ""
+
+
+def _resolve_version() -> str:
+    if os.environ.get("TENDOU_VERSION"):
+        return os.environ["TENDOU_VERSION"].strip()
+    base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    ver = _read_repo_version_tag(base_dir)
+    if ver:
+        return ver
+    return "0.19.0-stable"
 
 
 def _resolve_repo_rel_path(path_str: Optional[str]) -> Optional[str]:
@@ -148,36 +153,40 @@ def parse_ctx_size(val: Any) -> int:
 DEFAULT_CTX_SIZE = parse_ctx_size(os.environ.get("TENDOU_CTX_SIZE", 65536))
 
 
+def _collect_hf_hub_bases(repo_root: str) -> List[str]:
+    user_home = os.path.expanduser("~")
+    hub_bases: List[str] = []
+    hf_hub_cache = os.environ.get("HF_HUB_CACHE")
+    if hf_hub_cache:
+        hub_bases.append(hf_hub_cache)
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        hub_bases.append(os.path.join(hf_home, "hub"))
+        hub_bases.append(hf_home)
+    if os.name == "nt":
+        drive, _ = os.path.splitdrive(repo_root)
+        if drive:
+            hub_bases.append(os.path.join(drive + os.sep, "huggingface", "hub"))
+    else:
+        hub_bases.append("/mnt/Ortak/huggingface/hub")
+    hub_bases.append(os.path.join(user_home, ".cache", "huggingface", "hub"))
+
+    seen_bases: set[str] = set()
+    unique_bases: List[str] = []
+    for hb in hub_bases:
+        norm = os.path.normcase(os.path.abspath(hb))
+        if norm not in seen_bases:
+            seen_bases.add(norm)
+            unique_bases.append(hb)
+    return unique_bases
+
+
 def resolve_model_preset(model_key: str) -> Optional[tuple[str, str]]:
-    """Resolves short model presets ('35b', '36b', '38b') to (model_path, model_id)."""
+    """Resolves short model presets ('35b', '36b', '38b', '122b') to (model_path, model_id)."""
     k = model_key.lower().strip()
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if k in ("35b", "36b", "qwen3.6-35b", "qwen3.6", "35", "36"):
-        user_home = os.path.expanduser("~")
-        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        hub_bases: List[str] = []
-        hf_hub_cache = os.environ.get("HF_HUB_CACHE")
-        if hf_hub_cache:
-            hub_bases.append(hf_hub_cache)
-        hf_home = os.environ.get("HF_HOME")
-        if hf_home:
-            hub_bases.append(os.path.join(hf_home, "hub"))
-            hub_bases.append(hf_home)
-        if os.name == "nt":
-            drive, _ = os.path.splitdrive(repo_root)
-            if drive:
-                hub_bases.append(os.path.join(drive + os.sep, "huggingface", "hub"))
-        else:
-            hub_bases.append("/mnt/Ortak/huggingface/hub")
-        hub_bases.append(os.path.join(user_home, ".cache", "huggingface", "hub"))
-
-        seen_bases: set[str] = set()
-        unique_bases: List[str] = []
-        for hb in hub_bases:
-            norm = os.path.normcase(os.path.abspath(hb))
-            if norm not in seen_bases:
-                seen_bases.add(norm)
-                unique_bases.append(hb)
-
+        unique_bases = _collect_hf_hub_bases(repo_root)
         candidates: List[str] = []
         model_repos = (
             ("models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF", ("5bc3e238d916f48a861bac2f8a1990a0e9b7e98d",)),
@@ -210,6 +219,26 @@ def resolve_model_preset(model_key: str) -> Optional[tuple[str, str]]:
     elif k in ("38b", "qwen3.8", "qwen3.8-flash-next", "38", "197b"):
         if os.path.exists(_NEW_IQ3_MODEL):
             return _NEW_IQ3_MODEL, "qwen3.8-flash-next"
+    elif k in ("122b", "122", "qwen3.5", "qwen3.5-122b", "qwen3.5-122b-a10b"):
+        search_roots = [os.path.join(repo_root, "models")] + _collect_hf_hub_bases(repo_root)
+        candidates_122b: List[str] = []
+        for base in search_roots:
+            if not os.path.isdir(base):
+                continue
+            for dirpath, _dirnames, filenames in os.walk(base, followlinks=False):
+                for fname in sorted(filenames):
+                    low = fname.lower()
+                    if not low.endswith(".gguf"):
+                        continue
+                    full = os.path.join(dirpath, fname)
+                    if "122b" in full.lower():
+                        if "-00001-of-" in low or "-of-" not in low:
+                            candidates_122b.insert(0, full)
+                        else:
+                            candidates_122b.append(full)
+        for c in candidates_122b:
+            if os.path.exists(c):
+                return c, "qwen3.5-122b"
     return None
 
 
@@ -217,8 +246,16 @@ def _resolve_default_engine_path() -> str:
     if os.environ.get("TENDOU_ENGINE_PATH"):
         return os.environ["TENDOU_ENGINE_PATH"]
     base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    ver_tag = _read_repo_version_tag(base_dir)
+    default_ver = ver_tag or "0.19.0-stable"
     if os.name != "nt":
-        linux_candidates = [
+        linux_candidates = []
+        if ver_tag:
+            linux_candidates.append(
+                os.path.join(base_dir, "releases", f"tendou-v{ver_tag}", "bin", "tendou-engine")
+            )
+        linux_candidates.extend([
+            os.path.join(base_dir, "releases", "tendou-v0.19.0-stable", "bin", "tendou-engine"),
             os.path.join(base_dir, "releases", "tendou-v0.18.0-stable", "bin", "tendou-engine"),
             os.path.join(base_dir, "releases", "tendou-v0.17.1-stable", "bin", "tendou-engine"),
             os.path.join(base_dir, "releases", "tendou-v0.17.0-stable", "bin", "tendou-engine"),
@@ -232,13 +269,19 @@ def _resolve_default_engine_path() -> str:
             os.path.join(base_dir, "llama.cpp", "build-linux", "bin", "llama-atlas-engine"),
             os.path.join(base_dir, "llama.cpp", "build", "bin", "Release", "tendou-engine"),
             os.path.join(base_dir, "llama.cpp", "build", "bin", "Release", "llama-atlas-engine"),
-        ]
-        for c in linux_candidates:
+        ])
+        for c in dict.fromkeys(linux_candidates):
             if os.path.exists(c):
                 return c
-        return os.path.join(base_dir, "releases", "tendou-v0.18.0-stable", "bin", "tendou-engine")
+        return os.path.join(base_dir, "releases", f"tendou-v{default_ver}", "bin", "tendou-engine")
 
-    candidates = [
+    candidates = []
+    if ver_tag:
+        candidates.append(
+            os.path.join(base_dir, "releases", f"tendou-v{ver_tag}", "bin", "tendou-engine.exe")
+        )
+    candidates.extend([
+        os.path.join(base_dir, "releases", "tendou-v0.19.0-stable", "bin", "tendou-engine.exe"),
         os.path.join(base_dir, "releases", "tendou-v0.18.0-stable", "bin", "tendou-engine.exe"),
         os.path.join(base_dir, "releases", "tendou-v0.17.1-stable", "bin", "tendou-engine.exe"),
         os.path.join(base_dir, "releases", "tendou-v0.17.0-stable", "bin", "tendou-engine.exe"),
@@ -253,11 +296,11 @@ def _resolve_default_engine_path() -> str:
         os.path.join(base_dir, "releases", "tendou-v0.13.0-stable", "bin", "tendou-engine.exe"),
         os.path.join(base_dir, "releases", "tendou-v0.11.0-stable", "bin", "tendou-engine.exe"),
         os.path.join(base_dir, "releases", "tendou-v0.9.0-stable", "bin", "tendou-engine.exe"),
-    ]
-    for c in candidates:
+    ])
+    for c in dict.fromkeys(candidates):
         if os.path.exists(c):
             return c
-    return os.path.join(base_dir, "releases", "tendou-v0.18.0-stable", "bin", "tendou-engine.exe")
+    return os.path.join(base_dir, "releases", f"tendou-v{default_ver}", "bin", "tendou-engine.exe")
 
 DEFAULT_EXE_PATH = _resolve_default_engine_path()
 DEFAULT_MTP_PATH = os.environ.get("TENDOU_MTP_PATH") or os.environ.get("ATLAS_MTP_PATH") or (
@@ -867,6 +910,7 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         ]
         if not any(arg in ("--atlas-parallel", "--parallel") for arg in self.extra_args):
             cmd.extend(["--atlas-parallel", str(self.n_parallel)])
+        eff_kv_quant = self.atlas_kv_quant
         if self.gpu:
             has_gpu_layers = any(arg in ("-ngl", "--n-gpu-layers", "--atlas-gpu-layers") for arg in self.extra_args)
             if (
@@ -885,9 +929,13 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                         explicit_cache_type_k=self.cache_type_k,
                         explicit_cache_type_v=self.cache_type_v,
                         explicit_fp8_kv=self.fp8_kv,
+                        explicit_kv_quant=self.atlas_kv_quant,
+                        explicit_usage_path=self.atlas_usage_path,
                     )
                     if self._explicit_boost_level is None:
                         self.boost_level = int(_auto_plan.boost_level)
+                    if self.atlas_kv_quant == "auto" and getattr(_auto_plan, "atlas_kv_quant", "auto") == "turbo4":
+                        eff_kv_quant = "turbo4"
                 except Exception:
                     _auto_plan = None
             else:
@@ -946,13 +994,13 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                 use_fp8_kv = (env_fp8 == "1")
             else:
                 use_fp8_kv = None
-            if self.atlas_kv_quant == "f16":
+            if eff_kv_quant == "f16":
                 default_k = "f16"
                 default_v = "f16"
-            elif self.atlas_kv_quant == "fp8":
+            elif eff_kv_quant == "fp8":
                 default_k = "f8_e4m3"
                 default_v = "f8_e4m3"
-            elif self.atlas_kv_quant in ("turbo4", "turbo3"):
+            elif eff_kv_quant in ("turbo4", "turbo3"):
                 default_k = "q4_0"
                 default_v = "q4_0"
             elif use_fp8_kv is True:
@@ -1091,7 +1139,7 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         if not any(arg == "--atlas-coexec-overlap" for arg in self.extra_args):
             cmd.extend(["--atlas-coexec-overlap", "1" if self.atlas_coexec_overlap else "0"])
         if not any(arg == "--atlas-kv-quant" for arg in self.extra_args):
-            cmd.extend(["--atlas-kv-quant", self.atlas_kv_quant])
+            cmd.extend(["--atlas-kv-quant", eff_kv_quant])
         if not any(arg == "--atlas-cuda-graph" for arg in self.extra_args):
             cmd.extend(["--atlas-cuda-graph", "1" if self.atlas_cuda_graph else "0"])
         if not any(arg == "--atlas-adaptive-draft" for arg in self.extra_args):
@@ -1180,9 +1228,13 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         env["OMP_PLACES"] = os.environ.get("OMP_PLACES", "cores")
         if os.name != "nt":
             repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            ver_tag = _read_repo_version_tag(repo_root)
             exe_dir = os.path.dirname(os.path.abspath(self.exe_path)) if self.exe_path else ""
-            ld_candidates = [
-                exe_dir,
+            ld_candidates = [exe_dir]
+            if ver_tag:
+                ld_candidates.append(os.path.join(repo_root, "releases", f"tendou-v{ver_tag}", "bin"))
+            ld_candidates.extend([
+                os.path.join(repo_root, "releases", "tendou-v0.19.0-stable", "bin"),
                 os.path.join(repo_root, "releases", "tendou-v0.18.0-stable", "bin"),
                 os.path.join(repo_root, "releases", "tendou-v0.17.1-stable", "bin"),
                 os.path.join(repo_root, "releases", "tendou-v0.17.0-stable", "bin"),
@@ -1195,7 +1247,7 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                 os.path.join(repo_root, "llama.cpp", "build-linux", "bin"),
                 "/usr/local/cuda-13.2/lib64",
                 "/usr/local/cuda/lib64",
-            ]
+            ])
             ld_paths = list(dict.fromkeys(p for p in ld_candidates if p and os.path.isdir(p)))
             curr_ld = env.get("LD_LIBRARY_PATH", "")
             if ld_paths:
@@ -1225,8 +1277,13 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         else:
             env["ATLAS_PREFILL_TOP_K"] = "4"
         repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        ver_tag = _read_repo_version_tag(repo_root)
         cuda_path_env = os.environ.get("CUDA_PATH")
-        cuda_bin_candidates = [
+        cuda_bin_candidates = []
+        if ver_tag:
+            cuda_bin_candidates.append(os.path.join(repo_root, "releases", f"tendou-v{ver_tag}", "bin"))
+        cuda_bin_candidates.extend([
+            os.path.join(repo_root, "releases", "tendou-v0.19.0-stable", "bin"),
             os.path.join(repo_root, "releases", "tendou-v0.18.0-stable", "bin"),
             os.path.join(repo_root, "releases", "tendou-v0.17.1-stable", "bin"),
             os.path.join(repo_root, "releases", "tendou-v0.17.0-stable", "bin"),
@@ -1239,8 +1296,27 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
             os.path.join(repo_root, ".venv", "Lib", "site-packages", "nvidia", "cu13", "bin", "x86_64"),
             r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2\bin",
             r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin",
-        ]
+        ])
+        cuda_bin_candidates = list(dict.fromkeys(cuda_bin_candidates))
         exe_dir = os.path.dirname(self.exe_path) if self.exe_path else os.path.dirname(DEFAULT_EXE_PATH)
+        if os.name != "nt" and exe_dir and os.path.isdir(exe_dir):
+            # Heal Windows/NTFS IntxLNK stubs on /mnt/Ortak ntfs3 mounts before dlopen
+            try:
+                for _fn in os.listdir(exe_dir):
+                    if ".so" not in _fn:
+                        continue
+                    _fp = os.path.join(exe_dir, _fn)
+                    if os.path.islink(_fp) or not os.path.isfile(_fp) or os.path.getsize(_fp) >= 256:
+                        continue
+                    with open(_fp, "rb") as _fh:
+                        _raw = _fh.read(256)
+                    if _raw.startswith(b"IntxLNK\x01"):
+                        _tgt = _raw[8:].decode("utf-16-le", errors="ignore").rstrip("\x00")
+                        if _tgt:
+                            os.unlink(_fp)
+                            os.symlink(_tgt, _fp)
+            except OSError:
+                pass
         spawn_kwargs: Dict[str, Any] = {}
         if os.name == "nt":
             import subprocess as _sp
@@ -6378,13 +6454,38 @@ def main(argv=None):
     # On an 8GB GPU, remaining free VRAM is ~1.5 GB. 256k context requires 3.54 GB KV cache (causing CUDA OOM).
     # Therefore, clamp context size to 65536 (64k) on Qwen3.8 in GPU mode, while Qwen3.6-35B supports up to 256k.
     is_qwen38 = any(k in (args.model or args.model_path or "").lower() for k in ("38b", "qwen3.8", "qwen38", "qwen4exp"))
-    if args.gpu and is_qwen38 and args.ctx_size > 65536:
-        logger.warning(
-            f"Context size {args.ctx_size} exceeds 8GB VRAM capacity for Qwen3.8 (which holds 6.19 GB static weights in VRAM). "
-            f"Clamping context size to 65536 (64k, ~900MB KV cache) to prevent cudaMalloc OOM. "
-            f"Use --model 35b if you need up to 256k context."
-        )
-        args.ctx_size = 65536
+    if args.gpu and is_qwen38:
+        max_38b_ctx = 65536
+        if getattr(args, "atlas_kv_quant", "auto") == "turbo4":
+            max_38b_ctx = 131072
+        elif (
+            getattr(args, "atlas_kv_quant", "auto") == "auto"
+            and compute_auto_plan is not None
+            and probe_hardware is not None
+            and inspect_model_topology is not None
+            and args.model_path
+            and os.path.isfile(args.model_path)
+        ):
+            try:
+                _plan_38b = compute_auto_plan(
+                    probe_hardware(),
+                    inspect_model_topology(args.model_path),
+                    ctx_size=args.ctx_size,
+                    explicit_cache_type_k=args.cache_type_k,
+                    explicit_cache_type_v=args.cache_type_v,
+                    explicit_fp8_kv=args.fp8_kv,
+                    explicit_kv_quant=args.atlas_kv_quant,
+                )
+                if getattr(_plan_38b, "atlas_kv_quant", "auto") == "turbo4":
+                    max_38b_ctx = 131072
+            except Exception:
+                pass
+        if args.ctx_size > max_38b_ctx:
+            logger.warning(
+                f"Context size {args.ctx_size} exceeds 8GB VRAM capacity for Qwen3.8 (limit={max_38b_ctx}, kv_quant={getattr(args, 'atlas_kv_quant', 'auto')}). "
+                f"Clamping context size to {max_38b_ctx} to prevent cudaMalloc OOM."
+            )
+            args.ctx_size = max_38b_ctx
 
     if args.aggressive_prefetch:
         args.odmoe_lead = 4

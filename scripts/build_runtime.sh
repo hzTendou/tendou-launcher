@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-TENDOU_VERSION="0.18.0-stable"
+TENDOU_VERSION="0.19.0-stable"
 if [ -f VERSION.txt ]; then
     TENDOU_VERSION="$(tr -d '\r\n' < VERSION.txt)"
 fi
@@ -151,4 +151,18 @@ if [ -f llama.cpp/build-linux/bin/llama-server ]; then
 fi
 cp -af llama.cpp/build-linux/bin/lib*.so* llama.cpp/build/bin/Release/
 cp -af llama.cpp/build-linux/bin/lib*.so* "${REL_DIR}/bin/"
+python3 - "${REL_DIR}/bin" llama.cpp/build-linux/bin llama.cpp/build/bin/Release << 'PY'
+import os, sys
+for d in sys.argv[1:]:
+    if not os.path.isdir(d): continue
+    for fn in os.listdir(d):
+        p = os.path.join(d, fn)
+        if not os.path.islink(p) and os.path.isfile(p) and os.path.getsize(p) < 256:
+            raw = open(p, "rb").read()
+            if raw.startswith(b"IntxLNK\x01"):
+                tgt = raw[8:].decode("utf-16-le", errors="ignore").rstrip("\x00")
+                if tgt:
+                    os.unlink(p)
+                    os.symlink(tgt, p)
+PY
 echo "[BUILD_RUNTIME] Success: Linux tendou-engine v${TENDOU_VERSION}, llama-server, and shared libraries synced."

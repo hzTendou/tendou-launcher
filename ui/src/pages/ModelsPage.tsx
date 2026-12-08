@@ -52,7 +52,10 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ ctxSize = 65536, onModel
     setError(null);
     setNotice(null);
     try {
-      const mtpMode = m.autotune.mtp_mode || 'off';
+      const targetHint = `${m.name} ${m.path}`.toLowerCase();
+      const is35b = /qwen3\.?6|35b|36b/.test(targetHint);
+      const is122b = /122b|qwen3\.?5/.test(targetHint);
+      const mtpMode = is122b ? 'off' : (m.autotune.mtp_mode || 'off');
       await studioApi.restartEngine({
         model_path: m.path,
         settings: {
@@ -62,7 +65,13 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({ ctxSize = 65536, onModel
           boost_level: m.autotune.boost_level ?? 2,
           mtp: mtpMode,
           mtp_loc: mtpMode === 'vram' ? 'vram' : null,
-          mtp_draft_n: m.autotune.mtp_draft_n ?? (mtpMode === 'vram' ? 2 : 0),
+          mtp_draft_n: is122b ? 0 : (m.autotune.mtp_draft_n ?? (mtpMode === 'vram' ? 2 : 0)),
+          atlas_entropy_k1: false,
+          atlas_cuda_graph: false,
+          atlas_coexec_overlap: is35b,
+          atlas_car_ratio: 2.0,
+          atlas_relax_alpha: is35b || is122b || mtpMode === 'off' ? 0.0 : 0.15,
+          atlas_adaptive_draft: mtpMode !== 'off',
         },
         save_profile: true,
       });

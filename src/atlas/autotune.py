@@ -532,7 +532,11 @@ def derive_atlas_usage_path(
     base_dir: Optional[Path] = None,
     explicit_path: Optional[str] = None,
 ) -> str:
-    """Derives a deterministic .atlas_usage file path under data/atlas_usage/."""
+    """Derives an explicit .atlas_usage file path under data/atlas_usage/ (<safe_stem>.atlas_usage).
+
+    When --atlas-usage-path is left empty on the CLI, the native C++ engine
+    auto-derives `data/atlas_usage/<fp_hex>.atlas_usage` from the model fingerprint.
+    """
     if explicit_path is not None and str(explicit_path).strip():
         return str(explicit_path).strip()
     if not model_path:
@@ -955,15 +959,21 @@ def compute_auto_plan(
         else 0
     )
 
-    # Heuristic TPS projection grounded in verified v0.16.1/v0.16.2 RTX 5060 + Ryzen 7 260 runs
+    # Heuristic TPS projection grounded in verified v0.18.0 Kubuntu & Win11 RTX 5060 + Ryzen 7 260 runs
     if not hw.has_gpu:
         est_tps = 18.0 if is_35b_class else 5.5
     elif is_35b_class:
-        est_tps = round(82.0 + max(0, gpu_layers - 2) * 2.1, 1)
+        if hw.is_windows:
+            est_tps = round(49.0 + max(0, gpu_layers - 2) * 1.5, 1)
+        else:
+            est_tps = round(86.0 + max(0, gpu_layers - 2) * 1.0, 1)
     elif is_38b:
-        est_tps = 36.0 if gpu_layers >= 2 else 28.0
+        if hw.is_windows:
+            est_tps = 15.0 if gpu_layers >= 2 else 12.0
+        else:
+            est_tps = 17.5 if gpu_layers >= 2 else 14.0
     elif is_122b:
-        est_tps = 11.0
+        est_tps = 9.5 if hw.is_windows else 11.0
     else:
         est_tps = 45.0
 

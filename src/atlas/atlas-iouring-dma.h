@@ -10,6 +10,7 @@
 #include <mutex>
 #include <atomic>
 #include <memory>
+#include <functional>
 
 #if defined(_WIN32)
 #include <malloc.h>
@@ -1013,6 +1014,498 @@ private:
         }
 #endif
     }
+};
+
+// ===========================================================================
+// v0.19 .aexp v2: Native Linux io_uring + Fixed Bounce Pool + Contiguous-Run
+// Coalescing Backend for DirectExpertArena
+// ===========================================================================
+struct ArenaReadReq {
+    uint64_t  file_offset = 0;
+    uint8_t * dst         = nullptr;
+    size_t    len         = 0;
+    bool      ok          = false;
+};
+
+struct ArenaCoalescedRun {
+    uint64_t            file_offset = 0;
+    size_t              len         = 0;
+    std::vector<size_t> req_indices;
+};
+
+inline void build_arena_coalesced_runs(
+        const std::vector<ArenaReadReq> & reqs,
+        std::vector<ArenaCoalescedRun> & out_runs,
+        size_t max_gap_bytes = 64ULL * 1024ULL,
+        size_t max_run_bytes = 4ULL * 1024ULL * 1024ULL) {
+    out_runs.clear();
+    if (reqs.empty()) return;
+
+    std::vector<size_t> order;
+    order.reserve(reqs.size());
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        if (reqs[i].dst != nullptr && reqs[i].len > 0) {
+            order.push_back(i);
+        }
+    }
+    if (order.empty()) return;
+
+    if (order.size() > 1) {
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            if (reqs[a].file_offset != reqs[b].file_offset) {
+                return reqs[a].file_offset < reqs[b].file_offset;
+            }
+            return reqs[a].len < reqs[b].len;
+        });
+    }
+
+    out_runs.reserve(order.size());
+    for (size_t idx : order) {
+        const ArenaReadReq & r = reqs[idx];
+        if (!out_runs.empty()) {
+            ArenaCoalescedRun & cur = out_runs.back();
+            const uint64_t cur_end = cur.file_offset + uint64_t(cur.len);
+            const uint64_t r_end   = r.file_offset + uint64_t(r.len);
+            const uint64_t gap     = (r.file_offset > cur_end) ? (r.file_offset - cur_end) : 0ULL;
+            const uint64_t m_end   = std::max(cur_end, r_end);
+            const size_t   m_len   = size_t(m_end - cur.file_offset);
+            if (r.file_offset >= cur.file_offset && gap <= max_gap_bytes && m_len <= max_run_bytes) {
+                cur.len = m_len;
+                cur.req_indices.push_back(idx);
+                continue;
+            }
+        }
+        ArenaCoalescedRun run{};
+        run.file_offset = r.file_offset;
+        run.len         = r.len;
+        run.req_indices.push_back(idx);
+        out_runs.push_back(std::move(run));
+    }
+}
+
+class ArenaIoUringPool {
+public:
+    static constexpr unsigned kRingDepth        = 128;
+    static constexpr size_t   kBounceChunkBytes = 4ULL * 1024ULL * 1024ULL; // 4 MiB per fixed buffer
+    static constexpr size_t   kNumBounceChunks  = 8;                        // 32 MiB total fixed bounce pool
+    static constexpr size_t   kAlign4K          = 4096;
+    static constexpr size_t   kMaxCoalesceGap   = 64ULL * 1024ULL;          // 64 KiB max gap
+
+    ArenaIoUringPool() = default;
+    ~ArenaIoUringPool() { shutdown(); }
+
+    ArenaIoUringPool(const ArenaIoUringPool &) = delete;
+    ArenaIoUringPool & operator=(const ArenaIoUringPool &) = delete;
+
+    bool init(bool allow_sqpoll = true) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        shutdown_locked();
+#if defined(__linux__)
+        // Allocate 8 x 4 MiB = 32 MiB 4 KiB-aligned bounce pool
+        for (size_t i = 0; i < kNumBounceChunks; ++i) {
+            void * p = nullptr;
+            if (posix_memalign(&p, kAlign4K, kBounceChunkBytes) == 0 && p) {
+                bounce_[i] = static_cast<uint8_t *>(p);
+                // Touch first page so address range is mapped cleanly
+                bounce_[i][0] = 0;
+            } else {
+                bounce_[i] = nullptr;
+            }
+        }
+        size_t alloc_ok = 0;
+        for (size_t i = 0; i < kNumBounceChunks; ++i) {
+            if (bounce_[i]) ++alloc_ok;
+        }
+        if (alloc_ok == 0) {
+            return false;
+        }
+
+        std::memset(&ring_, 0, sizeof(ring_));
+        liburing_handle_ = dlopen("liburing.so.2", RTLD_NOW);
+        if (!liburing_handle_) {
+            liburing_handle_ = dlopen("liburing.so", RTLD_NOW);
+        }
+        if (!liburing_handle_) {
+            return false;
+        }
+        fn_init_params_        = (fn_io_uring_queue_init_params)dlsym(liburing_handle_, "io_uring_queue_init_params");
+        fn_init_               = (fn_io_uring_queue_init)dlsym(liburing_handle_, "io_uring_queue_init");
+        fn_exit_               = (fn_io_uring_queue_exit)dlsym(liburing_handle_, "io_uring_queue_exit");
+        fn_get_sqe_            = (fn_io_uring_get_sqe)dlsym(liburing_handle_, "io_uring_get_sqe");
+        fn_submit_             = (fn_io_uring_submit)dlsym(liburing_handle_, "io_uring_submit");
+        fn_wait_cqes_          = (fn_io_uring_wait_cqes)dlsym(liburing_handle_, "io_uring_wait_cqes");
+        fn_register_buffers_   = (fn_io_uring_register_buffers)dlsym(liburing_handle_, "io_uring_register_buffers");
+        fn_unregister_buffers_ = (fn_io_uring_unregister_buffers)dlsym(liburing_handle_, "io_uring_unregister_buffers");
+
+        if (!fn_exit_ || !fn_get_sqe_ || !fn_submit_ || !fn_wait_cqes_) {
+            shutdown_locked();
+            return false;
+        }
+
+        // Try SQPOLL first when allowed (ext4/tmpfs), fall back cleanly to non-SQPOLL io_uring_queue_init
+        // (on ntfs3/FUSE, skipping SQPOLL lets Linux io-wq parallelize NVMe queues instead of a single iou-sqp thread).
+        if (allow_sqpoll && fn_init_params_) {
+            struct io_uring_params params{};
+            params.flags          = IORING_SETUP_SQPOLL;
+            params.sq_thread_idle = 2000;
+            if (fn_init_params_(kRingDepth, &ring_, &params) == 0) {
+                ring_initialized_ = true;
+                is_sqpoll_        = true;
+            }
+        }
+        if (!ring_initialized_ && fn_init_) {
+            std::memset(&ring_, 0, sizeof(ring_));
+            if (fn_init_(kRingDepth, &ring_, 0) == 0) {
+                ring_initialized_ = true;
+                is_sqpoll_        = false;
+            }
+        }
+        if (!ring_initialized_) {
+            // Keep bounce buffers for coalesced pread fallback, close unused liburing handle
+            dlclose(liburing_handle_);
+            liburing_handle_ = nullptr;
+            return false;
+        }
+
+        // Register fixed bounce buffers (IORING_REGISTER_BUFFERS); fall back cleanly on RLIMIT_MEMLOCK
+        if (alloc_ok == kNumBounceChunks) {
+            struct iovec iovs[kNumBounceChunks];
+            for (size_t i = 0; i < kNumBounceChunks; ++i) {
+                iovs[i].iov_base = bounce_[i];
+                iovs[i].iov_len  = kBounceChunkBytes;
+            }
+            int ret = -ENOSYS;
+            if (fn_register_buffers_) {
+                ret = fn_register_buffers_(&ring_, iovs, static_cast<unsigned>(kNumBounceChunks));
+            } else if (ring_.ring_fd >= 0) {
+#ifdef __NR_io_uring_register
+                const long sret = ::syscall(__NR_io_uring_register, ring_.ring_fd,
+                                            IORING_REGISTER_BUFFERS, iovs, static_cast<unsigned>(kNumBounceChunks));
+                ret = (sret == 0) ? 0 : -errno;
+#endif
+            }
+            fixed_buffers_ = (ret == 0);
+        }
+        return true;
+#else
+        (void) allow_sqpoll;
+        return false;
+#endif
+    }
+
+    void shutdown() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        shutdown_locked();
+    }
+
+    bool is_active() const noexcept { return ring_initialized_; }
+    bool is_sqpoll() const noexcept { return is_sqpoll_; }
+    bool has_fixed_buffers() const noexcept { return fixed_buffers_; }
+    size_t fixed_buffer_bytes() const noexcept { return fixed_buffers_ ? (kNumBounceChunks * kBounceChunkBytes) : 0; }
+
+#if defined(__linux__)
+    // Execute a batch of reads with contiguous-run coalescing (gap <= 64 KiB, max 4 MiB),
+    // native io_uring (IORING_OP_READ_FIXED / IORING_OP_READ), ntfs3 O_DIRECT -EINVAL auto-fallback,
+    // and clean pread fallback if io_uring is unavailable.
+    void read_batch_linux(
+            int & active_fd,
+            bool & is_unbuffered,
+            const std::function<int()> & disable_odirect_cb,
+            std::vector<ArenaReadReq> & reqs,
+            uint64_t & out_bytes_read,
+            uint64_t & out_uring_reads,
+            uint64_t & out_coalesced_reads) {
+        out_bytes_read      = 0;
+        out_uring_reads     = 0;
+        out_coalesced_reads = 0;
+        if (reqs.empty() || active_fd < 0) return;
+
+        std::vector<ArenaCoalescedRun> runs;
+        build_arena_coalesced_runs(reqs, runs, kMaxCoalesceGap, kBounceChunkBytes);
+        if (runs.empty()) return;
+
+        for (const auto & run : runs) {
+            if (run.req_indices.size() >= 2) {
+                ++out_coalesced_reads;
+            }
+        }
+
+        auto pread_exact = [&](int fd_in, uint8_t * buf, size_t want_len, uint64_t off) -> bool {
+            size_t total = 0;
+            bool tried_fb = false;
+            int cur_fd = fd_in;
+            while (total < want_len) {
+                const ssize_t r = ::pread(cur_fd, buf + total, want_len - total, static_cast<off_t>(off + total));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EINVAL && !tried_fb && is_unbuffered && disable_odirect_cb) {
+                        tried_fb = true;
+                        const int bfd = disable_odirect_cb();
+                        if (bfd >= 0) {
+                            active_fd     = bfd;
+                            cur_fd        = bfd;
+                            is_unbuffered = false;
+                            total         = 0;
+                            continue;
+                        }
+                    }
+                    return false;
+                }
+                if (r == 0) break;
+                total += size_t(r);
+            }
+            return total >= want_len;
+        };
+
+        auto scatter_run = [&](const ArenaCoalescedRun & run, const uint8_t * src_buf, bool already_in_dst) {
+            for (size_t ridx : run.req_indices) {
+                ArenaReadReq & rq = reqs[ridx];
+                if (!already_in_dst) {
+                    const size_t rel = size_t(rq.file_offset - run.file_offset);
+                    std::memcpy(rq.dst, src_buf + rel, rq.len);
+                }
+                rq.ok = true;
+                out_bytes_read += rq.len;
+            }
+        };
+
+        std::lock_guard<std::mutex> lk(mtx_);
+
+        if (!ring_initialized_) {
+            // Clean pread fallback (still benefits from coalesced runs!)
+            for (const auto & run : runs) {
+                const bool single_direct = (run.req_indices.size() == 1 && reqs[run.req_indices[0]].len == run.len);
+                if (single_direct) {
+                    ArenaReadReq & rq = reqs[run.req_indices[0]];
+                    if (pread_exact(active_fd, rq.dst, rq.len, rq.file_offset)) {
+                        rq.ok = true;
+                        out_bytes_read += rq.len;
+                    }
+                } else if (bounce_[0] && run.len <= kBounceChunkBytes) {
+                    if (pread_exact(active_fd, bounce_[0], run.len, run.file_offset)) {
+                        scatter_run(run, bounce_[0], false);
+                    }
+                } else {
+                    for (size_t ridx : run.req_indices) {
+                        ArenaReadReq & rq = reqs[ridx];
+                        if (pread_exact(active_fd, rq.dst, rq.len, rq.file_offset)) {
+                            rq.ok = true;
+                            out_bytes_read += rq.len;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Submit runs in parallel waves of up to kNumBounceChunks (8 x 4 MiB = 32 MiB)
+        size_t pos = 0;
+        while (pos < runs.size()) {
+            const size_t wave_n = std::min<size_t>(kNumBounceChunks, runs.size() - pos);
+
+            auto submit_and_reap_wave = [&](const std::vector<size_t> & run_ids,
+                                            std::vector<size_t> & einval_retries) {
+                einval_retries.clear();
+                struct InFlight {
+                    size_t    run_idx       = 0;
+                    size_t    bounce_idx    = 0;
+                    uint8_t * buf_ptr       = nullptr;
+                    bool      direct_in_dst = false;
+                    bool      used_uring    = false;
+                };
+                InFlight inflight[kNumBounceChunks];
+                size_t n_submitted = 0;
+
+                for (size_t i = 0; i < run_ids.size(); ++i) {
+                    const size_t r_id = run_ids[i];
+                    const ArenaCoalescedRun & run = runs[r_id];
+                    InFlight & f = inflight[i];
+                    f.run_idx    = r_id;
+                    f.bounce_idx = i;
+
+                    // Single-request runs read directly into rq.dst via IORING_OP_READ (zero bounce memcpy);
+                    // reserve IORING_OP_READ_FIXED + bounce_[i] for coalesced multi-request runs.
+                    const bool oversize = (run.len > kBounceChunkBytes);
+                    const bool single_direct =
+                        (run.req_indices.size() == 1 && reqs[run.req_indices[0]].len == run.len);
+
+                    if (single_direct) {
+                        f.buf_ptr       = reqs[run.req_indices[0]].dst;
+                        f.direct_in_dst = true;
+                    } else if (!oversize && bounce_[i]) {
+                        f.buf_ptr       = bounce_[i];
+                        f.direct_in_dst = false;
+                    } else {
+                        // Oversize coalesced run (should not happen since max_run_bytes == kBounceChunkBytes)
+                        for (size_t ridx : run.req_indices) {
+                            ArenaReadReq & rq = reqs[ridx];
+                            if (pread_exact(active_fd, rq.dst, rq.len, rq.file_offset)) {
+                                rq.ok = true;
+                                out_bytes_read += rq.len;
+                            }
+                        }
+                        continue;
+                    }
+
+                    struct io_uring_sqe * sqe = fn_get_sqe_(&ring_);
+                    if (!sqe) {
+                        // Flush any already-queued SQEs before falling back
+                        if (pread_exact(active_fd, f.buf_ptr, run.len, run.file_offset)) {
+                            scatter_run(run, f.buf_ptr, f.direct_in_dst);
+                        }
+                        continue;
+                    }
+                    std::memset(sqe, 0, sizeof(*sqe));
+                    if (fixed_buffers_ && !f.direct_in_dst && !oversize) {
+                        sqe->opcode    = IORING_OP_READ_FIXED;
+                        sqe->buf_index = static_cast<__u16>(i);
+                    } else {
+                        sqe->opcode    = IORING_OP_READ;
+                    }
+                    sqe->fd        = active_fd;
+                    sqe->off       = run.file_offset;
+                    sqe->addr      = reinterpret_cast<uint64_t>(f.buf_ptr);
+                    sqe->len       = static_cast<__u32>(run.len);
+                    sqe->user_data = static_cast<uint64_t>(i);
+                    f.used_uring   = true;
+                    ++n_submitted;
+                }
+
+                if (n_submitted == 0) return;
+
+                int sret = 0;
+                do {
+                    sret = fn_submit_(&ring_);
+                } while (sret == -EINTR);
+                if (sret < 0) {
+                    // Submit failed; complete wave via pread
+                    for (size_t i = 0; i < run_ids.size(); ++i) {
+                        if (!inflight[i].used_uring) continue;
+                        const ArenaCoalescedRun & run = runs[inflight[i].run_idx];
+                        if (pread_exact(active_fd, inflight[i].buf_ptr, run.len, run.file_offset)) {
+                            scatter_run(run, inflight[i].buf_ptr, inflight[i].direct_in_dst);
+                        }
+                    }
+                    return;
+                }
+
+                size_t reaped = 0;
+                while (reaped < n_submitted) {
+                    struct io_uring_cqe * cqe = nullptr;
+                    const int wret = fn_wait_cqes_(&ring_, &cqe, 1, nullptr, nullptr);
+                    if (wret == -EINTR) continue;
+                    if (wret != 0 || !cqe) {
+                        break;
+                    }
+                    const uint64_t ud  = cqe->user_data;
+                    const int      res = cqe->res;
+                    if (ring_.cq.khead) {
+                        __atomic_store_n(ring_.cq.khead, *ring_.cq.khead + 1, __ATOMIC_RELEASE);
+                    }
+                    ++reaped;
+                    if (ud >= run_ids.size()) continue;
+                    InFlight & f = inflight[ud];
+                    const ArenaCoalescedRun & run = runs[f.run_idx];
+                    if (res >= 0) {
+                        ++out_uring_reads;
+                        const size_t got = size_t(res);
+                        bool ok = (got >= run.len);
+                        if (!ok && got > 0) {
+                            ok = pread_exact(active_fd, f.buf_ptr + got, run.len - got, run.file_offset + got);
+                        } else if (!ok) {
+                            ok = pread_exact(active_fd, f.buf_ptr, run.len, run.file_offset);
+                        }
+                        if (ok) {
+                            scatter_run(run, f.buf_ptr, f.direct_in_dst);
+                        }
+                    } else if (res == -EINVAL && is_unbuffered && disable_odirect_cb) {
+                        // ntfs3 O_DIRECT + io_uring -EINVAL: disable O_DIRECT and retry via buffered io_uring
+                        einval_retries.push_back(f.run_idx);
+                    } else {
+                        if (pread_exact(active_fd, f.buf_ptr, run.len, run.file_offset)) {
+                            scatter_run(run, f.buf_ptr, f.direct_in_dst);
+                        }
+                    }
+                }
+            };
+
+            std::vector<size_t> wave_ids;
+            wave_ids.reserve(wave_n);
+            for (size_t i = 0; i < wave_n; ++i) {
+                wave_ids.push_back(pos + i);
+            }
+            std::vector<size_t> retries;
+            submit_and_reap_wave(wave_ids, retries);
+            if (!retries.empty() && disable_odirect_cb) {
+                const int bfd = disable_odirect_cb();
+                if (bfd >= 0) {
+                    active_fd     = bfd;
+                    is_unbuffered = false;
+                    std::vector<size_t> retries2;
+                    submit_and_reap_wave(retries, retries2);
+                    // Final safety net if buffered io_uring still had any failure
+                    for (size_t r_id : retries2) {
+                        const ArenaCoalescedRun & run = runs[r_id];
+                        if (bounce_[0] && run.len <= kBounceChunkBytes &&
+                            pread_exact(active_fd, bounce_[0], run.len, run.file_offset)) {
+                            scatter_run(run, bounce_[0], false);
+                        }
+                    }
+                }
+            }
+            pos += wave_n;
+        }
+    }
+#endif // __linux__
+
+private:
+    void shutdown_locked() {
+#if defined(__linux__)
+        if (ring_initialized_ && fixed_buffers_) {
+            if (fn_unregister_buffers_) {
+                fn_unregister_buffers_(&ring_);
+            } else if (ring_.ring_fd >= 0) {
+#ifdef __NR_io_uring_register
+                ::syscall(__NR_io_uring_register, ring_.ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0);
+#endif
+            }
+            fixed_buffers_ = false;
+        }
+        if (ring_initialized_ && fn_exit_) {
+            fn_exit_(&ring_);
+            ring_initialized_ = false;
+        }
+        is_sqpoll_ = false;
+        if (liburing_handle_) {
+            dlclose(liburing_handle_);
+            liburing_handle_ = nullptr;
+        }
+        for (size_t i = 0; i < kNumBounceChunks; ++i) {
+            if (bounce_[i]) {
+                std::free(bounce_[i]);
+                bounce_[i] = nullptr;
+            }
+        }
+#endif
+    }
+
+    std::mutex mtx_;
+    bool ring_initialized_ = false;
+    bool is_sqpoll_        = false;
+    bool fixed_buffers_    = false;
+#if defined(__linux__)
+    uint8_t * bounce_[kNumBounceChunks] = {};
+    void * liburing_handle_ = nullptr;
+    struct AppIoUring ring_{};
+    fn_io_uring_queue_init_params  fn_init_params_        = nullptr;
+    fn_io_uring_queue_init         fn_init_               = nullptr;
+    fn_io_uring_queue_exit         fn_exit_               = nullptr;
+    fn_io_uring_get_sqe            fn_get_sqe_            = nullptr;
+    fn_io_uring_submit             fn_submit_             = nullptr;
+    fn_io_uring_wait_cqes          fn_wait_cqes_          = nullptr;
+    fn_io_uring_register_buffers   fn_register_buffers_   = nullptr;
+    fn_io_uring_unregister_buffers fn_unregister_buffers_ = nullptr;
+#endif
 };
 
 } // namespace atlas

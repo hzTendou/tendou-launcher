@@ -4310,6 +4310,7 @@ struct Runtime {
     std::atomic<uint64_t> coexec_gpu_misses{0};
     uint64_t staged_scratch_bits[GGML_ATLAS_MAX_LAYERS][8] = {};
     bool     staged_scratch_any[GGML_ATLAS_MAX_LAYERS] = {};
+    std::vector<std::pair<int64_t, int>> scratch_deferred_leases[GGML_ATLAS_MAX_LAYERS];
     FixedLayerIds last_layer_misses[GGML_ATLAS_MAX_LAYERS];
     int      last_step_cpu_experts = 0;
     bool     last_step_cold_burst = false;

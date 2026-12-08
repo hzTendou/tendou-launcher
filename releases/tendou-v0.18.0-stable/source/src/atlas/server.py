@@ -148,36 +148,40 @@ def parse_ctx_size(val: Any) -> int:
 DEFAULT_CTX_SIZE = parse_ctx_size(os.environ.get("TENDOU_CTX_SIZE", 65536))
 
 
+def _collect_hf_hub_bases(repo_root: str) -> List[str]:
+    user_home = os.path.expanduser("~")
+    hub_bases: List[str] = []
+    hf_hub_cache = os.environ.get("HF_HUB_CACHE")
+    if hf_hub_cache:
+        hub_bases.append(hf_hub_cache)
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        hub_bases.append(os.path.join(hf_home, "hub"))
+        hub_bases.append(hf_home)
+    if os.name == "nt":
+        drive, _ = os.path.splitdrive(repo_root)
+        if drive:
+            hub_bases.append(os.path.join(drive + os.sep, "huggingface", "hub"))
+    else:
+        hub_bases.append("/mnt/Ortak/huggingface/hub")
+    hub_bases.append(os.path.join(user_home, ".cache", "huggingface", "hub"))
+
+    seen_bases: set[str] = set()
+    unique_bases: List[str] = []
+    for hb in hub_bases:
+        norm = os.path.normcase(os.path.abspath(hb))
+        if norm not in seen_bases:
+            seen_bases.add(norm)
+            unique_bases.append(hb)
+    return unique_bases
+
+
 def resolve_model_preset(model_key: str) -> Optional[tuple[str, str]]:
-    """Resolves short model presets ('35b', '36b', '38b') to (model_path, model_id)."""
+    """Resolves short model presets ('35b', '36b', '38b', '122b') to (model_path, model_id)."""
     k = model_key.lower().strip()
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if k in ("35b", "36b", "qwen3.6-35b", "qwen3.6", "35", "36"):
-        user_home = os.path.expanduser("~")
-        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        hub_bases: List[str] = []
-        hf_hub_cache = os.environ.get("HF_HUB_CACHE")
-        if hf_hub_cache:
-            hub_bases.append(hf_hub_cache)
-        hf_home = os.environ.get("HF_HOME")
-        if hf_home:
-            hub_bases.append(os.path.join(hf_home, "hub"))
-            hub_bases.append(hf_home)
-        if os.name == "nt":
-            drive, _ = os.path.splitdrive(repo_root)
-            if drive:
-                hub_bases.append(os.path.join(drive + os.sep, "huggingface", "hub"))
-        else:
-            hub_bases.append("/mnt/Ortak/huggingface/hub")
-        hub_bases.append(os.path.join(user_home, ".cache", "huggingface", "hub"))
-
-        seen_bases: set[str] = set()
-        unique_bases: List[str] = []
-        for hb in hub_bases:
-            norm = os.path.normcase(os.path.abspath(hb))
-            if norm not in seen_bases:
-                seen_bases.add(norm)
-                unique_bases.append(hb)
-
+        unique_bases = _collect_hf_hub_bases(repo_root)
         candidates: List[str] = []
         model_repos = (
             ("models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF", ("5bc3e238d916f48a861bac2f8a1990a0e9b7e98d",)),
@@ -210,6 +214,26 @@ def resolve_model_preset(model_key: str) -> Optional[tuple[str, str]]:
     elif k in ("38b", "qwen3.8", "qwen3.8-flash-next", "38", "197b"):
         if os.path.exists(_NEW_IQ3_MODEL):
             return _NEW_IQ3_MODEL, "qwen3.8-flash-next"
+    elif k in ("122b", "122", "qwen3.5", "qwen3.5-122b", "qwen3.5-122b-a10b"):
+        search_roots = [os.path.join(repo_root, "models")] + _collect_hf_hub_bases(repo_root)
+        candidates_122b: List[str] = []
+        for base in search_roots:
+            if not os.path.isdir(base):
+                continue
+            for dirpath, _dirnames, filenames in os.walk(base, followlinks=False):
+                for fname in sorted(filenames):
+                    low = fname.lower()
+                    if not low.endswith(".gguf"):
+                        continue
+                    full = os.path.join(dirpath, fname)
+                    if "122b" in full.lower():
+                        if "-00001-of-" in low or "-of-" not in low:
+                            candidates_122b.insert(0, full)
+                        else:
+                            candidates_122b.append(full)
+        for c in candidates_122b:
+            if os.path.exists(c):
+                return c, "qwen3.5-122b"
     return None
 
 
@@ -867,6 +891,7 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         ]
         if not any(arg in ("--atlas-parallel", "--parallel") for arg in self.extra_args):
             cmd.extend(["--atlas-parallel", str(self.n_parallel)])
+        eff_kv_quant = self.atlas_kv_quant
         if self.gpu:
             has_gpu_layers = any(arg in ("-ngl", "--n-gpu-layers", "--atlas-gpu-layers") for arg in self.extra_args)
             if (
@@ -885,9 +910,13 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                         explicit_cache_type_k=self.cache_type_k,
                         explicit_cache_type_v=self.cache_type_v,
                         explicit_fp8_kv=self.fp8_kv,
+                        explicit_kv_quant=self.atlas_kv_quant,
+                        explicit_usage_path=self.atlas_usage_path,
                     )
                     if self._explicit_boost_level is None:
                         self.boost_level = int(_auto_plan.boost_level)
+                    if self.atlas_kv_quant == "auto" and getattr(_auto_plan, "atlas_kv_quant", "auto") == "turbo4":
+                        eff_kv_quant = "turbo4"
                 except Exception:
                     _auto_plan = None
             else:
@@ -946,13 +975,13 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
                 use_fp8_kv = (env_fp8 == "1")
             else:
                 use_fp8_kv = None
-            if self.atlas_kv_quant == "f16":
+            if eff_kv_quant == "f16":
                 default_k = "f16"
                 default_v = "f16"
-            elif self.atlas_kv_quant == "fp8":
+            elif eff_kv_quant == "fp8":
                 default_k = "f8_e4m3"
                 default_v = "f8_e4m3"
-            elif self.atlas_kv_quant in ("turbo4", "turbo3"):
+            elif eff_kv_quant in ("turbo4", "turbo3"):
                 default_k = "q4_0"
                 default_v = "q4_0"
             elif use_fp8_kv is True:
@@ -1091,7 +1120,7 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
         if not any(arg == "--atlas-coexec-overlap" for arg in self.extra_args):
             cmd.extend(["--atlas-coexec-overlap", "1" if self.atlas_coexec_overlap else "0"])
         if not any(arg == "--atlas-kv-quant" for arg in self.extra_args):
-            cmd.extend(["--atlas-kv-quant", self.atlas_kv_quant])
+            cmd.extend(["--atlas-kv-quant", eff_kv_quant])
         if not any(arg == "--atlas-cuda-graph" for arg in self.extra_args):
             cmd.extend(["--atlas-cuda-graph", "1" if self.atlas_cuda_graph else "0"])
         if not any(arg == "--atlas-adaptive-draft" for arg in self.extra_args):
@@ -6378,13 +6407,38 @@ def main(argv=None):
     # On an 8GB GPU, remaining free VRAM is ~1.5 GB. 256k context requires 3.54 GB KV cache (causing CUDA OOM).
     # Therefore, clamp context size to 65536 (64k) on Qwen3.8 in GPU mode, while Qwen3.6-35B supports up to 256k.
     is_qwen38 = any(k in (args.model or args.model_path or "").lower() for k in ("38b", "qwen3.8", "qwen38", "qwen4exp"))
-    if args.gpu and is_qwen38 and args.ctx_size > 65536:
-        logger.warning(
-            f"Context size {args.ctx_size} exceeds 8GB VRAM capacity for Qwen3.8 (which holds 6.19 GB static weights in VRAM). "
-            f"Clamping context size to 65536 (64k, ~900MB KV cache) to prevent cudaMalloc OOM. "
-            f"Use --model 35b if you need up to 256k context."
-        )
-        args.ctx_size = 65536
+    if args.gpu and is_qwen38:
+        max_38b_ctx = 65536
+        if getattr(args, "atlas_kv_quant", "auto") == "turbo4":
+            max_38b_ctx = 131072
+        elif (
+            getattr(args, "atlas_kv_quant", "auto") == "auto"
+            and compute_auto_plan is not None
+            and probe_hardware is not None
+            and inspect_model_topology is not None
+            and args.model_path
+            and os.path.isfile(args.model_path)
+        ):
+            try:
+                _plan_38b = compute_auto_plan(
+                    probe_hardware(),
+                    inspect_model_topology(args.model_path),
+                    ctx_size=args.ctx_size,
+                    explicit_cache_type_k=args.cache_type_k,
+                    explicit_cache_type_v=args.cache_type_v,
+                    explicit_fp8_kv=args.fp8_kv,
+                    explicit_kv_quant=args.atlas_kv_quant,
+                )
+                if getattr(_plan_38b, "atlas_kv_quant", "auto") == "turbo4":
+                    max_38b_ctx = 131072
+            except Exception:
+                pass
+        if args.ctx_size > max_38b_ctx:
+            logger.warning(
+                f"Context size {args.ctx_size} exceeds 8GB VRAM capacity for Qwen3.8 (limit={max_38b_ctx}, kv_quant={getattr(args, 'atlas_kv_quant', 'auto')}). "
+                f"Clamping context size to {max_38b_ctx} to prevent cudaMalloc OOM."
+            )
+            args.ctx_size = max_38b_ctx
 
     if args.aggressive_prefetch:
         args.odmoe_lead = 4

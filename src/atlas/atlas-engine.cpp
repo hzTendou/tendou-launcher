@@ -216,6 +216,17 @@ static void atlas_aexp_prefetch_hook(int layer, const int32_t * expert_ids, int 
     atlas_global_direct_arena().prefetch_layer_experts(layer, expert_ids, n_ids);
 }
 
+static int atlas_aexp_is_resident_hook(int layer, int expert) {
+    if (atlas_global_mtp_arena().is_active()) {
+        const int mtp_lo = atlas_global_mtp_arena().layer_offset();
+        const int mtp_hi = mtp_lo + atlas_global_mtp_arena().n_layers();
+        if (layer >= mtp_lo && layer < mtp_hi) {
+            return atlas_global_mtp_arena().is_resident_fast(layer, expert) ? 1 : 0;
+        }
+    }
+    return atlas_global_direct_arena().is_resident_fast(layer, expert) ? 1 : 0;
+}
+
 static std::vector<llama_token> atlas_sample_and_accept_relaxed(
         struct common_sampler * smpl,
         struct llama_context * ctx,
@@ -2511,6 +2522,46 @@ static void atlas_pilot_pred_cb(int target_layer, const int32_t * pred_ids, int 
     }
 }
 
+#if defined(GGML_USE_CUDA)
+static inline void atlas_sync_vram_lut_and_meta(atlas::UnifiedTieredExpertCache & cache, int n_layers) {
+    if (!cache.has_real_vram()) return;
+    if (atlas_global_direct_arena().is_active() && !atlas_global_direct_arena().has_intra_layer_mixed()) {
+        ggml_backend_cuda_atlas_moe_sync_lut_and_meta(
+            cache.vram_lut_flat(),
+            n_layers,
+            atlas::UnifiedTieredExpertCache::MAX_EXPERTS,
+            nullptr, 0,
+            nullptr, 0);
+        return;
+    }
+    const int n_pools = cache.is_dual_vram_pool() ? 2 : 1;
+    static thread_local std::vector<AtlasVramSlotMeta> meta_p0;
+    static thread_local std::vector<AtlasVramSlotMeta> meta_p1;
+    const bool has_p0 = cache.copy_vram_pool_slot_meta(0, meta_p0, true) && !meta_p0.empty();
+    const bool has_p1 = (n_pools > 1) && cache.copy_vram_pool_slot_meta(1, meta_p1, true) && !meta_p1.empty();
+    ggml_backend_cuda_atlas_moe_sync_lut_and_meta(
+        cache.vram_lut_flat(),
+        n_layers,
+        atlas::UnifiedTieredExpertCache::MAX_EXPERTS,
+        has_p0 ? meta_p0.data() : nullptr, has_p0 ? int(meta_p0.size()) : 0,
+        has_p1 ? meta_p1.data() : nullptr, has_p1 ? int(meta_p1.size()) : 0);
+}
+#endif
+
+static inline void atlas_release_scratch_leases(atlas::Runtime & rt, int layer) {
+    if (layer < 0 || layer >= GGML_ATLAS_MAX_LAYERS) return;
+    auto & leases = rt.scratch_deferred_leases[layer];
+    for (const auto & p : leases) {
+        if (p.first >= 0) {
+            rt.unified_cache.release_host_expert_lease(p.first);
+        }
+        if (p.second >= 0) {
+            atlas_global_direct_arena().release_slot(p.second);
+        }
+    }
+    leases.clear();
+}
+
 static int atlas_stage_coexec_candidates(
         atlas::Runtime & rt,
         int layer,
@@ -2543,21 +2594,33 @@ static int atlas_stage_coexec_candidates(
     for (int idx = 0; idx < n_miss && staged < scratch_budget_left; ++idx) {
         if (((dec.gpu_upload_mask >> idx) & 1ULL) == 0ULL) continue;
         const int32_t eid = miss_eids[idx];
-        const void * ptrs[3] = { nullptr, nullptr, nullptr };
-        size_t sizes[3] = { 0, 0, 0 };
+        atlas::UnifiedTieredExpertCache::ExternalExpertInfo info{};
         int64_t cache_lease = -1;
         int direct_slot = -1;
-        bool have_ptrs = rt.unified_cache.acquire_host_expert_lease(layer, eid, ptrs, sizes, &cache_lease);
+        bool have_ptrs = rt.unified_cache.acquire_host_expert_lease_ex(layer, eid, info, &cache_lease);
         if (!have_ptrs && atlas_global_direct_arena().is_active()) {
-            direct_slot = atlas_global_direct_arena().acquire_resident_lease(layer, eid, ptrs, sizes);
+            direct_slot = atlas_global_direct_arena().acquire_resident_lease_ex(
+                layer, eid, info.ptrs, info.sizes, info.types,
+                &info.aligned_256, &info.total_256, &info.host_pinned);
             have_ptrs = (direct_slot >= 0);
         }
         if (!have_ptrs) continue;
-        if (ggml_backend_cuda_atlas_moe_stage_miss_async(
-                layer, eid, ptrs[0], sizes[0], ptrs[1], sizes[1], ptrs[2], sizes[2])) {
+        const bool ok = ggml_backend_cuda_atlas_moe_stage_miss_async_ex(
+            layer, eid,
+            info.ptrs[0], info.sizes[0], info.types[0],
+            info.ptrs[1], info.sizes[1], info.types[1],
+            info.ptrs[2], info.sizes[2], info.types[2],
+            info.aligned_256 ? 1 : 0, info.total_256, info.host_pinned ? 1 : 0);
+        if (ok) {
             rt.mark_scratch_staged(layer, eid);
             rt.coexec_gpu_misses.fetch_add(1, std::memory_order_relaxed);
             ++staged;
+            if (info.host_pinned && (cache_lease >= 0 || direct_slot >= 0)) {
+                // Keep CUDA-pinned host slot pinned until clear_scratch_layer drains its H2D event
+                rt.scratch_deferred_leases[layer].emplace_back(cache_lease, direct_slot);
+                cache_lease = -1;
+                direct_slot = -1;
+            }
         }
         if (cache_lease >= 0) {
             rt.unified_cache.release_host_expert_lease(cache_lease);
@@ -2623,6 +2686,12 @@ static inline void atlas_append_v18_telemetry(nlohmann::json & j, const atlas::R
     j["coexec_gpu_misses"]   = coexec_gpu_misses;
     j["kv_quant_mode"]       = rt.resolved_kv_quant_mode;
     j["cuda_graph_active"]   = (ggml_atlas_get_cuda_graph_moe() != 0);
+    j["aexp_io_uring_reads"] = atlas_global_direct_arena().io_uring_reads();
+    j["aexp_coalesced_reads"] = atlas_global_direct_arena().coalesced_reads();
+    j["aexp_pinned_mib"]     = double(atlas_global_direct_arena().pinned_range_bytes()) / (1024.0 * 1024.0);
+    j["vram_dual_pool"]      = rt.unified_cache.is_dual_vram_pool();
+    j["h2d_1copy_uploads"]   = rt.unified_cache.h2d_1copy_uploads();
+    j["h2d_3copy_uploads"]   = rt.unified_cache.h2d_3copy_uploads();
 }
 
 static inline nlohmann::json atlas_build_expert_atlas_ipc_json(
@@ -2770,6 +2839,7 @@ static inline void atlas_sync_unified_cache_after_step(atlas::Runtime & rt, int 
     for (int l = 0; l < eff_layers; ++l) {
         if (rt.staged_scratch_any[l]) {
             ggml_backend_cuda_atlas_moe_clear_scratch_layer(l);
+            atlas_release_scratch_leases(rt, l);
             ggml_atlas_set_layer_gpu_miss_mask(l, 0ULL);
             rt.clear_scratch_tracking(l);
         }
@@ -2848,10 +2918,7 @@ static inline void atlas_sync_unified_cache_after_step(atlas::Runtime & rt, int 
         eff_layers)) || dma_lut_dirty || (run_sync && rt.unified_cache.consume_lut_dirty());
 #if defined(GGML_USE_CUDA)
     if (lut_dirty && rt.unified_cache.has_real_vram()) {
-        ggml_backend_cuda_atlas_moe_sync_lut(
-            rt.unified_cache.vram_lut_flat(),
-            eff_layers,
-            atlas::UnifiedTieredExpertCache::MAX_EXPERTS);
+        atlas_sync_vram_lut_and_meta(rt.unified_cache, eff_layers);
     }
 #else
     (void) lut_dirty;
@@ -3175,12 +3242,12 @@ Runtime::Runtime(const Config & c) :
     }
     const bool need_page_prefetcher =
         cfg.page_prefetch &&
-        cfg.aexp_path.empty() &&
+        !atlas_global_direct_arena().is_active() &&
         (cfg.simulate_placement || !cfg.trace_output_path.empty() || cfg.enable_odmoe || cfg.enable_tutti);
     if (need_page_prefetcher) {
         page_prefetcher = new PagePrefetcher(&memory_manager);
         std::printf("[ATLAS] PagePrefetcher: ENABLED (batched PrefetchVirtualMemory mode)\n");
-    } else if (!cfg.aexp_path.empty()) {
+    } else if (atlas_global_direct_arena().is_active()) {
         std::printf("[ATLAS] PagePrefetcher: DISABLED (direct .aexp arena active)\n");
     } else {
         std::printf("[ATLAS] PagePrefetcher: DISABLED (lazy/residency-only mode)\n");
@@ -3361,6 +3428,7 @@ Runtime::~Runtime() {
     atlas_set_lookahead_preduction_callback(nullptr);
     ggml_atlas_set_ple_hooks(nullptr, nullptr);
     ggml_atlas_set_aexp_hooks(nullptr, nullptr);
+    ggml_atlas_set_aexp_is_resident_hook(nullptr);
     ggml_atlas_set_ram_bitmap_ptr(nullptr);
     ggml_atlas_set_car_config(0, 3.8f);
     ggml_atlas_set_coldcap(0);
@@ -3370,6 +3438,13 @@ Runtime::~Runtime() {
     ggml_backend_cuda_atlas_moe_set_ram_bitmap(nullptr);
     ggml_backend_cuda_atlas_moe_shutdown();
 #endif
+    for (int l = 0; l < GGML_ATLAS_MAX_LAYERS; ++l) {
+        for (const auto & p : scratch_deferred_leases[l]) {
+            if (p.first >= 0) unified_cache.release_host_expert_lease(p.first);
+            if (p.second >= 0) atlas_global_direct_arena().release_slot(p.second);
+        }
+        scratch_deferred_leases[l].clear();
+    }
     atlas_global_direct_arena().shutdown();
     atlas_global_mtp_arena().shutdown();
     atlas_global_ple_cache().shutdown();
@@ -6476,8 +6551,26 @@ int main(int argc, char ** argv) {
 #if defined(_WIN32)
             (void) SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 #endif
+#if defined(GGML_USE_CUDA)
+            if (!cfg.cpu_only && cfg.atlas_coexec_overlap) {
+#if defined(_WIN32)
+                constexpr size_t kCoexecMaxPinBytes = size_t(512ULL) * 1024ULL * 1024ULL;
+#else
+                constexpr size_t kCoexecMaxPinBytes = size_t(1024ULL) * 1024ULL * 1024ULL;
+#endif
+                atlas_global_direct_arena().set_pinned_range_callbacks(
+                    [](void * ptr, size_t bytes) -> bool {
+                        return ggml_backend_cuda_atlas_host_register(ptr, bytes);
+                    },
+                    [](void * ptr) {
+                        ggml_backend_cuda_atlas_host_unregister(ptr);
+                    },
+                    kCoexecMaxPinBytes);
+            }
+#endif
             if (atlas_global_direct_arena().init(cfg.aexp_path.c_str(), cfg.aexp_ram_mib, 0, n_model_layers, n_model_experts)) {
                 ggml_atlas_set_aexp_hooks(atlas_aexp_acquire_hook, atlas_aexp_prefetch_hook);
+                ggml_atlas_set_aexp_is_resident_hook(atlas_aexp_is_resident_hook);
                 ggml_atlas_set_ram_bitmap_ptr(atlas_global_direct_arena().resident_bits_flat());
 #if defined(GGML_USE_CUDA)
                 ggml_backend_cuda_atlas_moe_set_ram_bitmap(atlas_global_direct_arena().resident_bits_flat());
@@ -6488,39 +6581,63 @@ int main(int argc, char ** argv) {
                 use_aexp = true;
                 max_slot_stride = 0;
                 bool aexp_size_ok = true;
+                const int aexp_n_exp = atlas_global_direct_arena().n_experts();
                 for (size_t l = 0; l < layer_metas.size(); ++l) {
                     int32_t aexp_types[3] = {};
                     size_t  aexp_sizes[3] = {};
                     if (atlas_global_direct_arena().get_layer_types_and_sizes(int(l), aexp_types, aexp_sizes)) {
                         const auto & lm = layer_metas[l];
-                        if (lm.n_embd > 0 && lm.n_ff > 0) {
-                            const int64_t ne = lm.n_embd * lm.n_ff;
-                            for (int k = 0; k < 3; ++k) {
-                                const auto gt = static_cast<ggml_type>(aexp_types[k]);
-                                const int64_t bs = ggml_blck_size(gt);
-                                const size_t  ts = ggml_type_size(gt);
-                                const size_t expected = (bs > 0 && ne % bs == 0) ? (size_t(ne / bs) * ts) : 0;
-                                if (expected == 0 || aexp_sizes[k] != expected) {
-                                    std::fprintf(stderr,
-                                        "[ATLAS-AEXP] ERROR: layer %zu kind=%d slice size mismatch (aexp=%zu vs expected=%zu for type=%d). Disabling .aexp and falling back to mmap.\n",
-                                        l, k, aexp_sizes[k], expected, int(aexp_types[k]));
-                                    aexp_size_ok = false;
-                                    break;
+                        size_t max_g = aexp_sizes[0], max_u = aexp_sizes[1], max_d = aexp_sizes[2];
+                        bool layer_mixed = false;
+                        const int check_e_end = (atlas_global_direct_arena().is_mixed_prec() && aexp_n_exp > 0) ? aexp_n_exp : 1;
+                        for (int e = 0; e < check_e_end; ++e) {
+                            int32_t et[3] = {};
+                            size_t  es[3] = {};
+                            if (!atlas_global_direct_arena().get_expert_types_and_sizes(int(l), e, et, es)) {
+                                aexp_size_ok = false;
+                                break;
+                            }
+                            if (lm.n_embd > 0 && lm.n_ff > 0) {
+                                const int64_t ne = lm.n_embd * lm.n_ff;
+                                for (int k = 0; k < 3; ++k) {
+                                    const auto gt = static_cast<ggml_type>(et[k]);
+                                    const int64_t bs = ggml_blck_size(gt);
+                                    const size_t  ts = ggml_type_size(gt);
+                                    const size_t expected = (bs > 0 && ne % bs == 0) ? (size_t(ne / bs) * ts) : 0;
+                                    if (expected == 0 || es[k] != expected) {
+                                        std::fprintf(stderr,
+                                            "[ATLAS-AEXP] ERROR: layer %zu expert=%d kind=%d slice size mismatch (aexp=%zu vs expected=%zu for type=%d). Disabling .aexp and falling back to mmap.\n",
+                                            l, e, k, es[k], expected, int(et[k]));
+                                        aexp_size_ok = false;
+                                        break;
+                                    }
                                 }
                             }
+                            if (!aexp_size_ok) break;
+                            if (et[0] != aexp_types[0] || et[1] != aexp_types[1] || et[2] != aexp_types[2]) {
+                                layer_mixed = true;
+                            }
+                            if (es[0] > max_g) max_g = es[0];
+                            if (es[1] > max_u) max_u = es[1];
+                            if (es[2] > max_d) max_d = es[2];
                         }
                         if (!aexp_size_ok) break;
-                        layer_metas[l].gate_type         = aexp_types[0];
-                        layer_metas[l].gate_expert_bytes = aexp_sizes[0];
-                        layer_metas[l].up_type           = aexp_types[1];
-                        layer_metas[l].up_expert_bytes   = aexp_sizes[1];
-                        layer_metas[l].down_type         = aexp_types[2];
-                        layer_metas[l].down_expert_bytes = aexp_sizes[2];
+                        layer_metas[l].gate_type         = layer_mixed ? -1 : aexp_types[0];
+                        layer_metas[l].gate_expert_bytes = max_g;
+                        layer_metas[l].up_type           = layer_mixed ? -1 : aexp_types[1];
+                        layer_metas[l].up_expert_bytes   = max_u;
+                        layer_metas[l].down_type         = layer_mixed ? -1 : aexp_types[2];
+                        layer_metas[l].down_expert_bytes = max_d;
                     }
                     max_slot_stride = std::max(max_slot_stride, layer_metas[l].slot_bytes());
                 }
                 if (!aexp_size_ok) {
+                    std::fprintf(stderr,
+                        "[ATLAS-AEXP] ERROR: failed to validate tensor sizes in %s — falling back to GGUF mmap!\n",
+                        cfg.aexp_path.c_str());
+                    std::fflush(stderr);
                     ggml_atlas_set_aexp_hooks(nullptr, nullptr);
+                    ggml_atlas_set_aexp_is_resident_hook(nullptr);
                     ggml_atlas_set_ram_bitmap_ptr(nullptr);
 #if defined(GGML_USE_CUDA)
                     ggml_backend_cuda_atlas_moe_set_ram_bitmap(nullptr);
@@ -6532,9 +6649,16 @@ int main(int argc, char ** argv) {
                     for (const auto & lm : layer_metas) {
                         max_slot_stride = std::max(max_slot_stride, lm.slot_bytes());
                     }
+                } else if (runtime.page_prefetcher) {
+                    delete static_cast<atlas::PagePrefetcher *>(runtime.page_prefetcher);
+                    runtime.page_prefetcher = nullptr;
+                    std::printf("[ATLAS] PagePrefetcher: DISABLED (direct .aexp arena active)\n");
                 }
             } else {
-                std::fprintf(stderr, "[ATLAS-AEXP] Warning: could not activate %s, falling back to mmap.\n", cfg.aexp_path.c_str());
+                std::fprintf(stderr,
+                    "[ATLAS-AEXP] ERROR: failed to open %s — falling back to GGUF mmap!\n",
+                    cfg.aexp_path.c_str());
+                std::fflush(stderr);
             }
         }
 
@@ -6613,6 +6737,7 @@ int main(int argc, char ** argv) {
                 } else {
                     if (!use_aexp) {
                         ggml_atlas_set_aexp_hooks(atlas_aexp_acquire_hook, atlas_aexp_prefetch_hook);
+                        ggml_atlas_set_aexp_is_resident_hook(atlas_aexp_is_resident_hook);
                     }
                     std::fprintf(stderr,
                         "[ATLAS-MTP-AEXP] Activated %s (slots=%d, layer_offset=%d, unbuffered=%d)\n",
@@ -6834,7 +6959,7 @@ int main(int argc, char ** argv) {
 #if defined(_WIN32)
                 const size_t vram_guard = (has_gpu_mtp_draft ? 576ULL : 384ULL) * 1024ULL * 1024ULL;
 #else
-                const size_t vram_guard = (has_gpu_mtp_draft ? 640ULL : 384ULL) * 1024ULL * 1024ULL;
+                const size_t vram_guard = (has_gpu_mtp_draft ? 320ULL : 256ULL) * 1024ULL * 1024ULL;
 #endif
                 const size_t avail_vram = (cur_free_vram > vram_guard) ? (cur_free_vram - vram_guard) : 0;
                 const size_t req_vram_mib = (cfg.p2_vram_budget_mib > 0)
@@ -6898,16 +7023,63 @@ int main(int argc, char ** argv) {
                     }
                     if (masked_max > 0) init_slot_stride = masked_max;
                 } else if (cfg.vram_layer_cap == 0) {
+                    std::vector<atlas::UnifiedTieredExpertCache::LayerMeta> mask_metas = layer_metas;
+                    if (use_aexp && atlas_global_direct_arena().has_intra_layer_mixed()) {
+                        for (size_t l = 0; l < mask_metas.size(); ++l) {
+                            if (mask_metas[l].slot_bytes() == 0) continue;
+                            size_t med_sizes[3] = {};
+                            if (atlas_global_direct_arena().get_layer_median_sizes(int(l), med_sizes)) {
+                                mask_metas[l].gate_expert_bytes = med_sizes[0];
+                                mask_metas[l].up_expert_bytes   = med_sizes[1];
+                                mask_metas[l].down_expert_bytes = med_sizes[2];
+                            }
+                        }
+                    }
                     size_t conc_stride = 0;
                     precomputed_layer_mask = atlas::compute_concentrated_vram_layer_mask(
-                        layer_metas, real_vram_budget, &conc_stride);
+                        mask_metas, real_vram_budget, &conc_stride);
                     if (conc_stride > 0) {
                         init_slot_stride = conc_stride;
                     }
                 }
             }
-            if (real_vram_budget >= init_slot_stride || real_ram_budget >= init_slot_stride) {
-                runtime.unified_cache.init(real_vram_budget, real_ram_budget, init_slot_stride, 128.0f);
+            size_t small_vram_stride = init_slot_stride;
+            size_t large_vram_stride = init_slot_stride;
+            double small_vram_frac   = 1.0;
+            if (use_aexp) {
+                size_t dist_s = 0, dist_l = 0;
+                double dist_f = 1.0;
+                const uint64_t mask_lo = (precomputed_layer_mask != 0ULL) ? precomputed_layer_mask : ~0ULL;
+                const uint64_t mask_hi = (precomputed_layer_mask != 0ULL) ? 0ULL : ~0ULL;
+                if (atlas_global_direct_arena().get_expert_size_distribution(&dist_s, &dist_l, &dist_f, mask_lo, mask_hi) &&
+                    dist_s > 0 && dist_l > 0) {
+                    small_vram_stride = dist_s;
+                    large_vram_stride = std::max(dist_l, init_slot_stride);
+                    small_vram_frac   = dist_f;
+                }
+            } else if (!layer_metas.empty()) {
+                std::vector<size_t> lsizes;
+                lsizes.reserve(layer_metas.size());
+                for (size_t l = 0; l < layer_metas.size(); ++l) {
+                    if (precomputed_layer_mask != 0ULL && (l >= 64 || ((precomputed_layer_mask >> l) & 1ULL) == 0ULL)) {
+                        continue;
+                    }
+                    const size_t sb = layer_metas[l].slot_bytes();
+                    if (sb > 0) lsizes.push_back(sb);
+                }
+                if (!lsizes.empty()) {
+                    std::sort(lsizes.begin(), lsizes.end());
+                    small_vram_stride = lsizes[lsizes.size() / 2];
+                    large_vram_stride = std::max(lsizes.back(), init_slot_stride);
+                    size_t ns = 0;
+                    for (size_t s : lsizes) if (s <= small_vram_stride) ++ns;
+                    small_vram_frac = double(ns) / double(lsizes.size());
+                }
+            }
+            if (real_vram_budget >= small_vram_stride || real_ram_budget >= large_vram_stride) {
+                runtime.unified_cache.init_dual_vram(
+                    real_vram_budget, real_ram_budget,
+                    small_vram_stride, large_vram_stride, small_vram_frac, 128.0f);
                 if (use_aexp || atlas_global_mtp_arena().is_active()) {
                     runtime.unified_cache.set_external_expert_source([](int l, int e, const void * out_ptrs[3], size_t out_sizes[3]) {
                         if (atlas_global_mtp_arena().is_active()) {
@@ -6921,6 +7093,16 @@ int main(int argc, char ** argv) {
                             ? atlas_global_direct_arena().get_resident_ptrs(l, e, out_ptrs, out_sizes)
                             : false;
                     });
+                    auto release_ext_cb = [](int64_t tok) {
+                        if (tok < 0) return;
+                        const bool is_mtp = ((tok >> 32) & 1LL) != 0;
+                        const int slot = int(tok & 0xFFFFFFFFLL);
+                        if (is_mtp) {
+                            atlas_global_mtp_arena().release_slot(slot);
+                        } else {
+                            atlas_global_direct_arena().release_slot(slot);
+                        }
+                    };
                     runtime.unified_cache.set_external_expert_lease(
                         [](int l, int e, const void * out_ptrs[3], size_t out_sizes[3]) -> int64_t {
                             if (atlas_global_mtp_arena().is_active()) {
@@ -6937,16 +7119,28 @@ int main(int argc, char ** argv) {
                             }
                             return -1LL;
                         },
-                        [](int64_t tok) {
-                            if (tok < 0) return;
-                            const bool is_mtp = ((tok >> 32) & 1LL) != 0;
-                            const int slot = int(tok & 0xFFFFFFFFLL);
-                            if (is_mtp) {
-                                atlas_global_mtp_arena().release_slot(slot);
-                            } else {
-                                atlas_global_direct_arena().release_slot(slot);
+                        release_ext_cb);
+                    runtime.unified_cache.set_external_expert_lease_ex(
+                        [](int l, int e, atlas::UnifiedTieredExpertCache::ExternalExpertInfo & out_info) -> int64_t {
+                            if (atlas_global_mtp_arena().is_active()) {
+                                const int mtp_lo = atlas_global_mtp_arena().layer_offset();
+                                const int mtp_hi = mtp_lo + atlas_global_mtp_arena().n_layers();
+                                if (l >= mtp_lo && l < mtp_hi) {
+                                    const int slot = atlas_global_mtp_arena().acquire_resident_lease_ex(
+                                        l, e, out_info.ptrs, out_info.sizes, out_info.types,
+                                        &out_info.aligned_256, &out_info.total_256, &out_info.host_pinned);
+                                    return (slot >= 0) ? ((1LL << 32) | int64_t(slot)) : -1LL;
+                                }
                             }
-                        });
+                            if (atlas_global_direct_arena().is_active()) {
+                                const int slot = atlas_global_direct_arena().acquire_resident_lease_ex(
+                                    l, e, out_info.ptrs, out_info.sizes, out_info.types,
+                                    &out_info.aligned_256, &out_info.total_256, &out_info.host_pinned);
+                                return (slot >= 0) ? int64_t(slot) : -1LL;
+                            }
+                            return -1LL;
+                        },
+                        release_ext_cb);
                 }
                 uint64_t layer_mask = 0ULL;
                 if (runtime.unified_cache.has_real_vram()) {
@@ -6998,14 +7192,22 @@ int main(int argc, char ** argv) {
                 int masked_cuda_layers = 0;
 #if defined(GGML_USE_CUDA)
                 ggml_backend_cuda_atlas_moe_set_layer_mask(layer_mask);
-                if (runtime.unified_cache.has_real_vram() && layer_mask != 0ULL &&
-                    ggml_backend_cuda_atlas_moe_set_arena(
-                        runtime.unified_cache.vram_dev_base(),
-                        runtime.unified_cache.slot_stride_bytes(),
-                        n_cache_layers)) {
+                const bool cuda_arena_ok = runtime.unified_cache.has_real_vram() && layer_mask != 0ULL &&
+                    ggml_backend_cuda_atlas_moe_set_arena_dual(
+                        runtime.unified_cache.vram_pool_dev_base(0),
+                        runtime.unified_cache.vram_pool_stride(0),
+                        runtime.unified_cache.vram_pool_slots(0),
+                        runtime.unified_cache.is_dual_vram_pool() ? runtime.unified_cache.vram_pool_dev_base(1) : 0ULL,
+                        runtime.unified_cache.is_dual_vram_pool() ? runtime.unified_cache.vram_pool_stride(1)   : 0,
+                        runtime.unified_cache.is_dual_vram_pool() ? runtime.unified_cache.vram_pool_slots(1)    : 0,
+                        n_cache_layers);
+                if (cuda_arena_ok) {
                     for (int l = 0; l < (int)layer_metas.size(); ++l) {
                         const auto & lm = layer_metas[size_t(l)];
-                        if (lm.slot_bytes() > 0 && lm.gate_type >= 0 && lm.up_type >= 0 && lm.down_type >= 0) {
+                        const bool has_valid_or_mixed_types =
+                            (lm.gate_type >= 0 && lm.up_type >= 0 && lm.down_type >= 0) ||
+                            (lm.gate_type < 0  && lm.up_type < 0  && lm.down_type < 0);
+                        if (lm.slot_bytes() > 0 && has_valid_or_mixed_types) {
                             if (ggml_backend_cuda_atlas_moe_set_layer_meta(
                                     l, lm.gate_type, lm.up_type, lm.down_type,
                                     lm.n_embd, lm.n_ff,
@@ -7019,7 +7221,7 @@ int main(int argc, char ** argv) {
                     }
                     if (masked_cuda_layers > 0) {
                         runtime.unified_cache.set_vram_callback([](int l, int e, int slot, bool admitted) {
-                            ::atlas_set_expert_gpu_slot(l, e, admitted ? int16_t(slot) : int16_t(-1));
+                            ::atlas_set_expert_gpu_slot(l, e, admitted ? int16_t(slot & 0x7FFF) : int16_t(-1));
                         });
                         atlas::atlas_set_gpu_cache_active(1);
                         ggml_backend_cuda_atlas_moe_set_active(1);
@@ -7027,17 +7229,35 @@ int main(int argc, char ** argv) {
                 }
 #endif
                 const size_t report_stride = runtime.unified_cache.slot_stride_bytes();
-                std::printf("[ATLAS-P18] Unified ClassLRU Cache: VRAM=%d slots (%.1f MiB, cuda_layers=%d/%d, mask=0x%" PRIx64 "), LockedRAM=%d slots (%.1f MiB, locked=%s, policy=%s), stride=%.2f MiB\n",
-                    runtime.unified_cache.vram_slots(),
-                    double(size_t(runtime.unified_cache.vram_slots()) * report_stride) / (1024.0 * 1024.0),
-                    masked_cuda_layers,
-                    cuda_moe_layers,
-                    layer_mask,
-                    runtime.unified_cache.ram_slots(),
-                    double(size_t(runtime.unified_cache.ram_slots()) * report_stride) / (1024.0 * 1024.0),
-                    use_aexp ? "direct-aexp" : (runtime.unified_cache.is_ram_locked() ? "yes" : "mmap"),
-                    cfg.ram_lock_policy.c_str(),
-                    double(report_stride) / (1024.0 * 1024.0));
+                const double report_vram_mib = double(runtime.unified_cache.vram_total_bytes()) / (1024.0 * 1024.0);
+                if (runtime.unified_cache.is_dual_vram_pool()) {
+                    std::printf("[ATLAS-P18] Unified ClassLRU Cache (dual-pool): VRAM=%d+%d=%d slots (%.1f MiB, strides=%.2f/%.2f MiB, cuda_layers=%d/%d, mask=0x%" PRIx64 "), LockedRAM=%d slots (%.1f MiB, locked=%s, policy=%s)\n",
+                        runtime.unified_cache.vram_pool_slots(0),
+                        runtime.unified_cache.vram_pool_slots(1),
+                        runtime.unified_cache.vram_slots(),
+                        report_vram_mib,
+                        double(runtime.unified_cache.vram_pool_stride(0)) / (1024.0 * 1024.0),
+                        double(runtime.unified_cache.vram_pool_stride(1)) / (1024.0 * 1024.0),
+                        masked_cuda_layers,
+                        cuda_moe_layers,
+                        layer_mask,
+                        runtime.unified_cache.ram_slots(),
+                        double(size_t(runtime.unified_cache.ram_slots()) * report_stride) / (1024.0 * 1024.0),
+                        use_aexp ? "direct-aexp" : (runtime.unified_cache.is_ram_locked() ? "yes" : "mmap"),
+                        cfg.ram_lock_policy.c_str());
+                } else {
+                    std::printf("[ATLAS-P18] Unified ClassLRU Cache: VRAM=%d slots (%.1f MiB, cuda_layers=%d/%d, mask=0x%" PRIx64 "), LockedRAM=%d slots (%.1f MiB, locked=%s, policy=%s), stride=%.2f MiB\n",
+                        runtime.unified_cache.vram_slots(),
+                        report_vram_mib,
+                        masked_cuda_layers,
+                        cuda_moe_layers,
+                        layer_mask,
+                        runtime.unified_cache.ram_slots(),
+                        double(size_t(runtime.unified_cache.ram_slots()) * report_stride) / (1024.0 * 1024.0),
+                        use_aexp ? "direct-aexp" : (runtime.unified_cache.is_ram_locked() ? "yes" : "mmap"),
+                        cfg.ram_lock_policy.c_str(),
+                        double(report_stride) / (1024.0 * 1024.0));
+                }
             } else {
                 runtime.active_vram_layer_mask = 0ULL;
                 atlas::atlas_set_gpu_layer_mask(0ULL);
@@ -7133,10 +7353,7 @@ int main(int argc, char ** argv) {
                                 ranked_pairs, vram_cap);
 #if defined(GGML_USE_CUDA)
                             if (vram_seeded > 0) {
-                                ggml_backend_cuda_atlas_moe_sync_lut(
-                                    runtime.unified_cache.vram_lut_flat(),
-                                    n_cache_layers,
-                                    atlas::UnifiedTieredExpertCache::MAX_EXPERTS);
+                                atlas_sync_vram_lut_and_meta(runtime.unified_cache, n_cache_layers);
                             }
 #endif
                         }
@@ -7149,6 +7366,12 @@ int main(int argc, char ** argv) {
                     }
                 }
             }
+        }
+        if (atlas_global_direct_arena().is_active()) {
+            atlas_global_direct_arena().release_uring_pool();
+        }
+        if (atlas_global_mtp_arena().is_active()) {
+            atlas_global_mtp_arena().release_uring_pool();
         }
     }
 

@@ -12,6 +12,10 @@ const VERSION_COLORS: Record<string, string> = {
   'v0.16.1': 'var(--td-blue)',
   'v0.16.2': 'var(--td-green)',
   'v0.16.3': 'var(--td-accent)',
+  'v0.17.0': 'var(--td-syn-fn)',
+  'v0.17.1': 'var(--td-amber)',
+  'v0.18.0': 'var(--td-green)',
+  'v0.19.0': 'var(--td-syn-kw)',
 };
 
 export const BenchmarksLogsPage: React.FC = () => {

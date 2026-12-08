@@ -17,7 +17,7 @@ import shlex
 import struct
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -123,14 +123,14 @@ def validate_exe_path(exe_path: Optional[str], repo_root: Path = REPO_ROOT) -> O
 
 
 class EngineSettingsModel(BaseModel):
-    """Complete typed representation of all 50+ Tendou Launcher CLI flags."""
+    """Complete typed representation of all 67 Tendou Launcher CLI flags."""
 
     # 1. Core & Server
     host: str = Field(default="127.0.0.1", description="Bind host address")
     port: int = Field(default=8000, ge=1, le=65535, description="HTTP server port")
     force: bool = Field(default=False, description="Force terminate process occupying target port")
     exe_path: Optional[str] = Field(default=None, description="Path to tendou-engine binary (auto-resolved if empty)")
-    model: Optional[str] = Field(default=None, description="Preset alias ('35b', '36b', or '38b')")
+    model: Optional[str] = Field(default=None, description="Preset alias ('35b', '36b', '38b', or '122b')")
     model_path: Optional[str] = Field(default=None, description="Absolute path to GGUF model file")
     threads: int = Field(default=8, ge=1, le=64, description="CPU worker threads (8 optimal on Zen 4/5)")
     ctx_size: int = Field(default=65536, ge=2048, le=262144, description="Context window size in tokens")
@@ -295,7 +295,7 @@ def get_settings_schema(ram_total_gb: float = 16.0, vram_total_mb: float = 8151.
     fields: List[Dict[str, Any]] = [
         # Core & Server
         {"key": "model_path", "label": "Model GGUF Path", "cli_flag": "--model-path", "group": "core", "type": "string", "nullable": True, "description": "Absolute path to primary .gguf model file"},
-        {"key": "model", "label": "Model Alias Preset", "cli_flag": "--model", "group": "core", "type": "select", "choices": ["", "35b", "36b", "38b"], "nullable": True, "description": "Short alias ('35b', '36b', or '38b')"},
+        {"key": "model", "label": "Model Alias Preset", "cli_flag": "--model", "group": "core", "type": "select", "choices": ["", "35b", "36b", "38b", "122b"], "nullable": True, "description": "Short alias ('35b', '36b', '38b', or '122b')"},
         {"key": "threads", "label": "CPU Threads", "cli_flag": "--threads", "group": "core", "type": "slider", "min": 1, "max": 32, "step": 1, "description": "Worker threads (8 recommended on 8C/16T Zen 4/5)"},
         {"key": "ctx_size", "label": "Context Window", "cli_flag": "--ctx-size", "group": "core", "type": "number", "min": 2048, "max": 262144, "step": 2048, "quick_values": [4096, 8192, 16384, 32768, 65536, 131072, 262144], "description": "Total KV context tokens (<=8K uses q8_0, >=16K uses f8_e4m3 automatically)"},
         {"key": "n_parallel", "label": "Parallel Slots", "cli_flag": "--atlas-parallel", "group": "core", "type": "slider", "min": 1, "max": 8, "step": 1, "description": "Concurrent continuous-batching inference slots (1..8)"},
@@ -308,11 +308,11 @@ def get_settings_schema(ram_total_gb: float = 16.0, vram_total_mb: float = 8151.
 
         # GPU, VRAM & KV Cache
         {"key": "gpu", "label": "GPU Acceleration", "cli_flag": "--gpu / --cpu-only", "group": "gpu_kv", "type": "boolean", "description": "Enable CUDA GPU-first acceleration (disable for --cpu-only)"},
-        {"key": "gpu_layers", "label": "GPU MoE Layers", "cli_flag": "--gpu-layers", "group": "gpu_kv", "type": "number", "min": 0, "max": 48, "step": 1, "nullable": True, "placeholder": "AutoTune (35B: 6-8, 38B: 2)", "description": "Leave empty for v0.16.3 AutoTune, or set explicit integer override"},
+        {"key": "gpu_layers", "label": "GPU MoE Layers", "cli_flag": "--gpu-layers", "group": "gpu_kv", "type": "number", "min": 0, "max": 48, "step": 1, "nullable": True, "placeholder": "AutoTune (35B: 6-8, 38B: 2)", "description": "Leave empty for v0.18.0 AutoTune, or set explicit integer override"},
         {"key": "ngl", "label": "Dense GPU Layers (-ngl)", "cli_flag": "--ngl", "group": "gpu_kv", "type": "number", "min": 0, "max": 256, "step": 1, "description": "Attention & shared expert layers offloaded to GPU (99 = all)"},
         {"key": "vram_cache", "label": "Dynamic VRAM Cache (MiB)", "cli_flag": "--vram-cache", "group": "gpu_kv", "type": "slider", "min": 0, "max": max(4096, int(vram_total_mb)), "step": 128, "description": "Tier-0 dynamic VRAM expert cache budget"},
         {"key": "vram_layer_cap", "label": "VRAM Layer Residency Cap", "cli_flag": "--vram-layer-cap", "group": "gpu_kv", "type": "string", "nullable": True, "quick_values": ["auto", "0", "2", "6", "8", "all"], "description": "'auto', 'all', or integer cap on Tier-0 MoE cached layers"},
-        {"key": "ram_lock_policy", "label": "RAM Pinning Policy", "cli_flag": "--ram-lock-policy", "group": "gpu_kv", "type": "select", "choices": ["auto", "on", "off"], "nullable": True, "description": "v0.16.3 Zero-Copy Hot-RAM THP pinning ('auto' pins RAM-fitting MoE layers & reclaims GPU shadow pages)"},
+        {"key": "ram_lock_policy", "label": "RAM Pinning Policy", "cli_flag": "--ram-lock-policy", "group": "gpu_kv", "type": "select", "choices": ["auto", "on", "off"], "nullable": True, "description": "v0.18.0 Zero-Copy Hot-RAM THP pinning ('auto' pins RAM-fitting MoE layers & reclaims GPU shadow pages)"},
         {"key": "prompt_cache_mb", "label": "PrefixCache Budget (MB)", "cli_flag": "--prompt-cache-mb", "group": "gpu_kv", "type": "slider", "min": 0, "max": 4096, "step": 64, "description": "16-slot hierarchical KV tree prefix cache budget"},
         {"key": "fp8_kv", "label": "FP8 E4M3 KV Override", "cli_flag": "--fp8-kv", "group": "gpu_kv", "type": "tribool", "nullable": True, "description": "Auto (None): q8_0 <=8K, f8_e4m3 >=16K; True/False forces override"},
         {"key": "atlas_kv_quant", "label": "KV Quant Mode (v0.18)", "cli_flag": "--atlas-kv-quant", "group": "gpu_kv", "type": "select", "choices": ["auto", "f16", "fp8", "turbo4", "turbo3"], "description": "auto/fp8 is fastest on short-to-medium prompts; turbo4/turbo3 (Q4_0 + Hadamard FA) maximizes long-context (16K-131K) VRAM savings"},
@@ -389,6 +389,8 @@ def detect_model_family(model_path: Optional[str], model_alias: Optional[str] = 
         return "qwen3.8"
     if alias in ("35b", "36b", "35", "36", "qwen3.6", "qwen3.6-35b"):
         return "qwen3.6-35b"
+    if alias in ("122b", "122", "qwen3.5", "qwen3.5-122b", "qwen3.5-122b-a10b"):
+        return "qwen3.5-122b"
     raw = (model_path or "").lower()
     if any(k in raw for k in ("qwen3.8", "qwen38", "flash-next", "38b", "197b", "iq3_xxs")):
         return "qwen3.8"
@@ -401,6 +403,33 @@ def detect_model_family(model_path: Optional[str], model_alias: Optional[str] = 
 
 def _existing_repo_rel(rel: str) -> Optional[str]:
     return rel if (REPO_ROOT / rel).is_file() else None
+
+
+_SHARD_STEM_RE = re.compile(r"^(.*)-\d{5}-of-\d{5}$", re.IGNORECASE)
+
+
+def _find_sibling_aexp(model_path: Optional[str], suffixes: Sequence[str]) -> Optional[str]:
+    """Looks next to `model_path` for `<stem><suffix>` (stripping split-shard suffixes)."""
+    if not model_path:
+        return None
+    p = Path(model_path)
+    if not p.is_absolute():
+        p = REPO_ROOT / p
+    parent = p.parent
+    if not parent.is_dir():
+        return None
+    raw_stem = p.stem
+    m = _SHARD_STEM_RE.match(raw_stem)
+    stems = [m.group(1), raw_stem] if m else [raw_stem]
+    for stem in stems:
+        for suf in suffixes:
+            cand = parent / f"{stem}{suf}"
+            if cand.is_file():
+                try:
+                    return cand.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+                except ValueError:
+                    return str(cand)
+    return None
 
 
 _GGUF_MTP_CACHE: Dict[Tuple[str, int, int], bool] = {}
@@ -476,18 +505,28 @@ def resolve_v17_assets_for_model(
     profile_kind: str = "balanced_hyper",
     model_alias: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Resolves model-compatible .aexp and speculative drafting settings."""
+    """Resolves model-compatible .aexp (preferring v2 over v1 opt2a) and speculative drafting settings."""
     family = detect_model_family(model_path, model_alias)
     if family == "generic" and not model_path and not model_alias:
         family = "qwen3.8"
 
     use_spec = profile_kind in ("max_velocity", "overdrive_max")
+    is_lossless_profile = profile_kind in ("lossless_turbo", "long_context")
+    prefer_v2_profile = profile_kind in ("balanced_hyper", "max_velocity", "overdrive_max")
+
     if family == "qwen3.8":
-        aexp_rel = (
-            "models/qwen3.8-gsq-rco-iq3_xxs/Qwen3.8-Flash-Next-lossless.aexp"
-            if profile_kind == "lossless_turbo"
-            else "models/qwen3.8-gsq-rco-iq3_xxs/Qwen3.8-Flash-Next-opt2a.aexp"
-        )
+        if is_lossless_profile:
+            aexp_rel: Optional[str] = "models/qwen3.8-gsq-rco-iq3_xxs/Qwen3.8-Flash-Next-lossless.aexp"
+        else:
+            v2_cand = (
+                _existing_repo_rel("models/qwen3.8-gsq-rco-iq3_xxs/Qwen3.8-Flash-Next-v2.aexp")
+                or _find_sibling_aexp(model_path, ("-v2.aexp",))
+            )
+            aexp_rel = (
+                v2_cand
+                if (prefer_v2_profile and v2_cand)
+                else "models/qwen3.8-gsq-rco-iq3_xxs/Qwen3.8-Flash-Next-opt2a.aexp"
+            )
         return {
             "family": family,
             "aexp_path": aexp_rel,
@@ -499,9 +538,24 @@ def resolve_v17_assets_for_model(
         }
 
     if family == "qwen3.6-35b":
-        opt2a_rel = _existing_repo_rel("models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-opt2a.aexp")
-        lossless_rel = _existing_repo_rel("models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-lossless.aexp")
-        aexp_sel = lossless_rel if profile_kind == "lossless_turbo" else opt2a_rel
+        v2_rel = (
+            _existing_repo_rel("models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-v2.aexp")
+            or _find_sibling_aexp(model_path, ("-v2.aexp",))
+        )
+        opt2a_rel = (
+            _existing_repo_rel("models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-opt2a.aexp")
+            or _find_sibling_aexp(model_path, ("-opt2a.aexp",))
+        )
+        lossless_rel = (
+            _existing_repo_rel("models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-lossless.aexp")
+            or _find_sibling_aexp(model_path, ("-lossless.aexp",))
+        )
+        if is_lossless_profile:
+            aexp_sel = lossless_rel
+        elif prefer_v2_profile:
+            aexp_sel = v2_rel or opt2a_rel
+        else:
+            aexp_sel = opt2a_rel
         has_emb_mtp = gguf_has_embedded_mtp(model_path)
         return {
             "family": family,
@@ -510,13 +564,31 @@ def resolve_v17_assets_for_model(
             "mtp_loc": "vram" if (use_spec and has_emb_mtp) else None,
             "mtp_path": None,
             "mtp_aexp_path": None,
-            "mtp_draft_n": (2 if has_emb_mtp else 3) if use_spec else 2,
+            "mtp_draft_n": (2 if has_emb_mtp else 3) if use_spec else 0,
         }
+
+    if family == "qwen3.5-122b":
+        return {
+            "family": family,
+            "aexp_path": None,
+            "mtp": "off",
+            "mtp_loc": None,
+            "mtp_path": None,
+            "mtp_aexp_path": None,
+            "mtp_draft_n": 0,
+        }
+
+    if is_lossless_profile:
+        generic_aexp = _find_sibling_aexp(model_path, ("-lossless.aexp",))
+    elif prefer_v2_profile:
+        generic_aexp = _find_sibling_aexp(model_path, ("-v2.aexp", "-opt2a.aexp"))
+    else:
+        generic_aexp = _find_sibling_aexp(model_path, ("-opt2a.aexp",))
 
     has_emb_mtp = gguf_has_embedded_mtp(model_path)
     return {
         "family": family,
-        "aexp_path": None,
+        "aexp_path": generic_aexp,
         "mtp": ("hybrid" if has_emb_mtp else "pld") if use_spec else "off",
         "mtp_loc": "hybrid" if (use_spec and has_emb_mtp) else None,
         "mtp_path": None,
@@ -637,8 +709,9 @@ def sanitize_settings_for_model(
     settings: Dict[str, Any],
     model_path: Optional[str] = None,
     model_alias: Optional[str] = None,
+    previous_model_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Removes or remaps cross-model .aexp and MTP draft paths so hot-swapping 38B <-> 36B never crashes."""
+    """Removes or remaps cross-model .aexp, MTP, and family-specific flags so hot-swapping never crashes or leaks."""
     out = normalize_cross_os_paths(settings, repo_root=REPO_ROOT)
     if out.get("n_parallel") is not None:
         try:
@@ -651,12 +724,42 @@ def sanitize_settings_for_model(
     if family == "generic" and not eff_path and not eff_alias:
         return out
 
+    prev_family = detect_model_family(previous_model_path) if previous_model_path else None
     aexp_val = out.get("aexp_path")
     mtp_val = out.get("mtp_path")
     mtp_aexp_val = out.get("mtp_aexp_path")
     phys_map_val = out.get("physical_map")
 
-    if family != "qwen3.8":
+    if family == "qwen3.5-122b":
+        leaked_to_122b = (
+            _is_38b_asset(aexp_val)
+            or _is_36b_asset(aexp_val)
+            or _is_38b_asset(phys_map_val)
+            or _is_36b_asset(phys_map_val)
+            or _is_38b_asset(mtp_val)
+            or _is_36b_asset(mtp_val)
+            or _is_38b_asset(mtp_aexp_val)
+            or _is_36b_asset(mtp_aexp_val)
+        )
+        if _is_38b_asset(aexp_val) or _is_36b_asset(aexp_val):
+            out["aexp_path"] = None
+        if _is_38b_asset(phys_map_val) or _is_36b_asset(phys_map_val):
+            out["physical_map"] = None
+        if _is_38b_asset(mtp_val) or _is_36b_asset(mtp_val):
+            out["mtp_path"] = None
+        if _is_38b_asset(mtp_aexp_val) or _is_36b_asset(mtp_aexp_val):
+            out["mtp_aexp_path"] = None
+        out["mtp"] = "off"
+        out["mtp_loc"] = None
+        out["mtp_draft_n"] = 0
+        if out.get("mtp_mode") is not None:
+            out["mtp_mode"] = "off"
+        out["atlas_adaptive_draft"] = False
+        out["atlas_entropy_k1"] = False
+        if (prev_family is not None and prev_family != family) or leaked_to_122b:
+            out["atlas_coexec_overlap"] = False
+            out["atlas_cuda_graph"] = False
+    elif family != "qwen3.8":
         has_emb_mtp = gguf_has_embedded_mtp(eff_path)
         if _is_38b_asset(aexp_val):
             kind = "lossless_turbo" if "lossless" in str(aexp_val).lower() else "balanced_hyper"
@@ -688,6 +791,12 @@ def sanitize_settings_for_model(
                 out["mtp_mode"] = "pld"
                 out["mtp_loc"] = None
     else:
+        leaked_from_36b = (
+            _is_36b_asset(aexp_val)
+            or _is_36b_asset(phys_map_val)
+            or _is_36b_asset(mtp_val)
+            or _is_36b_asset(mtp_aexp_val)
+        )
         if _is_36b_asset(aexp_val):
             kind = "lossless_turbo" if "lossless" in str(aexp_val).lower() else "balanced_hyper"
             cand = resolve_v17_assets_for_model(eff_path, kind, eff_alias)["aexp_path"]
@@ -698,16 +807,35 @@ def sanitize_settings_for_model(
             out["mtp_path"] = None
         if _is_36b_asset(mtp_aexp_val):
             out["mtp_aexp_path"] = None
-        # Studio 38B 64K VRAM protection: Qwen3.8 in GPU mode must clamp ctx_size <= 65536 to prevent cudaMalloc OOM
+        # Qwen3.8 safety guards: disable 35B-only Entropy-K1 and clamp CAR/relax_alpha
+        out["atlas_entropy_k1"] = False
+        if out.get("atlas_car_ratio") is not None:
+            try:
+                out["atlas_car_ratio"] = min(2.0, float(out["atlas_car_ratio"]))
+            except (TypeError, ValueError):
+                out["atlas_car_ratio"] = 2.0
+        if out.get("atlas_relax_alpha") is not None:
+            try:
+                out["atlas_relax_alpha"] = min(0.15, float(out["atlas_relax_alpha"]))
+            except (TypeError, ValueError):
+                out["atlas_relax_alpha"] = 0.15
+        if (prev_family is not None and prev_family != "qwen3.8") or leaked_from_36b:
+            out["atlas_coexec_overlap"] = False
+            out["atlas_cuda_graph"] = False
+        # Studio 38B VRAM protection: 64K default (FP8/auto), up to 131K when Turbo4 Q4_0+Hadamard KV is active
+        kv_quant = str(out.get("atlas_kv_quant") or "auto").strip().lower()
+        max_38b_ctx = 131072 if kv_quant == "turbo4" else 65536
         raw_ctx = out.get("ctx_size")
         if out.get("gpu", True) and raw_ctx is not None:
             try:
-                if int(raw_ctx) > 65536:
+                if int(raw_ctx) > max_38b_ctx:
                     logger.warning(
-                        "Qwen3.8 GPU VRAM protection: clamping ctx_size %s -> 65536 (64K).",
+                        "Qwen3.8 GPU VRAM protection: clamping ctx_size %s -> %s (kv_quant=%s).",
                         raw_ctx,
+                        max_38b_ctx,
+                        kv_quant,
                     )
-                    out["ctx_size"] = 65536
+                    out["ctx_size"] = max_38b_ctx
             except (TypeError, ValueError):
                 pass
 
@@ -715,7 +843,7 @@ def sanitize_settings_for_model(
 
 
 def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Returns built-in Enterprise & v0.17.1 Turbo Studio profiles tailored to the active model."""
+    """Returns built-in Enterprise & v0.18.0-stable Turbo Studio profiles tailored to the active model."""
     family = detect_model_family(model_path, model_alias)
     if family == "generic" and not model_path and not model_alias:
         family = "qwen3.8"
@@ -725,50 +853,100 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
     a_velocity = resolve_v17_assets_for_model(model_path, "max_velocity", model_alias)
     a_overdrive = resolve_v17_assets_for_model(model_path, "overdrive_max", model_alias)
 
-    is_36b = (family == "qwen3.6-35b")
-    is_36b_emb_mtp = is_36b and gguf_has_embedded_mtp(model_path)
-    _default_cuda_sched = "spin" if os.name == "nt" else "yield"
-    edge_note = "Rank-0 ve L0/L1/L38/L39 katmanları kilitli" if is_36b else "Rank-0 ve L0/L1/L46/L47 katmanları kilitli"
+    is_win = (os.name == "nt")
+    is_35b = (family == "qwen3.6-35b")
+    is_38b = (family == "qwen3.8")
+    is_122b = (family == "qwen3.5-122b")
+    is_36b_emb_mtp = is_35b and gguf_has_embedded_mtp(model_path)
+    _default_cuda_sched = "spin" if is_win else "yield"
+
+    edge_note = (
+        "Rank-0 ve L0/L1/L38/L39 katmanları kilitli"
+        if is_35b
+        else "Rank-0 ve L0/L1/L46/L47 katmanları kilitli"
+    )
     lossless_hw = (
-        "Zero-Copy Hot-RAM mmap + AVX-512/AVX2 x4 + PLE LRU"
-        if (is_36b and not a_lossless["aexp_path"])
-        else ".aexp DirectArena SLRU (%80/%20) + AVX-512/AVX2 x4 + PLE LRU"
-    )
-    balanced_hw = (
-        "36B Dual-Pool opt2a Q2_0 .aexp (~9.3 GiB) + CAR-R1Anc R=2.0"
-        if (is_36b and a_balanced["aexp_path"])
-        else ("36B Zero-Copy Hot-RAM + CAR-R1Anc R=2.0" if is_36b else "opt2a Q2_0 .aexp (32 GiB) + CAR-R1Anc R=2.0")
-    )
-    vel_badge = ("Full-VRAM blk.40 MTP" if is_36b_emb_mtp else "0-VRAM PLD++") if is_36b else "Hybrid MTP+PLD++"
-    vel_hw = (
-        "36B Dual-Pool opt2a .aexp + Tam VRAM blk.40 MTP (K=2, n=2) + ColdCap"
-        if is_36b_emb_mtp
+        "Zero-Copy Hot-RAM mmap + PILOT-Next + Co-Exec + FP8 KV"
+        if (is_35b and not a_lossless["aexp_path"])
         else (
-            "36B Dual-Pool opt2a .aexp + 0-VRAM PLD++ (n=3) + ColdCap"
-            if is_36b
-            else "opt2a .aexp + blk.48 Q2_0 MTP .aexp (n=3) + ColdCap(1,5) + PLD++"
+            "122B Hot-RAM + PILOT-Next + FP8 KV + AVX-512/AVX2"
+            if is_122b
+            else ".aexp DirectArena SLRU + PILOT-Next + FP8 KV + AVX-512/AVX2"
         )
     )
-    od_hw = (
-        "36B Dual-Pool opt2a .aexp + Tam VRAM blk.40 MTP (K=2, n=2) + CAR R=2.4 + ColdCap + Entropy-K1"
+    balanced_hw = (
+        "36B Dual-Pool opt2a .aexp + CAR-R1Anc R=2.0 + PILOT-Next + Co-Exec + FP8 KV"
+        if (is_35b and a_balanced["aexp_path"])
+        else (
+            "36B Zero-Copy Hot-RAM + CAR-R1Anc R=2.0 + PILOT-Next + Co-Exec + FP8 KV"
+            if is_35b
+            else (
+                "122B CAR-R1Anc R=2.0 + PILOT-Next + FP8 KV"
+                if is_122b
+                else "opt2a Q2_0 .aexp + CAR-R1Anc R=2.0 + PILOT-Next + FP8 KV"
+            )
+        )
+    )
+    vel_badge = (
+        ("Full-VRAM blk.40 MTP" if is_36b_emb_mtp else "0-VRAM PLD++")
+        if is_35b
+        else ("Güvenli 122B Turbo" if is_122b else "Hybrid MTP+PLD++")
+    )
+    vel_hw = (
+        f"36B opt2a .aexp + Tam VRAM blk.40 MTP (n=2) + PILOT-Next + Adaptive Draft + {'CUDA Graph' if is_win else 'Co-Exec'} + FP8 KV"
         if is_36b_emb_mtp
         else (
-            "36B Dual-Pool opt2a .aexp + PLD++ (n=3) + CAR R=2.4 + ColdCap + Entropy-K1"
-            if is_36b
-            else "Maks. 8 GiB VRAM + 16 GiB RAM SLRU + 8 NVMe O_DIRECT worker + AVX-512 + Coherent 512E"
+            f"36B opt2a .aexp + 0-VRAM PLD++ (n=3) + PILOT-Next + Adaptive Draft + {'CUDA Graph' if is_win else 'Co-Exec'} + FP8 KV"
+            if is_35b
+            else (
+                "122B MTP Kapalı + PILOT-Next + CAR R=1.8 + ColdCap + FP8 KV"
+                if is_122b
+                else "opt2a .aexp + blk.48 Q2_0 MTP .aexp (n=3) + PILOT-Next + Adaptive Draft + FP8 KV"
+            )
+        )
+    )
+    od_kv_note = "FP8 KV + CUDA Graph" if is_win else "Turbo4 (Q4_0+Hadamard) KV + Co-Exec"
+    od_hw = (
+        f"36B opt2a .aexp + Tam VRAM blk.40 MTP (n=2) + CAR R=2.4 + Entropy-K1 + {od_kv_note}"
+        if is_36b_emb_mtp
+        else (
+            f"36B opt2a .aexp + PLD++ (n=3) + CAR R=2.4 + Entropy-K1 + {od_kv_note}"
+            if is_35b
+            else (
+                "122B MTP Kapalı + CAR R=2.0 + ColdCap + PILOT-Next + Async I/O + FP8 KV"
+                if is_122b
+                else "opt2a .aexp + blk.48 MTP-q2.aexp (n=3) + CAR R=2.0 + ColdCap + PILOT-Next + Adaptive Draft + FP8 KV"
+            )
         )
     )
     od_desc = (
-        "36B (Qwen3.6-35B-A3B-MTP, 40L + blk.40 NextN MTP, 256E) için donanımı sonuna kadar zorlar: 2-havuzlu opt2a .aexp + Tam VRAM blk.40 sinirsel MTP (K=2, n=2, ~364 MiB VRAM), "
-        "CAR R=2.4, ColdCap, Entropy-K1 (L2–37 düşük entropili adımlarda K=1 daraltma) ve SyntaxGuard korumalı α=0.30 doğrulama kullanır."
+        f"36B (Qwen3.6-35B-A3B-MTP) için v0.18.0 maksimum güç: opt2a .aexp + Tam VRAM blk.40 MTP (n=2), CAR R=2.4, ColdCap, Entropy-K1, SyntaxGuard α=0.30, PILOT-Next, Adaptive Draft ve {od_kv_note}."
         if is_36b_emb_mtp
         else (
-            "36B (Qwen3.6-35B-A3B, 40L x 256E) için donanımı sonuna kadar zorlar: 2-havuzlu opt2a .aexp + 0-VRAM PLD++ (n=3), "
-            "CAR R=2.4, ColdCap, Entropy-K1 (L2–37 düşük entropili adımlarda K=1 daraltma) ve SyntaxGuard korumalı α=0.30 doğrulama kullanır."
-            if is_36b
-            else "512E tutarlılığını koruyarak donanımı zorlar: opt2a .aexp + blk.48 Q2_0 MTP (n=3) + PLD++, CAR R=2.0, ColdCap(2.5x üst sınır), α=0.15 SyntaxGuard doğrulama ve lead=4 / 16-aday agresif asenkron NVMe ön-yükleme (CUDA Yield, quick_evict kapalı) kullanır."
+            f"36B (Qwen3.6-35B-A3B) için v0.18.0 maksimum güç: opt2a .aexp + PLD++ (n=3), CAR R=2.4, ColdCap, Entropy-K1, SyntaxGuard α=0.30, PILOT-Next, Adaptive Draft ve {od_kv_note}."
+            if is_35b
+            else (
+                "122B (Qwen3.5-122B) için v0.18.0 maksimum güvenli profil: MTP kapalı, CAR R=2.0, ColdCap, PILOT-Next, agresif NVMe ön-yükleme (lead=4, 16-aday) ve FP8 KV."
+                if is_122b
+                else "38B (Qwen3.8-Flash-Next) için güvenli v0.18.0 maksimum güç: opt2a .aexp + blk.48 Q2_0 MTP (n=3), CAR R=2.0, ColdCap, α=0.15 SyntaxGuard, PILOT-Next, Adaptive Draft, FP8 KV ve agresif NVMe ön-yükleme (Co-Exec/CUDA Graph/Entropy-K1 güvenli kapalı)."
+            )
         )
     )
+
+    vel_mtp = "off" if is_122b else ("hybrid" if is_38b else a_velocity["mtp"])
+    vel_mtp_loc = None if is_122b else ("hybrid" if is_38b else a_velocity["mtp_loc"])
+    vel_mtp_draft_n = 0 if is_122b else (3 if is_38b else a_velocity["mtp_draft_n"])
+    vel_mtp_path = a_velocity["mtp_path"] if is_38b else None
+    vel_mtp_aexp_path = a_velocity["mtp_aexp_path"] if is_38b else None
+    vel_aexp_path = None if is_122b else a_velocity["aexp_path"]
+
+    od_mtp = "off" if is_122b else ("hybrid" if is_38b else a_overdrive["mtp"])
+    od_mtp_loc = None if is_122b else ("hybrid" if is_38b else a_overdrive["mtp_loc"])
+    od_mtp_draft_n = 0 if is_122b else (3 if is_38b else a_overdrive["mtp_draft_n"])
+    od_mtp_path = a_overdrive["mtp_path"] if is_38b else None
+    od_mtp_aexp_path = a_overdrive["mtp_aexp_path"] if is_38b else None
+    od_aexp_path = None if is_122b else a_overdrive["aexp_path"]
+    od_35b_turbo4 = is_35b and (not is_win)
 
     return [
         {
@@ -777,35 +955,44 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
             "badge": "0% Kalite Kaybı",
             "quality_note": "Orijinal tensörlerle birebir (0% kalite kaybı)",
             "hardware_note": lossless_hw,
-            "description": "Kayıpsız .aexp DirectExpertArena (4 KiB O_DIRECT/OVERLAPPED SLRU) veya Zero-Copy Hot-RAM, 32 MiB PLE LRU ve AVX-512/AVX2 x4 çekirdekleriyle kaliteyi sıfır ödün vererek hızlandırır.",
+            "description": "v0.18.0 kayıpsız profil: .aexp DirectExpertArena (io_uring/OVERLAPPED SLRU) veya Zero-Copy Hot-RAM, PILOT-Next ön-yükleme, FP8 KV ve 1024 MB PrefixCache ile sıfır kalite kaybıyla yüksek hız sunar.",
             "overrides": {
                 "threads": 8,
                 "gpu": True,
                 "gpu_layers": None,
+                "vram_cache": 3200,
                 "vram_layer_cap": "auto",
                 "ram_lock_policy": "auto",
+                "prompt_cache_mb": 1024,
                 "ctx_size": 65536,
-                "fp8_kv": None,
-                "cache_type_k": None,
-                "cache_type_v": None,
+                "atlas_kv_quant": "auto",
+                "fp8_kv": True,
+                "cache_type_k": "f8_e4m3",
+                "cache_type_v": "f8_e4m3",
                 "cuda_sched": _default_cuda_sched,
                 "boost": True,
                 "boost_level": 2,
                 "expert_k": 5,
                 "ffn_chunk_size": 512,
                 "no_sync_cache": True,
-                "mtp": a_lossless["mtp"],
-                "mtp_loc": a_lossless["mtp_loc"],
-                "mtp_path": a_lossless["mtp_path"],
-                "mtp_draft_n": a_lossless["mtp_draft_n"],
+                "odmoe_quick_evict": True,
+                "mtp": "off",
+                "mtp_loc": None,
+                "mtp_path": None,
+                "mtp_draft_n": 0,
                 "aexp_path": a_lossless["aexp_path"],
-                "mtp_aexp_path": a_lossless["mtp_aexp_path"],
+                "mtp_aexp_path": None,
                 "atlas_car": False,
                 "atlas_car_ratio": 2.0,
                 "atlas_coldcap": False,
                 "atlas_relax_alpha": 0.0,
                 "atlas_entropy_k1": False,
-                "atlas_cuda_graph": False,
+                "atlas_usage_path": "",
+                "atlas_export_json": "",
+                "atlas_pilot_lookahead": True,
+                "atlas_coexec_overlap": is_35b,
+                "atlas_cuda_graph": is_35b,
+                "atlas_adaptive_draft": False,
                 "aggressive_prefetch": False,
                 "odmoe_lead": 2,
                 "prefetch_candidates": 10,
@@ -819,35 +1006,44 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
             "badge": "Önerilen",
             "quality_note": f"Çok düşük ödün ({edge_note})",
             "hardware_note": balanced_hw,
-            "description": "Seçici opt2a Q2_0 konteyneri ile önbellek duyarlı yönlendirmeyi (CAR-R1Anc R=2.0) birleştirir. İlk/son katmanlar ve birincil uzman her zaman korunur; kaliteyi neredeyse tam koruyarak yüksek TPS artışı sunar.",
+            "description": "v0.18.0 önerilen varsayılan: opt2a Q2_0 konteyneri (varsa), CAR-R1Anc R=2.0, PILOT-Next lookahead, 1024 MB PrefixCache ve FP8 KV ile kaliteyi neredeyse tam koruyarak yüksek TPS sunar.",
             "overrides": {
                 "threads": 8,
                 "gpu": True,
                 "gpu_layers": None,
+                "vram_cache": 3200,
                 "vram_layer_cap": "auto",
                 "ram_lock_policy": "auto",
+                "prompt_cache_mb": 1024,
                 "ctx_size": 65536,
-                "fp8_kv": None,
-                "cache_type_k": None,
-                "cache_type_v": None,
+                "atlas_kv_quant": "auto",
+                "fp8_kv": True,
+                "cache_type_k": "f8_e4m3",
+                "cache_type_v": "f8_e4m3",
                 "cuda_sched": _default_cuda_sched,
                 "boost": True,
                 "boost_level": 2,
                 "expert_k": 5,
                 "ffn_chunk_size": 512,
                 "no_sync_cache": True,
-                "mtp": a_balanced["mtp"],
-                "mtp_loc": a_balanced["mtp_loc"],
-                "mtp_path": a_balanced["mtp_path"],
-                "mtp_draft_n": a_balanced["mtp_draft_n"],
+                "odmoe_quick_evict": True,
+                "mtp": "off",
+                "mtp_loc": None,
+                "mtp_path": None,
+                "mtp_draft_n": 0,
                 "aexp_path": a_balanced["aexp_path"],
-                "mtp_aexp_path": a_balanced["mtp_aexp_path"],
+                "mtp_aexp_path": None,
                 "atlas_car": True,
                 "atlas_car_ratio": 2.0,
                 "atlas_coldcap": False,
                 "atlas_relax_alpha": 0.0,
                 "atlas_entropy_k1": False,
-                "atlas_cuda_graph": False,
+                "atlas_usage_path": "",
+                "atlas_export_json": "",
+                "atlas_pilot_lookahead": True,
+                "atlas_coexec_overlap": is_35b,
+                "atlas_cuda_graph": is_35b,
+                "atlas_adaptive_draft": False,
                 "aggressive_prefetch": False,
                 "odmoe_lead": 2,
                 "prefetch_candidates": 10,
@@ -860,30 +1056,37 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
             "name": (
                 "Maksimum Hız (Tam VRAM MTP)"
                 if is_36b_emb_mtp
-                else ("Maksimum Hız (PLD++ Turbo)" if is_36b else "Maksimum Hız (Hybrid MTP)")
+                else ("Maksimum Hız (PLD++ Turbo)" if is_35b else ("Maksimum Hız (122B Güvenli)" if is_122b else "Maksimum Hız (Hybrid MTP)"))
             ),
             "badge": vel_badge,
-            "quality_note": "Hafif ödün (JSON/kod dışı esnek doğrulama)",
+            "quality_note": "MTP kapalı — tam kalite" if is_122b else "Hafif ödün (JSON/kod dışı esnek doğrulama)",
             "hardware_note": vel_hw,
             "description": (
-                "36B için 2-havuzlu opt2a .aexp, Tam VRAM blk.40 NextN MTP (K=2, n=2, ~364 MiB VRAM), ColdCap ve SyntaxGuard korumalı esnek doğrulama (α=0.25) ile en yüksek hızı sağlar."
+                f"36B için opt2a .aexp, Tam VRAM blk.40 NextN MTP (n=2), PILOT-Next, Adaptive Draft, {'CUDA Graph MoE' if is_win else 'Co-Exec Overlap'}, FP8 KV ve α=0.25 SyntaxGuard ile yüksek hız sağlar."
                 if is_36b_emb_mtp
                 else (
-                    "36B için 2-havuzlu opt2a .aexp, 0-VRAM PLD++ (n=3), ColdCap ve SyntaxGuard korumalı esnek doğrulama (α=0.25) ile ek VRAM harcamadan yüksek hız sağlar."
-                    if is_36b
-                    else "blk.48 Hybrid-Lite MTP (K=2, Q2_0 .aexp), PLD++ N-gram yedekleyici, 512E korumalı CAR/ColdCap ve SyntaxGuard korumalı doğrulama (α=0.10) ile yüksek hız ve uzun bağlam tutarlılığı sağlar."
+                    f"36B için opt2a .aexp, 0-VRAM PLD++ (n=3), PILOT-Next, Adaptive Draft, {'CUDA Graph MoE' if is_win else 'Co-Exec Overlap'}, FP8 KV ve α=0.25 SyntaxGuard ile yüksek hız sağlar."
+                    if is_35b
+                    else (
+                        "122B için güvenli yüksek hız: MTP kapalı, PILOT-Next lookahead, CAR R=1.8, ColdCap ve FP8 KV kullanır."
+                        if is_122b
+                        else "38B için opt2a .aexp + blk.48 Q2_0 MTP (n=3), PILOT-Next, Adaptive Draft, CAR R=1.8, ColdCap, α=0.10 SyntaxGuard ve FP8 KV ile yüksek hız sağlar."
+                    )
                 )
             ),
             "overrides": {
                 "threads": 8,
                 "gpu": True,
                 "gpu_layers": None,
+                "vram_cache": 3200,
                 "vram_layer_cap": "auto",
                 "ram_lock_policy": "auto",
+                "prompt_cache_mb": 1024,
                 "ctx_size": 65536,
-                "fp8_kv": None,
-                "cache_type_k": None,
-                "cache_type_v": None,
+                "atlas_kv_quant": "auto",
+                "fp8_kv": True,
+                "cache_type_k": "f8_e4m3",
+                "cache_type_v": "f8_e4m3",
                 "cuda_sched": _default_cuda_sched,
                 "boost": True,
                 "boost_level": 2,
@@ -891,18 +1094,23 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
                 "ffn_chunk_size": 512,
                 "no_sync_cache": True,
                 "odmoe_quick_evict": False,
-                "mtp": a_velocity["mtp"],
-                "mtp_loc": a_velocity["mtp_loc"],
-                "mtp_path": a_velocity["mtp_path"],
-                "mtp_draft_n": a_velocity["mtp_draft_n"],
-                "aexp_path": a_velocity["aexp_path"],
-                "mtp_aexp_path": a_velocity["mtp_aexp_path"],
+                "mtp": vel_mtp,
+                "mtp_loc": vel_mtp_loc,
+                "mtp_path": vel_mtp_path,
+                "mtp_draft_n": vel_mtp_draft_n,
+                "aexp_path": vel_aexp_path,
+                "mtp_aexp_path": vel_mtp_aexp_path,
                 "atlas_car": True,
-                "atlas_car_ratio": 2.0 if is_36b else 1.8,
+                "atlas_car_ratio": 2.0 if is_35b else 1.8,
                 "atlas_coldcap": True,
-                "atlas_relax_alpha": 0.25 if is_36b else 0.10,
+                "atlas_relax_alpha": 0.25 if is_35b else (0.10 if is_38b else 0.0),
                 "atlas_entropy_k1": False,
-                "atlas_cuda_graph": True if is_36b else False,
+                "atlas_usage_path": "",
+                "atlas_export_json": "",
+                "atlas_pilot_lookahead": True,
+                "atlas_coexec_overlap": (not is_win) if is_35b else False,
+                "atlas_cuda_graph": True if (is_35b or is_38b) else False,
+                "atlas_adaptive_draft": False if is_122b else True,
                 "aggressive_prefetch": False,
                 "odmoe_lead": 2,
                 "prefetch_candidates": 10,
@@ -922,12 +1130,15 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
                 "threads": 8,
                 "gpu": True,
                 "gpu_layers": None,
+                "vram_cache": 3200,
                 "vram_layer_cap": "auto",
                 "ram_lock_policy": "auto",
+                "prompt_cache_mb": 1024,
                 "ctx_size": 65536,
-                "fp8_kv": None,
-                "cache_type_k": None,
-                "cache_type_v": None,
+                "atlas_kv_quant": "turbo4" if od_35b_turbo4 else "auto",
+                "fp8_kv": None if od_35b_turbo4 else True,
+                "cache_type_k": None if od_35b_turbo4 else "f8_e4m3",
+                "cache_type_v": None if od_35b_turbo4 else "f8_e4m3",
                 "cuda_sched": _default_cuda_sched,
                 "boost": True,
                 "boost_level": 2,
@@ -935,18 +1146,23 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
                 "ffn_chunk_size": 512,
                 "no_sync_cache": True,
                 "odmoe_quick_evict": False,
-                "mtp": a_overdrive["mtp"],
-                "mtp_loc": a_overdrive["mtp_loc"],
-                "mtp_path": a_overdrive["mtp_path"],
-                "mtp_draft_n": a_overdrive["mtp_draft_n"],
-                "aexp_path": a_overdrive["aexp_path"],
-                "mtp_aexp_path": a_overdrive["mtp_aexp_path"],
+                "mtp": od_mtp,
+                "mtp_loc": od_mtp_loc,
+                "mtp_path": od_mtp_path,
+                "mtp_draft_n": od_mtp_draft_n,
+                "aexp_path": od_aexp_path,
+                "mtp_aexp_path": od_mtp_aexp_path,
                 "atlas_car": True,
-                "atlas_car_ratio": 2.4 if is_36b else 2.0,
+                "atlas_car_ratio": 2.4 if is_35b else 2.0,
                 "atlas_coldcap": True,
-                "atlas_relax_alpha": 0.30 if is_36b else 0.15,
-                "atlas_entropy_k1": True if is_36b else False,
-                "atlas_cuda_graph": True if is_36b else False,
+                "atlas_relax_alpha": 0.30 if is_35b else (0.15 if is_38b else 0.0),
+                "atlas_entropy_k1": True if is_35b else False,
+                "atlas_usage_path": "",
+                "atlas_export_json": "",
+                "atlas_pilot_lookahead": True,
+                "atlas_coexec_overlap": (not is_win) if is_35b else False,
+                "atlas_cuda_graph": True if (is_35b or is_38b) else False,
+                "atlas_adaptive_draft": False if is_122b else True,
                 "aggressive_prefetch": True,
                 "odmoe_lead": 4,
                 "prefetch_candidates": 16,
@@ -956,35 +1172,48 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
         },
         {
             "id": "long_context",
-            "name": "Uzun Bağlam (FP8 KV)",
-            "badge": "FP8 E4M3 KV",
+            "name": "Uzun Bağlam (Turbo4 131K KV)",
+            "badge": "Turbo4 KV",
             "quality_note": "Tam orijinal yönlendirme (MTP & CAR kapalı)",
-            "hardware_note": "FP8 E4M3 KV cache + FFN 512 chunk + 1024 MB PrefixCache",
-            "description": "131K bağlam penceresi (8 GB VRAM'li Qwen3.8'de otomatik güvenli 64K sınırı), FP8 E4M3 KV sıkıştırma, 512-token FFN chunk ve büyük çoklu oturum kod tabanları için 1024 MB hiyerarşik PrefixCache.",
+            "hardware_note": "Turbo4 (Q4_0 + Hadamard FA) KV + PILOT-Next + 1024 MB PrefixCache",
+            "description": "131K bağlam penceresi: v0.18.0 TurboQuant-Hadamard Q4_0 (turbo4) KV sıkıştırma ile 8 GB VRAM'li 38B dahil 131K'ya kadar OOM olmadan çalışır; kayıpsız .aexp, PILOT-Next ve 1024 MB PrefixCache kullanır.",
             "overrides": {
                 "threads": 8,
                 "gpu": True,
                 "gpu_layers": None,
+                "vram_cache": 3200,
+                "vram_layer_cap": "auto",
+                "ram_lock_policy": "auto",
                 "ctx_size": 131072,
-                "fp8_kv": True,
-                "cache_type_k": "f8_e4m3",
-                "cache_type_v": "f8_e4m3",
-                "cuda_sched": "yield",
+                "atlas_kv_quant": "turbo4",
+                "fp8_kv": None,
+                "cache_type_k": None,
+                "cache_type_v": None,
+                "cuda_sched": _default_cuda_sched,
                 "prompt_cache_mb": 1024,
                 "ffn_chunk_size": 512,
+                "no_sync_cache": True,
+                "odmoe_quick_evict": True,
                 "boost": True,
                 "boost_level": 2,
+                "expert_k": 5,
                 "mtp": "off",
                 "mtp_loc": None,
                 "mtp_path": None,
-                "mtp_draft_n": 2,
-                "aexp_path": None,
+                "mtp_draft_n": 0,
+                "aexp_path": a_lossless["aexp_path"] if a_lossless["aexp_path"] else None,
                 "mtp_aexp_path": None,
                 "atlas_car": False,
+                "atlas_car_ratio": 2.0,
                 "atlas_coldcap": False,
                 "atlas_relax_alpha": 0.0,
                 "atlas_entropy_k1": False,
-                "atlas_cuda_graph": False,
+                "atlas_usage_path": "",
+                "atlas_export_json": "",
+                "atlas_pilot_lookahead": True,
+                "atlas_coexec_overlap": is_35b,
+                "atlas_cuda_graph": is_35b,
+                "atlas_adaptive_draft": False,
                 "aggressive_prefetch": False,
                 "odmoe_lead": 2,
                 "prefetch_candidates": 10,
@@ -997,8 +1226,8 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
             "name": "Güvenli Düşük VRAM (8GB Koruma)",
             "badge": "8GB Koruma",
             "quality_note": "Tam kalite — masaüstü/VRAM taşma riski sıfır",
-            "hardware_note": "1 GPU MoE katmanı + 1536 MiB VRAM cache + FP8 KV",
-            "description": "Muhafazakâr 1 GPU katmanı, 1536 MiB VRAM önbelleği ve FP8 KV ile 8 GB GPU'larda masaüstü kompozitör veya başka GPU uygulamaları çalışırken bile sıfır OOM riskiyle kararlı çalışır.",
+            "hardware_note": "1 GPU MoE katmanı + 1536 MiB VRAM cache + FP8 KV + Boost L1",
+            "description": "Muhafazakâr 1 GPU katmanı, 1536 MiB VRAM önbelleği, 32K bağlam, Boost Level 1 ve FP8 KV ile 8 GB GPU'larda masaüstü kompozitör veya başka GPU uygulamaları çalışırken bile sıfır OOM riskiyle kararlı çalışır.",
             "overrides": {
                 "threads": 8,
                 "gpu": True,
@@ -1006,25 +1235,36 @@ def get_presets(model_path: Optional[str] = None, model_alias: Optional[str] = N
                 "vram_cache": 1536,
                 "vram_layer_cap": "1",
                 "ram_lock_policy": "auto",
+                "prompt_cache_mb": 512,
                 "ctx_size": 32768,
+                "atlas_kv_quant": "fp8",
                 "fp8_kv": True,
                 "cache_type_k": "f8_e4m3",
                 "cache_type_v": "f8_e4m3",
-                "cuda_sched": "yield",
+                "cuda_sched": _default_cuda_sched,
                 "boost": True,
                 "boost_level": 1,
                 "expert_k": 5,
+                "ffn_chunk_size": 512,
+                "no_sync_cache": True,
+                "odmoe_quick_evict": True,
                 "mtp": "off",
                 "mtp_loc": None,
                 "mtp_path": None,
-                "mtp_draft_n": 2,
+                "mtp_draft_n": 0,
                 "aexp_path": None,
                 "mtp_aexp_path": None,
                 "atlas_car": False,
+                "atlas_car_ratio": 2.0,
                 "atlas_coldcap": False,
                 "atlas_relax_alpha": 0.0,
                 "atlas_entropy_k1": False,
+                "atlas_usage_path": "",
+                "atlas_export_json": "",
+                "atlas_pilot_lookahead": False,
+                "atlas_coexec_overlap": False,
                 "atlas_cuda_graph": False,
+                "atlas_adaptive_draft": False,
                 "aggressive_prefetch": False,
                 "odmoe_lead": 2,
                 "prefetch_candidates": 10,

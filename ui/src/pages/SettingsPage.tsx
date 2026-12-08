@@ -85,7 +85,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
 
   const applyPreset = (p: ConfigPreset) => {
     setActivePreset(p.id);
-    setDraft((prev) => ({ ...prev, ...p.overrides }));
+    setDraft((prev) => {
+      const next: Record<string, unknown> = { ...prev, ...p.overrides };
+      if ('mtp' in p.overrides && !('mtp_mode' in p.overrides)) {
+        next.mtp_mode = null;
+      }
+      return next;
+    });
     setRawNumberInputs({});
     setToast({ kind: 'ok', msg: `Preset "${p.name}" staged. Save or Save & Restart to apply.` });
   };
@@ -668,7 +674,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ onApplied }) => {
               <span>KV:</span>
               <select
                 value={String(draft.atlas_kv_quant ?? 'auto')}
-                onChange={(e) => setField('atlas_kv_quant', e.target.value)}
+                onChange={(e) => {
+                  const kv = e.target.value;
+                  setActivePreset('custom');
+                  setDraft((prev) => ({
+                    ...prev,
+                    atlas_kv_quant: kv,
+                    ...(kv === 'turbo4' || kv === 'turbo3'
+                      ? { fp8_kv: null, cache_type_k: null, cache_type_v: null }
+                      : {}),
+                  }));
+                }}
                 className="rounded-full px-2.5 py-1 text-[11px] font-mono-num focus:outline-none"
                 style={{
                   background: 'var(--td-surface-2)',

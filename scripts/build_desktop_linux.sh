@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-TENDOU_VERSION="0.18.0-stable"
+TENDOU_VERSION="0.19.0-stable"
 if [ -f VERSION.txt ]; then
     TENDOU_VERSION="$(tr -d '\r\n' < VERSION.txt)"
 fi

@@ -997,6 +997,21 @@ inline ZeroCopyHotRamPlan compute_zero_copy_hot_ram_plan(
     return plan;
 }
 
+#ifndef ATLAS_VRAM_SLOT_META_DEFINED
+#define ATLAS_VRAM_SLOT_META_DEFINED
+typedef struct AtlasVramSlotMeta {
+    uint32_t gate_off;
+    uint32_t up_off;
+    uint32_t down_off;
+    int16_t  gate_type;
+    int16_t  up_type;
+    int16_t  down_type;
+    uint16_t pad;
+} AtlasVramSlotMeta;
+#endif
+
+static_assert(sizeof(AtlasVramSlotMeta) == 20, "AtlasVramSlotMeta must be 20 bytes");
+
 // ---------------------------------------------------------------------------
 // Phase 18 WP3: Race-Free 3-Tensor Async NVMe -> Tier-0 VRAM Reservation
 // ---------------------------------------------------------------------------
@@ -1010,14 +1025,35 @@ struct AsyncVramReservation {
 };
 
 // ---------------------------------------------------------------------------
-// Phase 0.2 + 1.3 (tandem.cpp 13 Nov): Unified Real Tier-0 CUDA + Tier-1 RAM Cache
+// Phase 0.2 + 1.3 + v0.19 .aexp v2: Unified Real Dual-Pool Tier-0 CUDA + Tier-1 RAM Cache
 // Backed by genuine CUdeviceptr VRAM and mlock/VirtualLock DDR5 expert weight storage.
 // ---------------------------------------------------------------------------
 class UnifiedTieredExpertCache {
 public:
-    static constexpr int MAX_LAYERS  = 128;
-    static constexpr int MAX_EXPERTS = 512;
+    static constexpr int     MAX_LAYERS            = 128;
+    static constexpr int     MAX_EXPERTS           = 512;
+    static constexpr int32_t ATLAS_VRAM_POOL_SHIFT = 24;
+    static constexpr int32_t ATLAS_VRAM_SLOT_MASK  = 0x00FFFFFF;
     using AsyncVramReservation = atlas::AsyncVramReservation;
+
+    static inline int32_t pack_vram_slot(int pool_id, int slot_idx) noexcept {
+        return ((pool_id & 1) << ATLAS_VRAM_POOL_SHIFT) | (slot_idx & ATLAS_VRAM_SLOT_MASK);
+    }
+    static inline int unpack_vram_pool(int32_t packed) noexcept {
+        return (packed >> ATLAS_VRAM_POOL_SHIFT) & 1;
+    }
+    static inline int unpack_vram_slot(int32_t packed) noexcept {
+        return packed & ATLAS_VRAM_SLOT_MASK;
+    }
+
+    struct ExternalExpertInfo {
+        const void * ptrs[3]     = { nullptr, nullptr, nullptr };
+        size_t       sizes[3]    = { 0, 0, 0 };
+        int32_t      types[3]    = { -1, -1, -1 };
+        bool         aligned_256 = false;
+        size_t       total_256   = 0;
+        bool         host_pinned = false;
+    };
 
     struct ExpertTensorView {
         const uint8_t * gate_host = nullptr;
@@ -1083,19 +1119,109 @@ public:
               size_t ram_budget_bytes,
               size_t slot_stride_bytes,
               float crf_half_life = 128.0f) {
+        return init_dual_vram(
+            vram_budget_bytes,
+            ram_budget_bytes,
+            slot_stride_bytes,
+            slot_stride_bytes,
+            1.0,
+            crf_half_life);
+    }
+
+    // .aexp v2 Dual-Pool Tier-0 VRAM Slab Arena:
+    // pool[0] = small (256B-aligned median expert size), pool[1] = large (256B-aligned max expert size).
+    // Automatically collapses to 1 pool if small_stride >= 0.85 * large_stride or budget cannot fit both.
+    bool init_dual_vram(size_t vram_budget_bytes,
+                        size_t ram_budget_bytes,
+                        size_t small_stride_bytes,
+                        size_t large_stride_bytes,
+                        double small_expert_fraction = 0.75,
+                        float crf_half_life = 128.0f) {
         std::lock_guard<std::mutex> lk(mtx_);
         shutdown_unlocked();
 
-        slot_stride_bytes_ = align256(std::max<size_t>(4096, slot_stride_bytes));
+        const size_t large_s = align256(std::max<size_t>(4096, std::max(small_stride_bytes, large_stride_bytes)));
+        size_t small_s = align256(std::max<size_t>(4096, small_stride_bytes));
+        if (small_s > large_s) small_s = large_s;
+        slot_stride_bytes_ = large_s;
         mailbox_.init();
 
-        // 1. Real Tier-0 CUDA VRAM Arena
-        const int v_slots = int(vram_budget_bytes / slot_stride_bytes_);
-        if (v_slots > 0) {
-            vram_dev_base_ = CudaDriverMemBridge::alloc_device(size_t(v_slots) * slot_stride_bytes_);
+        const bool want_dual = (small_s * 100ULL < large_s * 85ULL) &&
+                               (vram_budget_bytes >= small_s + large_s);
+
+        // 1. Real Tier-0 CUDA VRAM Arena (single or dual slab pools backed by 1 contiguous allocation)
+        int slots_0 = 0;
+        int slots_1 = 0;
+        size_t stride_0 = large_s;
+        size_t stride_1 = 0;
+        if (want_dual) {
+            const double f_s = std::clamp(small_expert_fraction, 0.05, 0.95);
+            const double w_s = f_s * double(small_s);
+            const double w_l = (1.0 - f_s) * double(large_s);
+            double small_budget_frac = w_s / std::max(1.0, w_s + w_l);
+            // Honor v2 hot-weighted pool priority while keeping both pools non-empty (8%-92% VRAM)
+            small_budget_frac = std::clamp(small_budget_frac, 0.08, 0.92);
+            const size_t budget_0 = size_t(double(vram_budget_bytes) * small_budget_frac);
+            slots_0 = int(budget_0 / small_s);
+            const size_t rem = (size_t(slots_0) * small_s <= vram_budget_bytes)
+                ? (vram_budget_bytes - size_t(slots_0) * small_s)
+                : 0;
+            slots_1 = int(rem / large_s);
+            if (slots_1 == 0 && vram_budget_bytes >= small_s + large_s) {
+                slots_1 = 1;
+                slots_0 = int((vram_budget_bytes - large_s) / small_s);
+            }
+            if (slots_0 == 0 && vram_budget_bytes >= small_s + large_s) {
+                slots_0 = 1;
+                slots_1 = int((vram_budget_bytes - small_s) / large_s);
+            }
+            const size_t used_b = size_t(slots_0) * small_s + size_t(slots_1) * large_s;
+            if (vram_budget_bytes > used_b) {
+                slots_0 += int((vram_budget_bytes - used_b) / small_s);
+            }
+            if (slots_0 > 0 && slots_1 > 0) {
+                stride_0 = small_s;
+                stride_1 = large_s;
+            } else {
+                slots_0 = int(vram_budget_bytes / large_s);
+                slots_1 = 0;
+                stride_0 = large_s;
+                stride_1 = 0;
+            }
+        } else {
+            slots_0 = int(vram_budget_bytes / large_s);
+            slots_1 = 0;
+            stride_0 = large_s;
+            stride_1 = 0;
+        }
+
+        const size_t pool0_bytes = size_t(slots_0) * stride_0;
+        const size_t pool1_bytes = size_t(slots_1) * stride_1;
+        const size_t total_vram_bytes = pool0_bytes + pool1_bytes;
+        if (total_vram_bytes > 0) {
+            vram_dev_base_ = CudaDriverMemBridge::alloc_device(total_vram_bytes);
             if (vram_dev_base_ != 0) {
-                vram_slots_ = v_slots;
-                vram_policy_.init(v_slots, crf_half_life);
+                vram_total_bytes_ = total_vram_bytes;
+                dual_vram_pool_   = (slots_1 > 0 && stride_1 > 0);
+                vram_slots_       = slots_0 + slots_1;
+
+                vram_pools_[0].dev_base = vram_dev_base_;
+                vram_pools_[0].stride   = stride_0;
+                vram_pools_[0].n_slots  = slots_0;
+                vram_pools_[0].policy.init(slots_0, crf_half_life);
+                vram_pools_[0].slot_meta.assign(size_t(slots_0), AtlasVramSlotMeta{0, 0, 0, -1, -1, -1, 0});
+                vram_pools_[0].meta_dirty = false;
+
+                if (dual_vram_pool_) {
+                    vram_pools_[1].dev_base = vram_dev_base_ + pool0_bytes;
+                    vram_pools_[1].stride   = stride_1;
+                    vram_pools_[1].n_slots  = slots_1;
+                    vram_pools_[1].policy.init(slots_1, crf_half_life);
+                    vram_pools_[1].slot_meta.assign(size_t(slots_1), AtlasVramSlotMeta{0, 0, 0, -1, -1, -1, 0});
+                    vram_pools_[1].meta_dirty = false;
+                } else {
+                    vram_pools_[1] = VramPool{};
+                }
                 h2d_stream_ = CudaDriverMemBridge::create_stream(true);
             }
         }
@@ -1122,6 +1248,9 @@ public:
         touched_pairs_.clear();
         step_.store(0, std::memory_order_relaxed);
         forward_pass_active_.store(false, std::memory_order_release);
+        h2d_1copy_uploads_.store(0, std::memory_order_relaxed);
+        h2d_3copy_uploads_.store(0, std::memory_order_relaxed);
+        h2d_pinned_uploads_.store(0, std::memory_order_relaxed);
         initialized_ = true;
         return true;
     }
@@ -1156,13 +1285,25 @@ public:
         return nullptr;
     }
 
-    inline uint64_t get_vram_slot_dev_ptr(int slot, int layer, int kind) const {
-        if (!vram_dev_base_ || slot < 0 || slot >= vram_slots_ || layer < 0 || layer >= MAX_LAYERS) return 0;
+    inline uint64_t get_vram_slot_dev_ptr(int packed_slot, int layer, int kind) const {
+        if (!vram_dev_base_ || packed_slot < 0 || layer < 0 || layer >= MAX_LAYERS) return 0;
+        const int pool_id  = unpack_vram_pool(packed_slot);
+        const int slot_idx = unpack_vram_slot(packed_slot);
+        if (pool_id < 0 || pool_id >= 2 || (!dual_vram_pool_ && pool_id != 0)) return 0;
+        const VramPool & vp = vram_pools_[pool_id];
+        if (!vp.dev_base || slot_idx < 0 || slot_idx >= vp.n_slots) return 0;
+        const uint64_t base_dev = vp.dev_base + size_t(slot_idx) * vp.stride;
+        if (size_t(slot_idx) < vp.slot_meta.size() && vp.slot_meta[size_t(slot_idx)].gate_type >= 0) {
+            const AtlasVramSlotMeta & sm = vp.slot_meta[size_t(slot_idx)];
+            if (kind == 0) return base_dev + sm.gate_off;
+            if (kind == 1) return base_dev + sm.up_off;
+            if (kind == 2) return base_dev + sm.down_off;
+            return 0;
+        }
         const LayerMeta & m = layer_meta_[layer];
-        const size_t base_off = size_t(slot) * slot_stride_bytes_;
-        if (kind == 0) return vram_dev_base_ + base_off;
-        if (kind == 1) return vram_dev_base_ + base_off + align256(m.gate_expert_bytes);
-        if (kind == 2) return vram_dev_base_ + base_off + align256(m.gate_expert_bytes) + align256(m.up_expert_bytes);
+        if (kind == 0) return base_dev;
+        if (kind == 1) return base_dev + align256(m.gate_expert_bytes);
+        if (kind == 2) return base_dev + align256(m.gate_expert_bytes) + align256(m.up_expert_bytes);
         return 0;
     }
 
@@ -1180,8 +1321,9 @@ public:
         on_vram_event_ = std::move(cb);
     }
 
-    using ExternalExpertSourceFn = std::function<bool(int layer, int expert, const void * out_ptrs[3], size_t out_sizes[3])>;
-    using ExternalExpertLeaseFn = std::function<int64_t(int layer, int expert, const void * out_ptrs[3], size_t out_sizes[3])>;
+    using ExternalExpertSourceFn  = std::function<bool(int layer, int expert, const void * out_ptrs[3], size_t out_sizes[3])>;
+    using ExternalExpertLeaseFn   = std::function<int64_t(int layer, int expert, const void * out_ptrs[3], size_t out_sizes[3])>;
+    using ExternalExpertLeaseExFn = std::function<int64_t(int layer, int expert, ExternalExpertInfo & out_info)>;
     using ExternalExpertReleaseFn = std::function<void(int64_t lease_token)>;
 
     void set_external_expert_source(ExternalExpertSourceFn fn) {
@@ -1193,6 +1335,12 @@ public:
         std::lock_guard<std::mutex> lk(mtx_);
         external_expert_lease_   = std::move(lease_fn);
         external_expert_release_ = std::move(release_fn);
+    }
+
+    void set_external_expert_lease_ex(ExternalExpertLeaseExFn lease_ex_fn, ExternalExpertReleaseFn release_fn) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        external_expert_lease_ex_ = std::move(lease_ex_fn);
+        external_expert_release_  = std::move(release_fn);
     }
 
     // Phase 18 WP1.2: Layer-concentrated Tier-0 VRAM mask (default ~0ULL = all layers)
@@ -1237,7 +1385,9 @@ public:
         for (int l = 0; l < lim; ++l) {
             const LayerMeta & m = layer_meta_[l];
             const size_t sb = m.slot_bytes();
-            if (sb == 0 || sb > slot_stride_bytes_ || m.gate_type < 0 || m.up_type < 0 || m.down_type < 0) {
+            const bool types_ok = (m.gate_type >= 0 && m.up_type >= 0 && m.down_type >= 0) ||
+                                  (m.gate_type < 0 && m.up_type < 0 && m.down_type < 0 && m.n_embd > 0 && m.n_ff > 0);
+            if (sb == 0 || sb > slot_stride_bytes_ || !types_ok) {
                 continue;
             }
             const double h = double(layer_hits[l]);
@@ -1274,31 +1424,37 @@ public:
         if (forward_pass_active_.load(std::memory_order_acquire)) return 0;
         std::lock_guard<std::mutex> lk(mtx_);
         if (!initialized_ || !has_real_vram()) return 0;
-        const int pressure_thresh = std::max(8, vram_policy_.max_slots() / 16);
-        if (vram_policy_.free_slots() >= pressure_thresh) {
-            return 0;
-        }
         int evicted = 0;
         const uint64_t cur_step = step_.load(std::memory_order_acquire);
-        auto protect_others = [&](int l, int e) -> bool {
-            if (l != completed_layer) return true;
-            if (e >= 0 && e < MAX_EXPERTS && step_hits_[l][e] > 0) return true;
-            const int slot = vram_policy_.lookup_slot(l, e);
-            const auto * node = vram_policy_.get_node(slot);
-            if (node && (node->cls >= 2 || (cur_step >= node->last_step && (cur_step - node->last_step) <= 8ULL))) {
-                return true;
+        const int n_pools = dual_vram_pool_ ? 2 : 1;
+        for (int p = 0; p < n_pools && evicted < max_evict; ++p) {
+            VramPool & vp = vram_pools_[p];
+            if (vp.n_slots <= 0) continue;
+            const int pressure_thresh = std::max(8, vp.policy.max_slots() / 16);
+            if (vp.policy.free_slots() >= pressure_thresh) {
+                continue;
             }
-            return false;
-        };
-        for (int i = 0; i < max_evict; ++i) {
-            int ev_l = -1, ev_e = -1;
-            const int ev = vram_policy_.evict_victim(protect_others, &ev_l, &ev_e, cur_step);
-            if (ev < 0) break;
-            if (ev_l >= 0 && ev_l < MAX_LAYERS && ev_e >= 0 && ev_e < MAX_EXPERTS) {
-                vram_lut_[ev_l][ev_e].store(-1, std::memory_order_release);
-                lut_dirty_.store(true, std::memory_order_release);
-                if (on_vram_event_) on_vram_event_(ev_l, ev_e, ev, false);
-                ++evicted;
+            auto protect_others = [&](int l, int e) -> bool {
+                if (l != completed_layer) return true;
+                if (e >= 0 && e < MAX_EXPERTS && step_hits_[l][e] > 0) return true;
+                const int slot = vp.policy.lookup_slot(l, e);
+                const auto * node = vp.policy.get_node(slot);
+                if (node && (node->cls >= 2 || (cur_step >= node->last_step && (cur_step - node->last_step) <= 8ULL))) {
+                    return true;
+                }
+                return false;
+            };
+            while (evicted < max_evict) {
+                int ev_l = -1, ev_e = -1;
+                const int ev = vp.policy.evict_victim(protect_others, &ev_l, &ev_e, cur_step);
+                if (ev < 0) break;
+                if (ev_l >= 0 && ev_l < MAX_LAYERS && ev_e >= 0 && ev_e < MAX_EXPERTS) {
+                    const int32_t packed_ev = pack_vram_slot(p, ev);
+                    vram_lut_[ev_l][ev_e].store(-1, std::memory_order_release);
+                    lut_dirty_.store(true, std::memory_order_release);
+                    if (on_vram_event_) on_vram_event_(ev_l, ev_e, packed_ev, false);
+                    ++evicted;
+                }
             }
         }
         return evicted;
@@ -1335,12 +1491,14 @@ public:
 
         const LayerMeta & m = layer_meta_[layer];
         const size_t needed = m.slot_bytes();
-        if (needed == 0 || needed > slot_stride_bytes_) return out;
+        const int pool_id = select_vram_pool_for_bytes(needed);
+        if (pool_id < 0) return out;
+        VramPool & vp = vram_pools_[pool_id];
 
         if (vram_lut_[layer][expert].load(std::memory_order_acquire) >= 0) return out;
-        if (vram_policy_.is_reserved_key(layer, expert)) return out;
+        if (is_reserved_any_pool_unlocked(layer, expert)) return out;
 
-        if (vram_policy_.free_slots() == 0) {
+        if (vp.policy.free_slots() == 0) {
             if (!allow_evict || forward_pass_active_.load(std::memory_order_acquire)) {
                 return out; // Never evict a live VRAM slot mid-forward-pass
             }
@@ -1351,23 +1509,24 @@ public:
                 return is_protected && is_protected(l, e);
             };
             int ev_l = -1, ev_e = -1;
-            const int ev = vram_policy_.evict_victim(
+            const int ev = vp.policy.evict_victim(
                 effective_protected, &ev_l, &ev_e, step_.load(std::memory_order_acquire));
             if (ev < 0) {
                 return out; // All VRAM slots are in-flight reserved or protected
             }
             if (ev_l >= 0 && ev_l < MAX_LAYERS && ev_e >= 0 && ev_e < MAX_EXPERTS) {
+                const int32_t packed_ev = pack_vram_slot(pool_id, ev);
                 vram_lut_[ev_l][ev_e].store(-1, std::memory_order_release);
                 lut_dirty_.store(true, std::memory_order_release);
-                if (on_vram_event_) on_vram_event_(ev_l, ev_e, ev, false);
+                if (on_vram_event_) on_vram_event_(ev_l, ev_e, packed_ev, false);
             }
         }
 
-        const int slot = vram_policy_.reserve_free_slot(layer, expert);
-        if (slot < 0) return out;
+        const int slot_idx = vp.policy.reserve_free_slot(layer, expert);
+        if (slot_idx < 0) return out;
 
-        const uint64_t dev_base = vram_dev_base_ + size_t(slot) * slot_stride_bytes_;
-        out.slot        = slot;
+        const uint64_t dev_base = vp.dev_base + size_t(slot_idx) * vp.stride;
+        out.slot        = pack_vram_slot(pool_id, slot_idx);
         out.layer       = layer;
         out.expert      = expert;
         out.dev_ptrs[0] = dev_base;
@@ -1380,35 +1539,57 @@ public:
     }
 
     // Finalize an async NVMe -> VRAM promotion after CUDA DMA event completes.
-    bool commit_async_vram_slot(int layer, int expert, int slot) {
-        if (layer < 0 || layer >= MAX_LAYERS || expert < 0 || expert >= MAX_EXPERTS) return false;
+    bool commit_async_vram_slot(int layer, int expert, int packed_slot) {
+        if (layer < 0 || layer >= MAX_LAYERS || expert < 0 || expert >= MAX_EXPERTS || packed_slot < 0) return false;
 
         std::lock_guard<std::mutex> lk(mtx_);
         if (!initialized_ || !has_real_vram()) return false;
-        if (slot < 0 || slot >= vram_slots_) return false;
+        const int pool_id  = unpack_vram_pool(packed_slot);
+        const int slot_idx = unpack_vram_slot(packed_slot);
+        if (pool_id < 0 || pool_id >= 2 || (!dual_vram_pool_ && pool_id != 0)) return false;
+        VramPool & vp = vram_pools_[pool_id];
+        if (slot_idx < 0 || slot_idx >= vp.n_slots) return false;
 
         const uint64_t cur_step = step_.load(std::memory_order_acquire);
         const float boost = layer_importance(layer);
-        if (!vram_policy_.commit_reserved_slot(slot, layer, expert, cur_step, boost)) {
+        if (!vp.policy.commit_reserved_slot(slot_idx, layer, expert, cur_step, boost)) {
             return false;
         }
 
-        vram_lut_[layer][expert].store(slot, std::memory_order_release);
+        const LayerMeta & m = layer_meta_[layer];
+        if (size_t(slot_idx) < vp.slot_meta.size()) {
+            AtlasVramSlotMeta sm{};
+            sm.gate_off  = 0u;
+            sm.up_off    = uint32_t(m.up_offset());
+            sm.down_off  = uint32_t(m.down_offset());
+            sm.gate_type = int16_t(m.gate_type);
+            sm.up_type   = int16_t(m.up_type);
+            sm.down_type = int16_t(m.down_type);
+            sm.pad       = 0u;
+            vp.slot_meta[size_t(slot_idx)] = sm;
+            vp.meta_dirty = true;
+        }
+
+        vram_lut_[layer][expert].store(packed_slot, std::memory_order_release);
         lut_dirty_.store(true, std::memory_order_release);
         dma_promoted_.fetch_add(1, std::memory_order_relaxed);
-        const LayerMeta & m = layer_meta_[layer];
         h2d_bytes_copied_.fetch_add(
             m.gate_expert_bytes + m.up_expert_bytes + m.down_expert_bytes,
             std::memory_order_relaxed);
-        if (on_vram_event_) on_vram_event_(layer, expert, slot, true);
+        if (on_vram_event_) on_vram_event_(layer, expert, packed_slot, true);
         return true;
     }
 
     // Release an in-flight reserved VRAM slot cleanly on DMA error or shutdown.
-    void abort_async_vram_slot(int slot) {
+    void abort_async_vram_slot(int packed_slot) {
         std::lock_guard<std::mutex> lk(mtx_);
-        if (!initialized_ || slot < 0 || slot >= vram_slots_) return;
-        vram_policy_.abort_reserved_slot(slot);
+        if (!initialized_ || packed_slot < 0) return;
+        const int pool_id  = unpack_vram_pool(packed_slot);
+        const int slot_idx = unpack_vram_slot(packed_slot);
+        if (pool_id < 0 || pool_id >= 2 || (!dual_vram_pool_ && pool_id != 0)) return;
+        VramPool & vp = vram_pools_[pool_id];
+        if (slot_idx < 0 || slot_idx >= vp.n_slots) return;
+        vp.policy.abort_reserved_slot(slot_idx);
     }
 
     bool access_and_promote(int layer, int expert, bool promote_to_ram, bool promote_to_vram,
@@ -1420,7 +1601,11 @@ public:
 
         const int32_t vslot = vram_lut_[layer][expert].load(std::memory_order_acquire);
         if (vslot >= 0) {
-            vram_policy_.touch(vslot, cur_step, boost);
+            const int pid  = unpack_vram_pool(vslot);
+            const int sidx = unpack_vram_slot(vslot);
+            if (pid >= 0 && pid < 2) {
+                vram_pools_[pid].policy.touch(sidx, cur_step, boost);
+            }
             vram_hits_++;
             return true;
         }
@@ -1459,7 +1644,11 @@ public:
         const float boost = layer_importance(layer) * std::max(0.25f, score);
         const int32_t vslot = vram_lut_[layer][expert].load(std::memory_order_acquire);
         if (vslot >= 0) {
-            vram_policy_.touch(vslot, cur_step, boost);
+            const int pid  = unpack_vram_pool(vslot);
+            const int sidx = unpack_vram_slot(vslot);
+            if (pid >= 0 && pid < 2) {
+                vram_pools_[pid].policy.touch(sidx, cur_step, boost);
+            }
             vram_hits_++;
             return;
         }
@@ -1512,8 +1701,10 @@ public:
         int vram_uploaded = 0;
         int ram_uploaded  = 0;
 
-        const bool has_ext_source = (external_expert_lease_ && external_expert_release_) || bool(external_expert_source_);
-        const bool vram_has_free = (vram_policy_.free_slots() > 0);
+        const bool has_ext_source = (external_expert_lease_ex_ && external_expert_release_) ||
+                                    (external_expert_lease_ && external_expert_release_) ||
+                                    bool(external_expert_source_);
+        const bool vram_has_free = (vram_free_slots_unlocked() > 0);
         const bool ram_has_free  = (ram_policy_.free_slots() > 0);
         const int warm_replace_cap = has_ext_source ? 2 : 6;
         const int warm_vram_cap  = std::min<int>(max_vram_uploads, vram_has_free ? std::min<int>(vram_slots_, 256) : warm_replace_cap);
@@ -1570,7 +1761,7 @@ public:
     /** Seed empty Tier-0 VRAM slots from ranked warm experts without inflating miss counters. */
     size_t seed_vram_from_ranking(const std::vector<std::pair<int, int>> & ranked, size_t max_slots = 0) {
         std::lock_guard<std::mutex> lk(mtx_);
-        if (!initialized_ || !has_real_vram() || vram_policy_.used_slots() > 0 || ranked.empty()) {
+        if (!initialized_ || !has_real_vram() || vram_used_unlocked() > 0 || ranked.empty()) {
             return 0;
         }
         size_t limit = (size_t(vram_slots_) * 60ULL) / 100ULL;
@@ -1583,7 +1774,7 @@ public:
         std::vector<int64_t> active_ext_leases;
         size_t seeded = 0;
         for (const auto & p : ranked) {
-            if (seeded >= limit || vram_policy_.free_slots() == 0) {
+            if (seeded >= limit || vram_free_slots_unlocked() == 0) {
                 break;
             }
             const int l = p.first;
@@ -1711,18 +1902,111 @@ public:
         return false;
     }
 
+    /** Resolve extended host pointers/sizes/types/alignment with explicit external pin lease. */
+    bool acquire_host_expert_lease_ex(int layer, int expert, ExternalExpertInfo & out_info, int64_t * out_lease) const {
+        out_info = ExternalExpertInfo{};
+        if (out_lease) *out_lease = -1;
+        if (!initialized_ || layer < 0 || layer >= MAX_LAYERS || expert < 0 || expert >= MAX_EXPERTS) {
+            return false;
+        }
+        const LayerMeta & m = layer_meta_[layer];
+        const int32_t rslot = ram_lut_[layer][expert].load(std::memory_order_acquire);
+        if (rslot >= 0 && ram_host_base_ &&
+            m.gate_expert_bytes > 0 && m.up_expert_bytes > 0 && m.down_expert_bytes > 0) {
+            const uint8_t * base = ram_host_base_ + size_t(rslot) * slot_stride_bytes_;
+            const size_t off1 = align256(m.gate_expert_bytes);
+            const size_t off2 = off1 + align256(m.up_expert_bytes);
+            out_info.ptrs[0]     = base;
+            out_info.ptrs[1]     = base + off1;
+            out_info.ptrs[2]     = base + off2;
+            out_info.sizes[0]    = m.gate_expert_bytes;
+            out_info.sizes[1]    = m.up_expert_bytes;
+            out_info.sizes[2]    = m.down_expert_bytes;
+            out_info.types[0]    = m.gate_type;
+            out_info.types[1]    = m.up_type;
+            out_info.types[2]    = m.down_type;
+            out_info.aligned_256 = true;
+            out_info.total_256   = off2 + align256(m.down_expert_bytes);
+            out_info.host_pinned = false;
+            return true;
+        }
+        if (external_expert_lease_ex_ && external_expert_release_) {
+            const int64_t tok = external_expert_lease_ex_(layer, expert, out_info);
+            if (tok >= 0) {
+                const bool ok = out_info.ptrs[0] && out_info.ptrs[1] && out_info.ptrs[2] &&
+                                out_info.sizes[0] > 0 && out_info.sizes[1] > 0 && out_info.sizes[2] > 0 &&
+                                out_info.types[0] >= 0 && out_info.types[1] >= 0 && out_info.types[2] >= 0;
+                if (!ok) {
+                    external_expert_release_(tok);
+                    out_info = ExternalExpertInfo{};
+                    return false;
+                }
+                if (out_lease) *out_lease = tok;
+                return true;
+            }
+            return false;
+        }
+        if (acquire_host_expert_lease(layer, expert, out_info.ptrs, out_info.sizes, out_lease)) {
+            out_info.types[0]    = m.gate_type;
+            out_info.types[1]    = m.up_type;
+            out_info.types[2]    = m.down_type;
+            out_info.aligned_256 = false;
+            out_info.total_256   = align256(out_info.sizes[0]) + align256(out_info.sizes[1]) + align256(out_info.sizes[2]);
+            out_info.host_pinned = false;
+            return true;
+        }
+        return false;
+    }
+
     bool has_real_vram() const { return vram_dev_base_ != 0 && vram_slots_ > 0; }
     bool has_real_ram()  const { return ram_host_base_ != nullptr && ram_slots_ > 0; }
+    bool is_dual_vram_pool() const { return dual_vram_pool_; }
     int  vram_slots()    const { return vram_slots_; }
+    int  vram_pool_slots(int pool_id) const {
+        return (pool_id >= 0 && pool_id < 2) ? vram_pools_[pool_id].n_slots : 0;
+    }
+    size_t vram_pool_stride(int pool_id) const {
+        return (pool_id >= 0 && pool_id < 2) ? vram_pools_[pool_id].stride : 0;
+    }
+    uint64_t vram_pool_dev_base(int pool_id) const {
+        return (pool_id >= 0 && pool_id < 2) ? vram_pools_[pool_id].dev_base : 0;
+    }
+    const AtlasVramSlotMeta * vram_pool_slot_meta(int pool_id) const {
+        if (pool_id < 0 || pool_id >= 2 || vram_pools_[pool_id].slot_meta.empty()) return nullptr;
+        return vram_pools_[pool_id].slot_meta.data();
+    }
+    bool copy_vram_pool_slot_meta(int pool_id, std::vector<AtlasVramSlotMeta> & out, bool only_if_dirty = false) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (pool_id < 0 || pool_id >= 2 || vram_pools_[pool_id].slot_meta.empty()) return false;
+        if (only_if_dirty && !vram_pools_[pool_id].meta_dirty) return false;
+        const auto & src = vram_pools_[pool_id].slot_meta;
+        out.resize(src.size());
+        std::memcpy(out.data(), src.data(), src.size() * sizeof(AtlasVramSlotMeta));
+        vram_pools_[pool_id].meta_dirty = false;
+        return true;
+    }
+    bool is_vram_meta_dirty(int pool_id) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return (pool_id >= 0 && pool_id < 2) ? vram_pools_[pool_id].meta_dirty : false;
+    }
+    size_t vram_total_bytes() const { return vram_total_bytes_; }
     int  ram_slots()     const { return ram_slots_; }
-    int  vram_used()     const { return vram_policy_.used_slots(); }
+    int  vram_used()     const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return vram_used_unlocked();
+    }
     int  vram_reserved() const {
         std::lock_guard<std::mutex> lk(mtx_);
-        return vram_policy_.reserved_slots();
+        return vram_pools_[0].policy.reserved_slots() +
+               (dual_vram_pool_ ? vram_pools_[1].policy.reserved_slots() : 0);
     }
-    bool is_vram_slot_reserved(int slot) const {
+    bool is_vram_slot_reserved(int packed_slot) const {
         std::lock_guard<std::mutex> lk(mtx_);
-        return vram_policy_.is_slot_reserved(slot);
+        if (packed_slot < 0) return false;
+        const int pid  = unpack_vram_pool(packed_slot);
+        const int sidx = unpack_vram_slot(packed_slot);
+        if (pid < 0 || pid >= 2 || (!dual_vram_pool_ && pid != 0)) return false;
+        return vram_pools_[pid].policy.is_slot_reserved(sidx);
     }
     int  ram_used()      const { return ram_policy_.used_slots(); }
     size_t slot_stride_bytes() const { return slot_stride_bytes_; }
@@ -1734,6 +2018,14 @@ public:
     uint64_t ram_misses()  const { return ram_misses_; }
     uint64_t h2d_bytes()   const { return h2d_bytes_copied_.load(std::memory_order_relaxed); }
     uint64_t vram_bytes_copied() const { return h2d_bytes_copied_.load(std::memory_order_relaxed); }
+    uint64_t h2d_1copy_uploads()  const { return h2d_1copy_uploads_.load(std::memory_order_relaxed); }
+    uint64_t h2d_3copy_uploads()  const { return h2d_3copy_uploads_.load(std::memory_order_relaxed); }
+    uint64_t h2d_pinned_uploads() const { return h2d_pinned_uploads_.load(std::memory_order_relaxed); }
+    void reset_h2d_stats() noexcept {
+        h2d_1copy_uploads_.store(0, std::memory_order_relaxed);
+        h2d_3copy_uploads_.store(0, std::memory_order_relaxed);
+        h2d_pinned_uploads_.store(0, std::memory_order_relaxed);
+    }
     uint64_t ram_bytes()   const { return ram_bytes_copied_; }
     uint64_t get_dma_promoted() const { return dma_promoted_.load(std::memory_order_relaxed); }
 
@@ -1747,6 +2039,42 @@ public:
     }
 
 private:
+    struct VramPool {
+        uint64_t                       dev_base   = 0;
+        size_t                         stride     = 0;
+        int                            n_slots    = 0;
+        ClassLRUPolicy                 policy;
+        std::vector<AtlasVramSlotMeta> slot_meta;
+        bool                           meta_dirty = false;
+    };
+
+    int select_vram_pool_for_bytes(size_t needed_bytes) const noexcept {
+        if (needed_bytes == 0) return -1;
+        if (vram_pools_[0].n_slots > 0 && vram_pools_[0].dev_base != 0 && needed_bytes <= vram_pools_[0].stride) {
+            return 0;
+        }
+        if (dual_vram_pool_ && vram_pools_[1].n_slots > 0 && vram_pools_[1].dev_base != 0 && needed_bytes <= vram_pools_[1].stride) {
+            return 1;
+        }
+        return -1;
+    }
+
+    bool is_reserved_any_pool_unlocked(int layer, int expert) const {
+        if (vram_pools_[0].policy.is_reserved_key(layer, expert)) return true;
+        if (dual_vram_pool_ && vram_pools_[1].policy.is_reserved_key(layer, expert)) return true;
+        return false;
+    }
+
+    int vram_free_slots_unlocked() const {
+        return vram_pools_[0].policy.free_slots() +
+               (dual_vram_pool_ ? vram_pools_[1].policy.free_slots() : 0);
+    }
+
+    int vram_used_unlocked() const {
+        return vram_pools_[0].policy.used_slots() +
+               (dual_vram_pool_ ? vram_pools_[1].policy.used_slots() : 0);
+    }
+
     mutable std::mutex mtx_;
     bool initialized_ = false;
     std::atomic<uint64_t> step_{0};
@@ -1754,9 +2082,11 @@ private:
     size_t slot_stride_bytes_ = 0;
 
     int vram_slots_ = 0;
+    size_t vram_total_bytes_ = 0;
     uint64_t vram_dev_base_ = 0;
+    bool dual_vram_pool_ = false;
     void * h2d_stream_ = nullptr;
-    ClassLRUPolicy vram_policy_;
+    VramPool vram_pools_[2];
 
     int ram_slots_ = 0;
     uint8_t * ram_host_base_ = nullptr;
@@ -1775,6 +2105,7 @@ private:
     SlotEventCallback on_vram_event_;
     ExternalExpertSourceFn  external_expert_source_;
     ExternalExpertLeaseFn   external_expert_lease_;
+    ExternalExpertLeaseExFn external_expert_lease_ex_;
     ExternalExpertReleaseFn external_expert_release_;
 
     uint64_t vram_hits_ = 0;
@@ -1782,6 +2113,9 @@ private:
     uint64_t ram_hits_ = 0;
     uint64_t ram_misses_ = 0;
     std::atomic<uint64_t> h2d_bytes_copied_{0};
+    std::atomic<uint64_t> h2d_1copy_uploads_{0};
+    std::atomic<uint64_t> h2d_3copy_uploads_{0};
+    std::atomic<uint64_t> h2d_pinned_uploads_{0};
     uint64_t ram_bytes_copied_ = 0;
     std::atomic<uint64_t> vram_layer_mask_lo_{~0ULL};
     std::atomic<uint64_t> vram_layer_mask_hi_{~0ULL};
@@ -1878,112 +2212,161 @@ private:
                             const std::function<bool(int, int)> & is_protected,
                             bool sync_now = true,
                             std::vector<int64_t> * deferred_leases = nullptr) {
-        if (vram_policy_.is_reserved_key(layer, expert)) return -1;
+        if (is_reserved_any_pool_unlocked(layer, expert)) return -1;
         const LayerMeta & m = layer_meta_[layer];
-        const size_t needed = m.slot_bytes();
-        if (needed == 0 || needed > slot_stride_bytes_) return -1;
 
-        const void * ext_ptrs[3] = { nullptr, nullptr, nullptr };
-        size_t ext_sizes[3] = { 0, 0, 0 };
+        ExternalExpertInfo info{};
         int64_t lease_tok = -1;
-        const bool use_ext_lease = !(rslot >= 0 && ram_host_base_) && external_expert_lease_ && external_expert_release_;
-        const bool use_ext_legacy = !use_ext_lease && !(rslot >= 0 && ram_host_base_) && external_expert_source_;
+        const bool from_ram_cache = (rslot >= 0 && ram_host_base_ != nullptr);
+        const bool use_ext_lease_ex = !from_ram_cache && external_expert_lease_ex_ && external_expert_release_;
+        const bool use_ext_lease    = !from_ram_cache && !use_ext_lease_ex && external_expert_lease_ && external_expert_release_;
+        const bool use_ext_legacy   = !from_ram_cache && !use_ext_lease_ex && !use_ext_lease && external_expert_source_;
         auto release_lease_now = [&]() {
             if (lease_tok >= 0 && external_expert_release_) {
                 external_expert_release_(lease_tok);
                 lease_tok = -1;
             }
         };
-        if (use_ext_lease) {
-            lease_tok = external_expert_lease_(layer, expert, ext_ptrs, ext_sizes);
+
+        if (from_ram_cache) {
+            if (m.gate_expert_bytes == 0 || m.up_expert_bytes == 0 || m.down_expert_bytes == 0) return -1;
+            const uint8_t * src_ram = ram_host_base_ + size_t(rslot) * slot_stride_bytes_;
+            const size_t off1 = align256(m.gate_expert_bytes);
+            const size_t off2 = off1 + align256(m.up_expert_bytes);
+            info.ptrs[0]     = src_ram;
+            info.ptrs[1]     = src_ram + off1;
+            info.ptrs[2]     = src_ram + off2;
+            info.sizes[0]    = m.gate_expert_bytes;
+            info.sizes[1]    = m.up_expert_bytes;
+            info.sizes[2]    = m.down_expert_bytes;
+            info.types[0]    = m.gate_type;
+            info.types[1]    = m.up_type;
+            info.types[2]    = m.down_type;
+            info.aligned_256 = true;
+            info.total_256   = off2 + align256(m.down_expert_bytes);
+            info.host_pinned = false;
+        } else if (use_ext_lease_ex) {
+            lease_tok = external_expert_lease_ex_(layer, expert, info);
             if (lease_tok < 0) {
                 return -1; // Zero-mmap & pre-eviction guard: never evict a warm VRAM expert if source is cold
             }
-            if (!ext_ptrs[0] || !ext_ptrs[1] || !ext_ptrs[2] ||
-                (ext_sizes[0] != m.gate_expert_bytes) ||
-                (ext_sizes[1] != m.up_expert_bytes) ||
-                (ext_sizes[2] != m.down_expert_bytes)) {
+            if (!info.ptrs[0] || !info.ptrs[1] || !info.ptrs[2] ||
+                info.sizes[0] == 0 || info.sizes[1] == 0 || info.sizes[2] == 0 ||
+                info.types[0] < 0 || info.types[1] < 0 || info.types[2] < 0) {
+                release_lease_now();
+                return -1;
+            }
+        } else if (use_ext_lease) {
+            lease_tok = external_expert_lease_(layer, expert, info.ptrs, info.sizes);
+            if (lease_tok < 0) {
+                return -1; // Zero-mmap & pre-eviction guard: never evict a warm VRAM expert if source is cold
+            }
+            if (!info.ptrs[0] || !info.ptrs[1] || !info.ptrs[2] ||
+                (info.sizes[0] != m.gate_expert_bytes) ||
+                (info.sizes[1] != m.up_expert_bytes) ||
+                (info.sizes[2] != m.down_expert_bytes)) {
                 release_lease_now();
                 return -1; // Shape/type safety guard against overridden non-2bit layer mismatch
             }
+            info.types[0] = m.gate_type;
+            info.types[1] = m.up_type;
+            info.types[2] = m.down_type;
         } else if (use_ext_legacy) {
-            if (!external_expert_source_(layer, expert, ext_ptrs, ext_sizes)) {
+            if (!external_expert_source_(layer, expert, info.ptrs, info.sizes)) {
                 return -1; // Zero-mmap & pre-eviction guard: never evict a warm VRAM expert if source is cold
             }
-            if ((ext_sizes[0] != m.gate_expert_bytes) ||
-                (ext_sizes[1] != m.up_expert_bytes) ||
-                (ext_sizes[2] != m.down_expert_bytes)) {
+            if (!info.ptrs[0] || !info.ptrs[1] || !info.ptrs[2] ||
+                (info.sizes[0] != m.gate_expert_bytes) ||
+                (info.sizes[1] != m.up_expert_bytes) ||
+                (info.sizes[2] != m.down_expert_bytes)) {
                 return -1; // Shape/type safety guard against overridden non-2bit layer mismatch
             }
+            info.types[0] = m.gate_type;
+            info.types[1] = m.up_type;
+            info.types[2] = m.down_type;
+        } else {
+            if (!m.gate_base || !m.up_base || !m.down_base ||
+                m.gate_expert_bytes == 0 || m.up_expert_bytes == 0 || m.down_expert_bytes == 0) {
+                return -1;
+            }
+            info.ptrs[0]  = m.gate_base + size_t(expert) * m.gate_expert_bytes;
+            info.ptrs[1]  = m.up_base   + size_t(expert) * m.up_expert_bytes;
+            info.ptrs[2]  = m.down_base + size_t(expert) * m.down_expert_bytes;
+            info.sizes[0] = m.gate_expert_bytes;
+            info.sizes[1] = m.up_expert_bytes;
+            info.sizes[2] = m.down_expert_bytes;
+            info.types[0] = m.gate_type;
+            info.types[1] = m.up_type;
+            info.types[2] = m.down_type;
         }
 
+        const size_t up_off    = align256(info.sizes[0]);
+        const size_t down_off  = up_off + align256(info.sizes[1]);
+        const size_t total_256 = down_off + align256(info.sizes[2]);
+        const int pool_id = select_vram_pool_for_bytes(total_256);
+        if (pool_id < 0) {
+            release_lease_now();
+            return -1;
+        }
+        VramPool & vp = vram_pools_[pool_id];
+
         const uint64_t cur_step = step_.load(std::memory_order_acquire);
-        if (vram_policy_.free_slots() == 0) {
+        if (vp.policy.free_slots() == 0) {
             int ev_l = -1, ev_e = -1;
-            const int ev = vram_policy_.evict_victim(is_protected, &ev_l, &ev_e, cur_step);
+            const int ev = vp.policy.evict_victim(is_protected, &ev_l, &ev_e, cur_step);
             if (ev >= 0 && ev_l >= 0 && ev_e >= 0) {
+                const int32_t packed_ev = pack_vram_slot(pool_id, ev);
                 vram_lut_[ev_l][ev_e].store(-1, std::memory_order_release);
-                if (on_vram_event_) on_vram_event_(ev_l, ev_e, ev, false);
+                if (on_vram_event_) on_vram_event_(ev_l, ev_e, packed_ev, false);
             }
         }
 
-        const int vslot = vram_policy_.admit(layer, expert, cur_step, boost);
-        if (vslot < 0) {
+        const int slot_idx = vp.policy.admit(layer, expert, cur_step, boost);
+        if (slot_idx < 0) {
             release_lease_now();
             return -1;
         }
 
-        const uint64_t dev_dst = vram_dev_base_ + size_t(vslot) * slot_stride_bytes_;
+        const uint64_t dev_dst = vp.dev_base + size_t(slot_idx) * vp.stride;
+        const bool can_1copy =
+            info.aligned_256 &&
+            info.ptrs[0] != nullptr &&
+            static_cast<const uint8_t *>(info.ptrs[1]) == static_cast<const uint8_t *>(info.ptrs[0]) + up_off &&
+            static_cast<const uint8_t *>(info.ptrs[2]) == static_cast<const uint8_t *>(info.ptrs[0]) + down_off &&
+            (info.total_256 == 0 || info.total_256 == total_256) &&
+            total_256 <= vp.stride;
+
         bool copied = false;
-        if (rslot >= 0 && ram_host_base_) {
-            const uint8_t * src_ram = ram_host_base_ + size_t(rslot) * slot_stride_bytes_;
-            copied = CudaDriverMemBridge::copy_h2d_async(dev_dst, src_ram, needed, h2d_stream_);
-            if (copied) h2d_bytes_copied_.fetch_add(needed, std::memory_order_relaxed);
-        } else if (use_ext_lease || use_ext_legacy) {
-            size_t off = 0;
-            bool ok = true;
-            if (ext_ptrs[0] && ext_sizes[0] > 0) {
-                ok &= CudaDriverMemBridge::copy_h2d_async(dev_dst + off, ext_ptrs[0], ext_sizes[0], h2d_stream_);
-                off += align256(ext_sizes[0]);
-            }
-            if (ok && ext_ptrs[1] && ext_sizes[1] > 0) {
-                ok &= CudaDriverMemBridge::copy_h2d_async(dev_dst + off, ext_ptrs[1], ext_sizes[1], h2d_stream_);
-                off += align256(ext_sizes[1]);
-            }
-            if (ok && ext_ptrs[2] && ext_sizes[2] > 0) {
-                ok &= CudaDriverMemBridge::copy_h2d_async(dev_dst + off, ext_ptrs[2], ext_sizes[2], h2d_stream_);
-            }
-            copied = ok;
+        if (can_1copy) {
+            copied = CudaDriverMemBridge::copy_h2d_async(dev_dst, info.ptrs[0], total_256, h2d_stream_);
             if (copied) {
-                h2d_bytes_copied_.fetch_add(ext_sizes[0] + ext_sizes[1] + ext_sizes[2], std::memory_order_relaxed);
+                h2d_bytes_copied_.fetch_add(total_256, std::memory_order_relaxed);
+                h2d_1copy_uploads_.fetch_add(1, std::memory_order_relaxed);
+                if (info.host_pinned) h2d_pinned_uploads_.fetch_add(1, std::memory_order_relaxed);
             }
         } else {
-            size_t off = 0;
             bool ok = true;
-            if (m.gate_base && m.gate_expert_bytes > 0) {
-                ok &= CudaDriverMemBridge::copy_h2d_async(
-                    dev_dst + off, m.gate_base + size_t(expert) * m.gate_expert_bytes, m.gate_expert_bytes, h2d_stream_);
-                off += align256(m.gate_expert_bytes);
+            if (info.ptrs[0] && info.sizes[0] > 0) {
+                ok &= CudaDriverMemBridge::copy_h2d_async(dev_dst, info.ptrs[0], info.sizes[0], h2d_stream_);
             }
-            if (ok && m.up_base && m.up_expert_bytes > 0) {
-                ok &= CudaDriverMemBridge::copy_h2d_async(
-                    dev_dst + off, m.up_base + size_t(expert) * m.up_expert_bytes, m.up_expert_bytes, h2d_stream_);
-                off += align256(m.up_expert_bytes);
+            if (ok && info.ptrs[1] && info.sizes[1] > 0) {
+                ok &= CudaDriverMemBridge::copy_h2d_async(dev_dst + up_off, info.ptrs[1], info.sizes[1], h2d_stream_);
             }
-            if (ok && m.down_base && m.down_expert_bytes > 0) {
-                ok &= CudaDriverMemBridge::copy_h2d_async(
-                    dev_dst + off, m.down_base + size_t(expert) * m.down_expert_bytes, m.down_expert_bytes, h2d_stream_);
+            if (ok && info.ptrs[2] && info.sizes[2] > 0) {
+                ok &= CudaDriverMemBridge::copy_h2d_async(dev_dst + down_off, info.ptrs[2], info.sizes[2], h2d_stream_);
             }
             copied = ok;
             if (copied) {
                 h2d_bytes_copied_.fetch_add(
-                    m.gate_expert_bytes + m.up_expert_bytes + m.down_expert_bytes,
+                    info.sizes[0] + info.sizes[1] + info.sizes[2],
                     std::memory_order_relaxed);
+                h2d_3copy_uploads_.fetch_add(1, std::memory_order_relaxed);
+                if (info.host_pinned) h2d_pinned_uploads_.fetch_add(1, std::memory_order_relaxed);
             }
         }
         if (!copied) {
             release_lease_now();
-            vram_policy_.release(vslot);
+            vp.policy.release(slot_idx);
             return -1;
         }
         if (sync_now || (lease_tok >= 0 && deferred_leases == nullptr)) {
@@ -1995,9 +2378,25 @@ private:
             deferred_leases->push_back(lease_tok);
             lease_tok = -1;
         }
-        vram_lut_[layer][expert].store(vslot, std::memory_order_release);
-        if (on_vram_event_) on_vram_event_(layer, expert, vslot, true);
-        return vslot;
+
+        if (size_t(slot_idx) < vp.slot_meta.size()) {
+            AtlasVramSlotMeta sm{};
+            sm.gate_off  = 0u;
+            sm.up_off    = uint32_t(up_off);
+            sm.down_off  = uint32_t(down_off);
+            sm.gate_type = int16_t(info.types[0]);
+            sm.up_type   = int16_t(info.types[1]);
+            sm.down_type = int16_t(info.types[2]);
+            sm.pad       = 0u;
+            vp.slot_meta[size_t(slot_idx)] = sm;
+            vp.meta_dirty = true;
+        }
+
+        const int32_t packed = pack_vram_slot(pool_id, slot_idx);
+        vram_lut_[layer][expert].store(packed, std::memory_order_release);
+        lut_dirty_.store(true, std::memory_order_release);
+        if (on_vram_event_) on_vram_event_(layer, expert, packed, true);
+        return packed;
     }
 
     void shutdown_unlocked() {
@@ -2015,7 +2414,10 @@ private:
             free_locked_ram(ram_host_base_, size_t(ram_slots_) * slot_stride_bytes_);
             ram_host_base_ = nullptr;
         }
-        vram_policy_.init(0);
+        vram_pools_[0] = VramPool{};
+        vram_pools_[1] = VramPool{};
+        dual_vram_pool_ = false;
+        vram_total_bytes_ = 0;
         ram_policy_.init(0);
         lut_dirty_.store(false, std::memory_order_release);
         vram_slots_ = 0;
@@ -2039,7 +2441,9 @@ inline uint64_t compute_concentrated_vram_layer_mask(
     for (int l = 0; l < n_layers; ++l) {
         const auto & m = metas[size_t(l)];
         const size_t sb = m.slot_bytes();
-        if (sb > 0 && m.gate_type >= 0 && m.up_type >= 0 && m.down_type >= 0) {
+        const bool types_ok = (m.gate_type >= 0 && m.up_type >= 0 && m.down_type >= 0) ||
+                              (m.gate_type < 0 && m.up_type < 0 && m.down_type < 0 && m.n_embd > 0 && m.n_ff > 0);
+        if (sb > 0 && types_ok) {
             cands.push_back({sb, l});
         }
     }

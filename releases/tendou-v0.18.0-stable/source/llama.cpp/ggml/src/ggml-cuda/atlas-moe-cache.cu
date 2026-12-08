@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -152,6 +153,181 @@ struct AtlasStreamSyncSlot {
     std::atomic<bool>      has_compute_evt{false};
 };
 
+// Stage A Track A1: Compact 64B live per-step dynamic controls for CUDA Graph replay without recapture
+struct AtlasStepDynamicParams {
+    int32_t active;
+    int32_t is_decode;
+    int32_t decode_step;
+    int32_t is_speculative;
+    int32_t syntax_guard;
+    int32_t car_enabled;
+    int32_t coldcap_enabled;
+    int32_t ek1_enabled;
+    int32_t n_layers;
+    int32_t boost_level;
+    int32_t dyn_k_level;
+    int32_t mtp_k;
+    int32_t spec_k;
+    int32_t pf_k_cap;
+    int32_t reasoning_k;
+    float   car_ratio;
+};
+static_assert(sizeof(AtlasStepDynamicParams) == 64, "AtlasStepDynamicParams must be 64 bytes");
+
+static int atlas_parse_env_int_host(const char * name, int def_val, int min_val, int max_val) {
+    const char * env = std::getenv(name);
+    if (!env || env[0] == '\0') {
+        return def_val;
+    }
+    char * endp = nullptr;
+    const long v = std::strtol(env, &endp, 10);
+    if (endp == env) {
+        return def_val;
+    }
+    if (v < (long) min_val) {
+        return min_val;
+    }
+    if (v > (long) max_val) {
+        return max_val;
+    }
+    return (int) v;
+}
+
+static __device__ __forceinline__ int atlas_device_get_moe_keep_k(
+        const AtlasStepDynamicParams * p,
+        int layer,
+        int K,
+        int64_t n_as,
+        int is_122b,
+        int n_tokens) {
+    (void) n_tokens;
+    if (K <= 1 || !p) {
+        return K;
+    }
+    const int cur_n_layers = p->n_layers;
+    const int n_trunk = (cur_n_layers >= 4 && cur_n_layers <= ATLAS_MAX_LAYERS) ? cur_n_layers : 48;
+    if (layer >= n_trunk) {
+        if (p->mtp_k > 0) {
+            return (K < p->mtp_k) ? K : p->mtp_k;
+        }
+        if (n_as >= 256) {
+            return (K < 2) ? K : 2;
+        }
+        return (K < 4) ? K : 4;
+    }
+
+    const int dyn_k       = p->dyn_k_level;
+    const int spec_k      = p->spec_k;
+    const int pf_k_cap    = p->pf_k_cap;
+    const int reasoning_k = p->reasoning_k;
+
+    if (!p->is_decode) {
+        if (dyn_k <= 0) {
+            return K;
+        }
+        if (layer >= 0 && layer < n_trunk && layer < ATLAS_MAX_LAYERS) {
+            if (pf_k_cap > 0 && pf_k_cap < K) {
+                if (is_122b && pf_k_cap == 2 && layer >= 2 && layer < n_trunk - 2) {
+                    return 1;
+                }
+                const int eff = (n_as >= 512 && pf_k_cap < 2) ? 2 : pf_k_cap;
+                return (K < eff) ? K : eff;
+            }
+            if (n_as >= 512) {
+                return (K > 5) ? 5 : K;
+            }
+            if (K > 4) {
+                return 4;
+            }
+        }
+        return K;
+    }
+
+    if (p->is_speculative && spec_k > 0) {
+        const int eff = (n_as >= 512 && spec_k < 2) ? 2 : spec_k;
+        return (K < eff) ? K : eff;
+    }
+
+    if (dyn_k <= 0 || layer < 0 || layer >= n_trunk || layer >= ATLAS_MAX_LAYERS) {
+        return K;
+    }
+
+    const int decode_step = p->decode_step;
+    const int tail_2 = (n_trunk > 2) ? (n_trunk - 2) : 46;
+    const int tail_4 = (n_trunk > 4) ? (n_trunk - 4) : 44;
+    int res_k = K;
+
+    if (is_122b && n_as <= 256) {
+        if (layer < 2 || layer >= tail_2) {
+            res_k = 2;
+        } else if (decode_step > 48 && layer >= 20 && layer <= 25) {
+            res_k = 2;
+        } else {
+            res_k = 1;
+        }
+        if (res_k < 1) res_k = 1;
+        return (K < res_k) ? K : res_k;
+    }
+
+    if (n_as >= 512) {
+        if (layer < 2) {
+            return (K < 5) ? K : 5;
+        }
+        const int shifted_out_k2 = (layer == 16 || layer == 19 || layer == 25 || layer == 27);
+        const int shifted_in_k3  = (layer == 32 || layer == 34 || layer == 35 || layer == 43);
+        if (dyn_k >= 2) {
+            if (layer >= 15 && layer <= 30 && !shifted_out_k2) {
+                res_k = (decode_step <= 2) ? 5 : 4;
+            } else if ((layer >= tail_4) || (layer >= 37 && layer < 40) || shifted_in_k3) {
+                res_k = 4;
+            } else {
+                res_k = 3;
+            }
+        } else {
+            if (layer >= 15 && layer <= 30) {
+                res_k = (reasoning_k > 5) ? reasoning_k : 5;
+            } else if ((layer >= tail_4) || (layer >= 37 && layer < 40) || (layer < 4) || shifted_in_k3) {
+                res_k = 5;
+            } else {
+                res_k = 4;
+            }
+        }
+        if (res_k < 1) res_k = 1;
+        return (K < res_k) ? K : res_k;
+    }
+
+    if (layer < 2) {
+        return (K < 2) ? K : 2;
+    }
+    if (dyn_k == 2) {
+        if (layer >= 15 && layer <= 30) {
+            res_k = reasoning_k;
+        } else if ((layer >= tail_4) || (layer >= 37 && layer < 40)) {
+            res_k = 2;
+        } else {
+            res_k = 1;
+        }
+    } else if (dyn_k >= 3) {
+        if (layer >= 15 && layer <= 30) {
+            res_k = reasoning_k;
+        } else if (layer >= tail_4) {
+            res_k = 2;
+        } else {
+            res_k = 1;
+        }
+    } else {
+        if (layer >= 15 && layer <= 30) {
+            res_k = reasoning_k;
+        } else if ((layer >= tail_4) || (layer >= 37 && layer < 40) || (layer < 4)) {
+            res_k = 3;
+        } else {
+            res_k = 2;
+        }
+    }
+    if (res_k < 1) res_k = 1;
+    return (K < res_k) ? K : res_k;
+}
+
 struct AtlasCudaMoeState {
     std::mutex                    mtx;
     std::atomic<int>              active{0};
@@ -212,6 +388,17 @@ struct AtlasCudaMoeState {
     cudaStream_t                  d2h_stream = nullptr;
     cudaEvent_t                   pilot_compute_event = nullptr;
     AtlasPilotLayerMailbox        pilot_mailbox[ATLAS_MAX_LAYERS];
+
+    // Stage A Track A1: CUDA Graph dynamic step parameters & via_graph PILOT sync
+    static constexpr int          kStepParamsRingSlots = 4;
+    std::mutex                    step_params_mtx;
+    std::atomic<AtlasStepDynamicParams *> d_step_params{nullptr};
+    AtlasStepDynamicParams *      h_step_params_pinned = nullptr;
+    cudaEvent_t                   step_params_h2d_events[kStepParamsRingSlots] = {};
+    uint64_t                      step_params_seq = 0;
+    std::atomic<bool>             pilot_via_graph_armed{false};
+    std::atomic<cudaEvent_t>      pilot_graph_done_evt{nullptr};
+    std::atomic<uint64_t>         pilot_graph_seq{0};
 
     AtlasCudaMoeState() {
         std::fill(&lut_shadow[0][0], &lut_shadow[0][0] + ATLAS_MAX_LAYERS * ATLAS_MAX_EXPERTS, -1);
@@ -459,8 +646,54 @@ static bool atlas_ensure_pilot_resources_locked() {
             return false;
         }
     }
+    if (!g_state.pilot_graph_done_evt.load(std::memory_order_relaxed)) {
+        cudaEvent_t gevt = nullptr;
+        if (cudaEventCreateWithFlags(&gevt, cudaEventDisableTiming) != cudaSuccess) {
+            return false;
+        }
+        g_state.pilot_graph_done_evt.store(gevt, std::memory_order_release);
+    }
     g_state.pilot_resources_ready.store(true, std::memory_order_release);
     return true;
+}
+
+static bool atlas_ensure_step_params_locked() {
+    if (!g_state.d_step_params.load(std::memory_order_relaxed)) {
+        AtlasStepDynamicParams * dp = nullptr;
+        if (cudaMalloc(&dp, sizeof(AtlasStepDynamicParams)) != cudaSuccess) {
+            return false;
+        }
+        cudaMemset(dp, 0, sizeof(AtlasStepDynamicParams));
+        g_state.d_step_params.store(dp, std::memory_order_release);
+    }
+    if (!g_state.h_step_params_pinned) {
+        AtlasStepDynamicParams * hp = nullptr;
+        if (cudaHostAlloc(&hp, sizeof(AtlasStepDynamicParams) * AtlasCudaMoeState::kStepParamsRingSlots, cudaHostAllocDefault) != cudaSuccess) {
+            return false;
+        }
+        std::memset(hp, 0, sizeof(AtlasStepDynamicParams) * AtlasCudaMoeState::kStepParamsRingSlots);
+        g_state.h_step_params_pinned = hp;
+    }
+    for (int i = 0; i < AtlasCudaMoeState::kStepParamsRingSlots; ++i) {
+        if (!g_state.step_params_h2d_events[i]) {
+            if (cudaEventCreateWithFlags(&g_state.step_params_h2d_events[i], cudaEventDisableTiming) != cudaSuccess) {
+                g_state.step_params_h2d_events[i] = nullptr;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static AtlasStepDynamicParams * atlas_get_or_alloc_step_params(bool allow_alloc) {
+    AtlasStepDynamicParams * dp = g_state.d_step_params.load(std::memory_order_acquire);
+    if (!dp && allow_alloc) {
+        std::lock_guard<std::mutex> lk(g_state.step_params_mtx);
+        if (atlas_ensure_step_params_locked()) {
+            dp = g_state.d_step_params.load(std::memory_order_acquire);
+        }
+    }
+    return dp;
 }
 
 static bool atlas_ensure_scratch_resources_locked(size_t slot_stride) {
@@ -558,6 +791,7 @@ static __global__ void atlas_moe_cached_gate_up_kernel(
         const uint64_t gate_offset,
         const int32_t * __restrict__ d_lut_layer,
         const int32_t * __restrict__ d_flags,
+        const AtlasStepDynamicParams * __restrict__ d_step_params,
         const block_q8_1 * __restrict__ cur_q8_1,
         const int32_t * __restrict__ ids,
         float * __restrict__ dst,
@@ -566,7 +800,11 @@ static __global__ void atlas_moe_cached_gate_up_kernel(
         const int K,
         const int ids_stride,
         const int cur_tok_blocks_stride,
-        const int tok_offset) {
+        const int tok_offset,
+        const int layer,
+        const int64_t n_as,
+        const int is_122b,
+        const int n_tokens_total) {
     const int row = blockIdx.x * 4 + threadIdx.y;
     if (row >= nrows) {
         return;
@@ -576,11 +814,22 @@ static __global__ void atlas_moe_cached_gate_up_kernel(
     const int tok   = tok_offset + blockIdx.z;
 
     const size_t out_idx = ((size_t) tok * K + k_idx) * nrows + row;
-    if (!d_flags || !d_flags[0] || !d_flags[1]) {
+    if (!d_flags || !d_flags[0] || !d_flags[1] ||
+        (d_step_params && (!d_step_params->active || !d_step_params->is_decode))) {
         if (threadIdx.x == 0) {
             dst[out_idx] = 0.0f;
         }
         return;
+    }
+    if (d_step_params && n_as > 0) {
+        const int live_eff_K = atlas_device_get_moe_keep_k(
+            d_step_params, layer, K, n_as, is_122b, n_tokens_total);
+        if (k_idx >= live_eff_K) {
+            if (threadIdx.x == 0) {
+                dst[out_idx] = 0.0f;
+            }
+            return;
+        }
     }
 
     const int32_t expert_id = ids[k_idx + tok * ids_stride];
@@ -662,6 +911,7 @@ static __global__ void atlas_moe_cached_down_reduce_kernel(
         const uint64_t down_offset,
         const int32_t * __restrict__ d_lut_layer,
         const int32_t * __restrict__ d_flags,
+        const AtlasStepDynamicParams * __restrict__ d_step_params,
         const block_q8_1 * __restrict__ interm_q8_1,
         const int32_t * __restrict__ ids,
         const float * __restrict__ weights,
@@ -674,7 +924,11 @@ static __global__ void atlas_moe_cached_down_reduce_kernel(
         const int w_s2,
         const int dst_s1,
         const int interm_tok_k_blocks_stride,
-        const int tok_offset) {
+        const int tok_offset,
+        const int layer,
+        const int64_t n_as,
+        const int is_122b,
+        const int n_tokens_total) {
     const int row = blockIdx.x * 4 + threadIdx.y;
     if (row >= nrows) {
         return;
@@ -682,11 +936,19 @@ static __global__ void atlas_moe_cached_down_reduce_kernel(
 
     const int tok = tok_offset + blockIdx.y;
     const size_t dst_idx = (size_t) tok * dst_s1 + row;
-    if (!d_flags || !d_flags[0] || !d_flags[1]) {
+    if (!d_flags || !d_flags[0] || !d_flags[1] ||
+        (d_step_params && (!d_step_params->active || !d_step_params->is_decode))) {
         if (threadIdx.x == 0) {
             dst[dst_idx] = 0.0f;
         }
         return;
+    }
+
+    int live_eff_K = K;
+    if (d_step_params && n_as > 0) {
+        const int kk = atlas_device_get_moe_keep_k(
+            d_step_params, layer, K, n_as, is_122b, n_tokens_total);
+        live_eff_K = (kk < 0) ? 0 : ((kk > K) ? K : kk);
     }
 
     constexpr int warp_size = 32;
@@ -700,7 +962,7 @@ static __global__ void atlas_moe_cached_down_reduce_kernel(
     constexpr int blocks_per_iter = vdr * warp_size / qi;
 
     float total = 0.0f;
-    for (int k_idx = 0; k_idx < K; ++k_idx) {
+    for (int k_idx = 0; k_idx < live_eff_K; ++k_idx) {
         const int32_t expert_id = ids[k_idx + tok * ids_stride];
         if (expert_id < 0 || expert_id >= ATLAS_MAX_EXPERTS) {
             continue;
@@ -750,10 +1012,12 @@ static void atlas_launch_gate_up_typed(
         const ggml_atlas_moe_layer_meta_cuh & meta,
         const int32_t * d_lut_layer,
         const int32_t * d_flags,
+        const AtlasStepDynamicParams * d_step_params,
         const block_q8_1 * cur_q8_1,
         const int32_t * ids,
         float * dst,
         int K, int n_tokens, int ids_stride, int cur_tok_blocks_stride,
+        int layer, int64_t n_as, int is_122b,
         cudaStream_t stream) {
     const uint64_t up_off   = meta.up_offset;
     const uint64_t gate_off = meta.gate_offset;
@@ -763,17 +1027,20 @@ static void atlas_launch_gate_up_typed(
         const dim3 block(32, 4, 1);
         atlas_moe_cached_gate_up_kernel<type, fused_gate_up><<<grid, block, 0, stream>>>(
             vram_base, slot_stride_bytes, scratch_base, d_scratch_lut_layer, up_off, gate_off,
-            d_lut_layer, d_flags, cur_q8_1, ids, dst,
-            (int) meta.n_embd, (int) meta.n_ff, K, ids_stride, cur_tok_blocks_stride, t0);
+            d_lut_layer, d_flags, d_step_params, cur_q8_1, ids, dst,
+            (int) meta.n_embd, (int) meta.n_ff, K, ids_stride, cur_tok_blocks_stride, t0,
+            layer, n_as, is_122b, n_tokens);
     }
 }
 
 static void atlas_dispatch_gate_up(
         const char * vram_base, size_t slot_stride_bytes, const char * scratch_base, const int32_t * d_scratch_lut_layer,
         ggml_type type, bool fused, const ggml_atlas_moe_layer_meta_cuh & meta,
-        const int32_t * d_lut_layer, const int32_t * d_flags, const block_q8_1 * cur_q8_1, const int32_t * ids, float * dst,
-        int K, int n_tokens, int ids_stride, int cur_tok_blocks_stride, cudaStream_t stream) {
-#define ATLAS_CASE_GU(T, F) case T: atlas_launch_gate_up_typed<T, F>(vram_base, slot_stride_bytes, scratch_base, d_scratch_lut_layer, meta, d_lut_layer, d_flags, cur_q8_1, ids, dst, K, n_tokens, ids_stride, cur_tok_blocks_stride, stream); break
+        const int32_t * d_lut_layer, const int32_t * d_flags, const AtlasStepDynamicParams * d_step_params,
+        const block_q8_1 * cur_q8_1, const int32_t * ids, float * dst,
+        int K, int n_tokens, int ids_stride, int cur_tok_blocks_stride,
+        int layer, int64_t n_as, int is_122b, cudaStream_t stream) {
+#define ATLAS_CASE_GU(T, F) case T: atlas_launch_gate_up_typed<T, F>(vram_base, slot_stride_bytes, scratch_base, d_scratch_lut_layer, meta, d_lut_layer, d_flags, d_step_params, cur_q8_1, ids, dst, K, n_tokens, ids_stride, cur_tok_blocks_stride, layer, n_as, is_122b, stream); break
     if (fused) {
         switch (type) {
             ATLAS_CASE_GU(GGML_TYPE_Q1_0, true);
@@ -833,9 +1100,11 @@ static void atlas_dispatch_gate_up(
 static void atlas_dispatch_down(
         const char * vram_base, size_t slot_stride_bytes, const char * scratch_base, const int32_t * d_scratch_lut_layer,
         ggml_type type, const ggml_atlas_moe_layer_meta_cuh & meta,
-        const int32_t * d_lut_layer, const int32_t * d_flags, const block_q8_1 * interm_q8_1,
+        const int32_t * d_lut_layer, const int32_t * d_flags, const AtlasStepDynamicParams * d_step_params,
+        const block_q8_1 * interm_q8_1,
         const int32_t * ids, const float * weights, float * dst,
         int K, int n_tokens, int ids_stride, int w_s1, int w_s2, int dst_s1, int interm_tok_k_blocks_stride,
+        int layer, int64_t n_as, int is_122b,
         cudaStream_t stream) {
 #define ATLAS_CASE_DN(T) case T: \
     for (int t0 = 0; t0 < n_tokens; t0 += 32768) { \
@@ -844,8 +1113,9 @@ static void atlas_dispatch_down(
         const dim3 block(32, 4, 1); \
         atlas_moe_cached_down_reduce_kernel<T><<<grid, block, 0, stream>>>( \
             vram_base, slot_stride_bytes, scratch_base, d_scratch_lut_layer, meta.down_offset, \
-            d_lut_layer, d_flags, interm_q8_1, ids, weights, dst, \
-            (int) meta.n_ff, (int) meta.n_embd, K, ids_stride, w_s1, w_s2, dst_s1, interm_tok_k_blocks_stride, t0); \
+            d_lut_layer, d_flags, d_step_params, interm_q8_1, ids, weights, dst, \
+            (int) meta.n_ff, (int) meta.n_embd, K, ids_stride, w_s1, w_s2, dst_s1, interm_tok_k_blocks_stride, t0, \
+            layer, n_as, is_122b, n_tokens); \
     } break
     switch (type) {
         ATLAS_CASE_DN(GGML_TYPE_Q1_0);
@@ -914,6 +1184,9 @@ void ggml_cuda_op_atlas_moe_cache(ggml_backend_cuda_context & ctx, ggml_tensor *
     const int64_t eff_K    = (n_as_gpu > 0)
         ? std::max<int64_t>(0, std::min<int64_t>(K, ggml_atlas_get_moe_keep_k(layer, (int) K, n_as_gpu, is_122b_gpu, n_tokens, ggml_atlas_get_is_speculative())))
         : K;
+    const AtlasStepDynamicParams * d_step_params_all = atlas_get_or_alloc_step_params(!is_capturing);
+    const AtlasStepDynamicParams * d_step_params = is_capturing ? d_step_params_all : nullptr;
+    const int64_t launch_K = (is_capturing && d_step_params != nullptr) ? K : eff_K;
 
     constexpr int64_t ATLAS_GPU_MOE_MAX_DECODE_TOKENS = 8;
     const int is_active = g_state.active.load(std::memory_order_acquire);
@@ -943,7 +1216,7 @@ void ggml_cuda_op_atlas_moe_cache(ggml_backend_cuda_context & ctx, ggml_tensor *
         !atlas_layer_mask_enabled(layer_mask_lo, layer_mask_hi, layer) ||
         !has_meta ||
         n_embd <= 0 || n_tokens < 1 || n_tokens > ATLAS_GPU_MOE_MAX_DECODE_TOKENS ||
-        K <= 0 || eff_K <= 0 || sel->ne[1] < n_tokens ||
+        K <= 0 || launch_K <= 0 || sel->ne[1] < n_tokens ||
         cur->ne[0] != n_embd || (cur->ne[1] < n_tokens && cur->ne[2] < n_tokens)) {
         CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
         return;
@@ -979,34 +1252,37 @@ void ggml_cuda_op_atlas_moe_cache(ggml_backend_cuda_context & ctx, ggml_tensor *
     const int ids_stride                = (int) (sel->nb[1] / sizeof(int32_t));
     const int cur_tok_blocks            = (int) (n_embd_padded / QK8_1);
 
-    ggml_cuda_pool_alloc<float> interm_f32(ctx.pool(), (size_t) n_tokens * eff_K * meta.n_ff);
+    ggml_cuda_pool_alloc<float> interm_f32(ctx.pool(), (size_t) n_tokens * launch_K * meta.n_ff);
     if (meta.gate_type == meta.up_type) {
         atlas_dispatch_gate_up(
             vram_dev_base, slot_stride_bytes, scratch_base, d_scratch_lut_layer,
-            (ggml_type) meta.gate_type, true, meta, d_lut_layer, d_flags, cur_q8_1.get(), ids_d,
-            interm_f32.get(), (int) eff_K, (int) n_tokens, ids_stride, cur_tok_blocks, stream);
+            (ggml_type) meta.gate_type, true, meta, d_lut_layer, d_flags, d_step_params, cur_q8_1.get(), ids_d,
+            interm_f32.get(), (int) launch_K, (int) n_tokens, ids_stride, cur_tok_blocks,
+            layer, n_as_gpu, is_122b_gpu, stream);
     } else {
-        ggml_cuda_pool_alloc<float> gate_f32(ctx.pool(), (size_t) n_tokens * eff_K * meta.n_ff);
+        ggml_cuda_pool_alloc<float> gate_f32(ctx.pool(), (size_t) n_tokens * launch_K * meta.n_ff);
         ggml_atlas_moe_layer_meta_cuh gate_meta = meta;
         gate_meta.up_offset = meta.gate_offset;
         atlas_dispatch_gate_up(
             vram_dev_base, slot_stride_bytes, scratch_base, d_scratch_lut_layer,
-            (ggml_type) meta.gate_type, false, gate_meta, d_lut_layer, d_flags, cur_q8_1.get(), ids_d,
-            gate_f32.get(), (int) eff_K, (int) n_tokens, ids_stride, cur_tok_blocks, stream);
+            (ggml_type) meta.gate_type, false, gate_meta, d_lut_layer, d_flags, d_step_params, cur_q8_1.get(), ids_d,
+            gate_f32.get(), (int) launch_K, (int) n_tokens, ids_stride, cur_tok_blocks,
+            layer, n_as_gpu, is_122b_gpu, stream);
         atlas_dispatch_gate_up(
             vram_dev_base, slot_stride_bytes, scratch_base, d_scratch_lut_layer,
-            (ggml_type) meta.up_type, false, meta, d_lut_layer, d_flags, cur_q8_1.get(), ids_d,
-            interm_f32.get(), (int) eff_K, (int) n_tokens, ids_stride, cur_tok_blocks, stream);
-        const size_t n_total = (size_t) n_tokens * eff_K * meta.n_ff;
+            (ggml_type) meta.up_type, false, meta, d_lut_layer, d_flags, d_step_params, cur_q8_1.get(), ids_d,
+            interm_f32.get(), (int) launch_K, (int) n_tokens, ids_stride, cur_tok_blocks,
+            layer, n_as_gpu, is_122b_gpu, stream);
+        const size_t n_total = (size_t) n_tokens * launch_K * meta.n_ff;
         atlas_moe_swiglu_elem_kernel<<<(n_total + 255) / 256, 256, 0, stream>>>(
             gate_f32.get(), interm_f32.get(), n_total);
     }
 
-    ggml_cuda_pool_alloc<block_q8_1> interm_q8_1(ctx.pool(), (size_t) n_tokens * eff_K * (n_ff_padded / QK8_1));
+    ggml_cuda_pool_alloc<block_q8_1> interm_q8_1(ctx.pool(), (size_t) n_tokens * launch_K * (n_ff_padded / QK8_1));
     quantize_row_q8_1_cuda(
         interm_f32.get(), nullptr, interm_q8_1.get(), GGML_TYPE_Q4_0,
-        meta.n_ff, meta.n_ff, meta.n_ff * eff_K, meta.n_ff * eff_K * n_tokens,
-        n_ff_padded, eff_K, n_tokens, 1, stream);
+        meta.n_ff, meta.n_ff, meta.n_ff * launch_K, meta.n_ff * launch_K * n_tokens,
+        n_ff_padded, launch_K, n_tokens, 1, stream);
 
     const bool w_is_3d = (w->ne[0] == 1 && w->ne[1] == K && (n_tokens == 1 || w->ne[2] == n_tokens));
     const int w_s1 = w_is_3d ? (int)(w->nb[1] / sizeof(float)) : (int)(w->nb[0] / sizeof(float));
@@ -1014,9 +1290,9 @@ void ggml_cuda_op_atlas_moe_cache(ggml_backend_cuda_context & ctx, ggml_tensor *
     const int dst_s1 = (int)(dst->nb[1] / sizeof(float));
     atlas_dispatch_down(
         vram_dev_base, slot_stride_bytes, scratch_base, d_scratch_lut_layer,
-        (ggml_type) meta.down_type, meta, d_lut_layer, d_flags, interm_q8_1.get(), ids_d,
-        (const float *) w->data, (float *) dst->data, (int) eff_K, (int) n_tokens, ids_stride,
-        w_s1, w_s2, dst_s1, (int)(n_ff_padded / QK8_1), stream);
+        (ggml_type) meta.down_type, meta, d_lut_layer, d_flags, d_step_params, interm_q8_1.get(), ids_d,
+        (const float *) w->data, (float *) dst->data, (int) launch_K, (int) n_tokens, ids_stride,
+        w_s1, w_s2, dst_s1, (int)(n_ff_padded / QK8_1), layer, n_as_gpu, is_122b_gpu, stream);
     CUDA_CHECK(cudaGetLastError());
     atlas_stream_record_compute_done(stream);
 }
@@ -1314,6 +1590,7 @@ void ggml_cuda_op_atlas_router_lookahead(ggml_backend_cuda_context & ctx, ggml_t
         int32_t * dst_host = hp_base + (size_t) target_layer * ATLAS_PILOT_RING_SLOTS * ATLAS_PILOT_MAX_K;
         mb.graph_n_ids.store(top_k_pf, std::memory_order_release);
         mb.via_graph.store(true, std::memory_order_release);
+        g_state.pilot_via_graph_armed.store(true, std::memory_order_release);
         CUDA_CHECK(cudaMemcpyAsync(dst_host, d_persistent_slot, copy_bytes, cudaMemcpyDeviceToHost, stream));
     } else {
         std::lock_guard<std::mutex> plk(g_state.pilot_mtx);
@@ -1463,6 +1740,10 @@ static __global__ void atlas_moe_car_select_kernel(
         const int32_t * __restrict__ d_lut_layer,
         const uint64_t * __restrict__ d_ram_bits_layer,
         int8_t * __restrict__ d_car_state,
+        const AtlasStepDynamicParams * __restrict__ d_step_params,
+        const int layer,
+        const int64_t n_as,
+        const int is_122b,
         const int K,
         const int keep_k,
         const int n_tokens,
@@ -1481,10 +1762,24 @@ static __global__ void atlas_moe_car_select_kernel(
     if (tok >= n_tokens) {
         return;
     }
+    int live_keep_k         = keep_k;
+    int live_car_enabled    = car_enabled;
+    int live_coldcap_active = coldcap_active;
+    int live_ek1_active     = entropy_k1_active;
+    float live_car_ratio    = car_ratio;
+    if (d_step_params) {
+        live_keep_k = atlas_device_get_moe_keep_k(d_step_params, layer, K, n_as, is_122b, n_tokens);
+        const int max_opt_layer = (d_step_params->n_layers > 4) ? (d_step_params->n_layers - 2) : 46;
+        const int live_in_window = (d_step_params->is_decode && d_step_params->decode_step > 4 && layer >= 2 && layer < max_opt_layer) ? 1 : 0;
+        live_car_enabled    = (live_in_window && d_step_params->car_enabled) ? 1 : 0;
+        live_coldcap_active = (live_in_window && d_step_params->coldcap_enabled && !d_step_params->syntax_guard) ? 1 : 0;
+        live_ek1_active     = (live_in_window && !is_512e && d_step_params->ek1_enabled && !d_step_params->syntax_guard) ? 1 : 0;
+        live_car_ratio      = d_step_params->car_ratio;
+    }
     constexpr int MAX_K = 16;
     int8_t * state_row = (d_car_state && tok < kCarMaxTokens) ? (d_car_state + tok * kCarStateStride) : nullptr;
-    if ((!car_enabled && !coldcap_active && !entropy_k1_active) ||
-        n_tokens < 1 || n_tokens > kCarMaxTokens || keep_k < 2 || keep_k >= K || K > MAX_K || src_w == nullptr) {
+    if ((!live_car_enabled && !live_coldcap_active && !live_ek1_active) ||
+        n_tokens < 1 || n_tokens > kCarMaxTokens || live_keep_k < 2 || live_keep_k >= K || K > MAX_K || src_w == nullptr) {
         for (int k = 0; k < K; ++k) {
             dst_ids[(size_t) k * dst_s0 + (size_t) tok * dst_s1] =
                 src_ids[(size_t) k * ids_s0 + (size_t) tok * ids_s1];
@@ -1494,7 +1789,7 @@ static __global__ void atlas_moe_car_select_kernel(
         }
         if (state_row) {
             state_row[0] = 0;
-            state_row[1] = (int8_t) keep_k;
+            state_row[1] = (int8_t) live_keep_k;
         }
         return;
     }
@@ -1506,22 +1801,22 @@ static __global__ void atlas_moe_car_select_kernel(
         w_loc[k]    = src_w[(size_t) k * w_s1 + (size_t) tok * w_s2];
         perm_loc[k] = (int8_t) k;
     }
-    if (atlas_can_entropy_k1_dev(w_loc, K, keep_k, entropy_k1_active && !is_512e)) {
+    if (atlas_can_entropy_k1_dev(w_loc, K, live_keep_k, live_ek1_active && !is_512e)) {
         dst_ids[0 * dst_s0 + (size_t) tok * dst_s1] = ids_loc[0];
         for (int k = 1; k < K; ++k) {
             dst_ids[(size_t) k * dst_s0 + (size_t) tok * dst_s1] = -1;
         }
         if (state_row) {
             state_row[0] = 1;
-            state_row[1] = (int8_t) keep_k;
+            state_row[1] = (int8_t) live_keep_k;
             for (int k = 0; k < K; ++k) state_row[2 + k] = (int8_t) k;
         }
         return;
     }
     int swapped = 0;
-    if (car_enabled || coldcap_active) {
+    if (live_car_enabled || live_coldcap_active) {
         swapped = atlas_car_rank1_anchor_swap_dev<MAX_K>(
-            ids_loc, w_loc, perm_loc, K, keep_k, n_tokens, is_512e, car_enabled, coldcap_active, car_ratio, d_lut_layer, d_ram_bits_layer);
+            ids_loc, w_loc, perm_loc, K, live_keep_k, n_tokens, is_512e, live_car_enabled, live_coldcap_active, live_car_ratio, d_lut_layer, d_ram_bits_layer);
     }
     for (int k = 0; k < K; ++k) {
         dst_ids[(size_t) k * dst_s0 + (size_t) tok * dst_s1] = ids_loc[k];
@@ -1531,7 +1826,7 @@ static __global__ void atlas_moe_car_select_kernel(
     }
     if (state_row) {
         state_row[0] = (swapped > 0) ? 2 : 0;
-        state_row[1] = (int8_t) keep_k;
+        state_row[1] = (int8_t) live_keep_k;
     }
 }
 
@@ -1543,6 +1838,10 @@ static __global__ void atlas_moe_renorm_weights_kernel(
         const int32_t * __restrict__ d_lut_layer,
         const uint64_t * __restrict__ d_ram_bits_layer,
         const int8_t * __restrict__ d_car_state,
+        const AtlasStepDynamicParams * __restrict__ d_step_params,
+        const int layer,
+        const int64_t n_as,
+        const int is_122b,
         const int use_car_state,
         const int K,
         const int keep_k,
@@ -1562,7 +1861,21 @@ static __global__ void atlas_moe_renorm_weights_kernel(
     if (tok >= n_tokens) {
         return;
     }
-    if (keep_k <= 1 || keep_k >= K) {
+    int live_keep_k         = keep_k;
+    int live_car_enabled    = car_enabled;
+    int live_coldcap_active = coldcap_active;
+    int live_ek1_active     = entropy_k1_active;
+    float live_car_ratio    = car_ratio;
+    if (d_step_params) {
+        live_keep_k = atlas_device_get_moe_keep_k(d_step_params, layer, K, n_as, is_122b, n_tokens);
+        const int max_opt_layer = (d_step_params->n_layers > 4) ? (d_step_params->n_layers - 2) : 46;
+        const int live_in_window = (d_step_params->is_decode && d_step_params->decode_step > 4 && layer >= 2 && layer < max_opt_layer) ? 1 : 0;
+        live_car_enabled    = (live_in_window && d_step_params->car_enabled) ? 1 : 0;
+        live_coldcap_active = (live_in_window && d_step_params->coldcap_enabled && !d_step_params->syntax_guard) ? 1 : 0;
+        live_ek1_active     = (live_in_window && !is_512e && d_step_params->ek1_enabled && !d_step_params->syntax_guard) ? 1 : 0;
+        live_car_ratio      = d_step_params->car_ratio;
+    }
+    if (live_keep_k <= 1 || live_keep_k >= K) {
         for (int k = 0; k < K; ++k) {
             dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] =
                 src[(size_t) k * src_s1 + (size_t) tok * src_s2];
@@ -1580,7 +1893,7 @@ static __global__ void atlas_moe_renorm_weights_kernel(
             const float v = src[(size_t) k * src_s1 + (size_t) tok * src_s2];
             w_orig[k] = v;
             sum_all += v;
-            if (k < keep_k) {
+            if (k < live_keep_k) {
                 orig_kept_sum += v;
             }
         }
@@ -1603,14 +1916,14 @@ static __global__ void atlas_moe_renorm_weights_kernel(
         if (!is_512e) {
             if (mode == 2) {
                 float new_kept_sum = 0.0f;
-                for (int k = 0; k < keep_k; ++k) {
+                for (int k = 0; k < live_keep_k; ++k) {
                     new_kept_sum += w_loc[k];
                 }
                 float scale = (new_kept_sum > 1e-8f) ? (orig_kept_sum / new_kept_sum) : 1.0f;
                 if (!isfinite(scale) || scale < 1.0f) scale = 1.0f;
                 if (scale > 1.25f) scale = 1.25f;
                 for (int k = 0; k < K; ++k) {
-                    dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = (k < keep_k) ? (w_loc[k] * scale) : 0.0f;
+                    dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = (k < live_keep_k) ? (w_loc[k] * scale) : 0.0f;
                 }
             } else {
                 for (int k = 0; k < K; ++k) {
@@ -1620,7 +1933,7 @@ static __global__ void atlas_moe_renorm_weights_kernel(
             return;
         }
         float sum_kept = 0.0f;
-        for (int k = 0; k < keep_k; ++k) {
+        for (int k = 0; k < live_keep_k; ++k) {
             sum_kept += w_loc[k];
         }
         float scale = (sum_kept > 1e-8f || sum_kept < -1e-8f) ? (sum_all / sum_kept) : 1.0f;
@@ -1632,11 +1945,11 @@ static __global__ void atlas_moe_renorm_weights_kernel(
             scale = 2.5f;
         }
         for (int k = 0; k < K; ++k) {
-            dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = (k < keep_k) ? (w_loc[k] * scale) : 0.0f;
+            dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = (k < live_keep_k) ? (w_loc[k] * scale) : 0.0f;
         }
         return;
     }
-    if ((car_enabled || coldcap_active || entropy_k1_active) &&
+    if ((live_car_enabled || live_coldcap_active || live_ek1_active) &&
         n_tokens >= 1 && n_tokens <= kCarMaxTokens && src_ids != nullptr && K <= MAX_K) {
         int32_t ids_loc[MAX_K];
         float   w_loc[MAX_K];
@@ -1647,11 +1960,11 @@ static __global__ void atlas_moe_renorm_weights_kernel(
             const float v = src[(size_t) k * src_s1 + (size_t) tok * src_s2];
             w_loc[k] = v;
             sum_all += v;
-            if (k < keep_k) {
+            if (k < live_keep_k) {
                 orig_kept_sum += v;
             }
         }
-        if (atlas_can_entropy_k1_dev(w_loc, K, keep_k, entropy_k1_active && !is_512e)) {
+        if (atlas_can_entropy_k1_dev(w_loc, K, live_keep_k, live_ek1_active && !is_512e)) {
             const float max_s = is_512e ? 1.8f : 1.35f;
             float s = (w_loc[0] > 1e-8f) ? (sum_all / w_loc[0]) : 1.0f;
             if (!isfinite(s) || s < 0.25f) s = 1.0f;
@@ -1663,21 +1976,21 @@ static __global__ void atlas_moe_renorm_weights_kernel(
             return;
         }
         int swapped = 0;
-        if (car_enabled || coldcap_active) {
+        if (live_car_enabled || live_coldcap_active) {
             swapped = atlas_car_rank1_anchor_swap_dev<MAX_K>(
-                ids_loc, w_loc, nullptr, K, keep_k, n_tokens, is_512e, car_enabled, coldcap_active, car_ratio, d_lut_layer, d_ram_bits_layer);
+                ids_loc, w_loc, nullptr, K, live_keep_k, n_tokens, is_512e, live_car_enabled, live_coldcap_active, live_car_ratio, d_lut_layer, d_ram_bits_layer);
         }
         if (!is_512e) {
             if (swapped > 0) {
                 float new_kept_sum = 0.0f;
-                for (int k = 0; k < keep_k; ++k) {
+                for (int k = 0; k < live_keep_k; ++k) {
                     new_kept_sum += w_loc[k];
                 }
                 float scale = (new_kept_sum > 1e-8f) ? (orig_kept_sum / new_kept_sum) : 1.0f;
                 if (!isfinite(scale) || scale < 1.0f) scale = 1.0f;
                 if (scale > 1.25f) scale = 1.25f;
                 for (int k = 0; k < K; ++k) {
-                    dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = (k < keep_k) ? (w_loc[k] * scale) : 0.0f;
+                    dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = (k < live_keep_k) ? (w_loc[k] * scale) : 0.0f;
                 }
             } else {
                 for (int k = 0; k < K; ++k) {
@@ -1688,7 +2001,7 @@ static __global__ void atlas_moe_renorm_weights_kernel(
             return;
         }
         float sum_kept = 0.0f;
-        for (int k = 0; k < keep_k; ++k) {
+        for (int k = 0; k < live_keep_k; ++k) {
             sum_kept += w_loc[k];
         }
         float scale = (sum_kept > 1e-8f || sum_kept < -1e-8f) ? (sum_all / sum_kept) : 1.0f;
@@ -1700,7 +2013,7 @@ static __global__ void atlas_moe_renorm_weights_kernel(
             scale = 2.5f;
         }
         for (int k = 0; k < K; ++k) {
-            dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = (k < keep_k) ? (w_loc[k] * scale) : 0.0f;
+            dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = (k < live_keep_k) ? (w_loc[k] * scale) : 0.0f;
         }
         return;
     }
@@ -1716,7 +2029,7 @@ static __global__ void atlas_moe_renorm_weights_kernel(
     for (int k = 0; k < K; ++k) {
         const float v = src[(size_t) k * src_s1 + (size_t) tok * src_s2];
         sum_all += v;
-        if (k < keep_k) {
+        if (k < live_keep_k) {
             sum_kept += v;
         }
     }
@@ -1729,7 +2042,7 @@ static __global__ void atlas_moe_renorm_weights_kernel(
         scale = 2.5f;
     }
     for (int k = 0; k < K; ++k) {
-        dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = (k < keep_k)
+        dst[(size_t) k * dst_s1 + (size_t) tok * dst_s2] = (k < live_keep_k)
             ? (src[(size_t) k * src_s1 + (size_t) tok * src_s2] * scale)
             : 0.0f;
     }
@@ -1783,6 +2096,8 @@ void ggml_cuda_op_atlas_moe_car_select(ggml_backend_cuda_context & ctx, ggml_ten
     }
 
     atlas_stream_wait_sync_event(stream);
+    const AtlasStepDynamicParams * d_step_params_all = atlas_get_or_alloc_step_params(!is_capturing);
+    const AtlasStepDynamicParams * d_step_params = is_capturing ? d_step_params_all : nullptr;
     const int blocks = (n_tokens + 127) / 128;
     atlas_moe_car_select_kernel<<<blocks, 128, 0, stream>>>(
         (const int32_t *) sel->data,
@@ -1791,6 +2106,10 @@ void ggml_cuda_op_atlas_moe_car_select(ggml_backend_cuda_context & ctx, ggml_ten
         d_lut_layer,
         d_ram_layer,
         d_car_state_ptr,
+        d_step_params,
+        layer,
+        n_as,
+        is_122b,
         K,
         keep_k,
         n_tokens,
@@ -1821,6 +2140,7 @@ void ggml_cuda_op_atlas_moe_car_select(ggml_backend_cuda_context & ctx, ggml_ten
 
 void ggml_cuda_op_atlas_moe_renorm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
+    const bool is_capturing = atlas_stream_is_capturing(stream);
     const ggml_tensor * src = dst->src[0];
     const ggml_tensor * sel = (dst->src[1] && dst->src[1]->type == GGML_TYPE_I32) ? dst->src[1] : nullptr;
     const int layer         = dst->op_params[8];
@@ -1877,6 +2197,8 @@ void ggml_cuda_op_atlas_moe_renorm(ggml_backend_cuda_context & ctx, ggml_tensor 
     if (!use_car_state) {
         atlas_stream_wait_sync_event(stream);
     }
+    const AtlasStepDynamicParams * d_step_params_all = atlas_get_or_alloc_step_params(!is_capturing);
+    const AtlasStepDynamicParams * d_step_params = is_capturing ? d_step_params_all : nullptr;
     const int blocks = (n_tokens + 127) / 128;
     atlas_moe_renorm_weights_kernel<<<blocks, 128, 0, stream>>>(
         (const float *) src->data,
@@ -1885,6 +2207,10 @@ void ggml_cuda_op_atlas_moe_renorm(ggml_backend_cuda_context & ctx, ggml_tensor 
         d_lut_layer,
         d_ram_layer,
         d_car_state_ptr,
+        d_step_params,
+        layer,
+        n_as,
+        is_122b,
         use_car_state,
         K,
         keep_k,
@@ -1914,6 +2240,8 @@ GGML_BACKEND_API bool ggml_backend_cuda_atlas_moe_set_arena(
         g_state.slot_stride_bytes.store(0, std::memory_order_release);
         g_state.n_layers.store(0, std::memory_order_release);
         g_state.last_car_valid    = false;
+        g_state.pilot_via_graph_armed.store(false, std::memory_order_release);
+        g_state.pilot_graph_seq.store(0, std::memory_order_release);
         ggml_atlas_clear_vram_resident();
         for (int l = 0; l < ATLAS_MAX_LAYERS; ++l) {
             atlas_write_layer_meta_locked(l, 0, nullptr);
@@ -1956,6 +2284,10 @@ GGML_BACKEND_API bool ggml_backend_cuda_atlas_moe_set_arena(
         if (cudaMalloc(&dcar, (size_t) kCarMaxTokens * kCarStateStride) == cudaSuccess) {
             g_state.d_car_state.store(dcar, std::memory_order_release);
         }
+    }
+    {
+        std::lock_guard<std::mutex> splk(g_state.step_params_mtx);
+        atlas_ensure_step_params_locked();
     }
     {
         std::lock_guard<std::mutex> plk(g_state.pilot_mtx);
@@ -2073,6 +2405,10 @@ GGML_BACKEND_API void ggml_backend_cuda_atlas_moe_set_active(int active) {
     std::lock_guard<std::mutex> lk(g_state.mtx);
     const int v = active ? 1 : 0;
     g_state.active.store(v, std::memory_order_release);
+    if (v) {
+        std::lock_guard<std::mutex> splk(g_state.step_params_mtx);
+        atlas_ensure_step_params_locked();
+    }
     int32_t * df = g_state.d_flags.load(std::memory_order_relaxed);
     if (df && atlas_ensure_flags_locked()) {
         atlas_sync_stream_prepare_h2d_locked();
@@ -2189,6 +2525,11 @@ GGML_BACKEND_API int ggml_backend_cuda_atlas_poll_pilot_mailbox(
     }
     AtlasPilotLayerMailbox & mb = g_state.pilot_mailbox[target_layer];
     if (mb.via_graph.load(std::memory_order_acquire)) {
+        const uint64_t gseq = g_state.pilot_graph_seq.load(std::memory_order_acquire);
+        cudaEvent_t pevt = g_state.pilot_graph_done_evt.load(std::memory_order_acquire);
+        if (gseq == 0 || !pevt || cudaEventQuery(pevt) != cudaSuccess) {
+            return 0;
+        }
         const int n = std::min(max_ids, std::min(ATLAS_PILOT_MAX_K, mb.graph_n_ids.load(std::memory_order_acquire)));
         if (n <= 0) {
             return 0;
@@ -2377,6 +2718,82 @@ GGML_BACKEND_API void ggml_backend_cuda_atlas_moe_clear_scratch_layer(int layer)
     }
 }
 
+GGML_BACKEND_API void ggml_backend_cuda_atlas_graph_pre_launch(void * cuda_stream, int n_tokens) {
+    (void) n_tokens;
+    if (!g_state.active.load(std::memory_order_acquire) &&
+        !g_state.d_step_params.load(std::memory_order_acquire)) {
+        return;
+    }
+    cudaStream_t stream = (cudaStream_t) cuda_stream;
+    atlas_stream_wait_sync_event(stream);
+    atlas_stream_wait_h2d_event(stream);
+
+    std::lock_guard<std::mutex> splk(g_state.step_params_mtx);
+    if (!atlas_ensure_step_params_locked()) {
+        return;
+    }
+    AtlasStepDynamicParams * d_sp = g_state.d_step_params.load(std::memory_order_acquire);
+    if (!d_sp || !g_state.h_step_params_pinned) {
+        return;
+    }
+
+    const int slot = (int) (g_state.step_params_seq % (uint64_t) AtlasCudaMoeState::kStepParamsRingSlots);
+    if (g_state.step_params_seq >= (uint64_t) AtlasCudaMoeState::kStepParamsRingSlots &&
+        g_state.step_params_h2d_events[slot]) {
+        CUDA_CHECK(cudaEventSynchronize(g_state.step_params_h2d_events[slot]));
+    }
+
+    const int dyn_k = atlas_parse_env_int_host("ATLAS_CPU_DYNAMIC_K", 0, 0, 9);
+    AtlasStepDynamicParams & sp = g_state.h_step_params_pinned[slot];
+    sp.active          = g_state.active.load(std::memory_order_acquire);
+    sp.is_decode       = ggml_atlas_get_is_decode() ? 1 : 0;
+    sp.decode_step     = ggml_atlas_get_decode_step();
+    sp.is_speculative  = ggml_atlas_get_is_speculative() ? 1 : 0;
+    sp.syntax_guard    = ggml_atlas_get_syntax_guard() ? 1 : 0;
+    sp.car_enabled     = ggml_atlas_get_car_enabled() ? 1 : 0;
+    sp.coldcap_enabled = ggml_atlas_get_coldcap() ? 1 : 0;
+    sp.ek1_enabled     = ggml_atlas_get_entropy_k1() ? 1 : 0;
+    sp.n_layers        = ggml_atlas_get_n_layers();
+    sp.boost_level     = dyn_k;
+    sp.dyn_k_level     = dyn_k;
+    sp.mtp_k           = atlas_parse_env_int_host("ATLAS_MTP_K", 0, 0, 64);
+    sp.spec_k          = atlas_parse_env_int_host("ATLAS_CPU_SPEC_K", 0, 0, 64);
+    sp.pf_k_cap        = atlas_parse_env_int_host("ATLAS_PREFILL_TOP_K", 0, 0, 64);
+    sp.reasoning_k     = atlas_parse_env_int_host("ATLAS_REASONING_K", 4, 1, 64);
+    sp.car_ratio       = ggml_atlas_get_car_ratio();
+
+    CUDA_CHECK(cudaMemcpyAsync(d_sp, &sp, sizeof(AtlasStepDynamicParams), cudaMemcpyHostToDevice, stream));
+    if (g_state.step_params_h2d_events[slot]) {
+        CUDA_CHECK(cudaEventRecord(g_state.step_params_h2d_events[slot], stream));
+    }
+    ++g_state.step_params_seq;
+}
+
+GGML_BACKEND_API void ggml_backend_cuda_atlas_graph_post_launch(void * cuda_stream) {
+    if (!g_state.active.load(std::memory_order_acquire) &&
+        !g_state.pilot_via_graph_armed.load(std::memory_order_acquire)) {
+        return;
+    }
+    cudaStream_t stream = (cudaStream_t) cuda_stream;
+    if (g_state.active.load(std::memory_order_acquire)) {
+        atlas_stream_record_compute_done(stream);
+    }
+    if (g_state.pilot_via_graph_armed.load(std::memory_order_acquire)) {
+        cudaEvent_t pevt = g_state.pilot_graph_done_evt.load(std::memory_order_acquire);
+        if (!pevt) {
+            std::lock_guard<std::mutex> plk(g_state.pilot_mtx);
+            pevt = g_state.pilot_graph_done_evt.load(std::memory_order_relaxed);
+            if (!pevt && cudaEventCreateWithFlags(&pevt, cudaEventDisableTiming) == cudaSuccess) {
+                g_state.pilot_graph_done_evt.store(pevt, std::memory_order_release);
+            }
+        }
+        if (pevt) {
+            CUDA_CHECK(cudaEventRecord(pevt, stream));
+            g_state.pilot_graph_seq.fetch_add(1, std::memory_order_release);
+        }
+    }
+}
+
 GGML_BACKEND_API void ggml_backend_cuda_atlas_moe_shutdown(void) {
     std::lock_guard<std::mutex> lk(g_state.mtx);
     std::lock_guard<std::mutex> slk(g_state.scratch_mtx);
@@ -2477,6 +2894,28 @@ GGML_BACKEND_API void ggml_backend_cuda_atlas_moe_shutdown(void) {
     if (g_state.pilot_compute_event) {
         cudaEventDestroy(g_state.pilot_compute_event);
         g_state.pilot_compute_event = nullptr;
+    }
+    if (cudaEvent_t pe = g_state.pilot_graph_done_evt.exchange(nullptr, std::memory_order_acq_rel)) {
+        cudaEventDestroy(pe);
+    }
+    g_state.pilot_via_graph_armed.store(false, std::memory_order_release);
+    g_state.pilot_graph_seq.store(0, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> splk(g_state.step_params_mtx);
+        if (AtlasStepDynamicParams * dp = g_state.d_step_params.exchange(nullptr, std::memory_order_acq_rel)) {
+            cudaFree(dp);
+        }
+        if (g_state.h_step_params_pinned) {
+            cudaFreeHost(g_state.h_step_params_pinned);
+            g_state.h_step_params_pinned = nullptr;
+        }
+        for (int i = 0; i < AtlasCudaMoeState::kStepParamsRingSlots; ++i) {
+            if (g_state.step_params_h2d_events[i]) {
+                cudaEventDestroy(g_state.step_params_h2d_events[i]);
+                g_state.step_params_h2d_events[i] = nullptr;
+            }
+        }
+        g_state.step_params_seq = 0;
     }
     for (int l = 0; l < ATLAS_MAX_LAYERS; ++l) {
         AtlasPilotLayerMailbox & mb = g_state.pilot_mailbox[l];

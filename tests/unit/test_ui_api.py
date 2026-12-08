@@ -1129,6 +1129,163 @@ def test_restart_invalid_model_path_preserves_healthy_backend(tmp_path):
         assert app.state.backend.is_healthy() is True
 
 
+def test_v18_presets_complete_keys_os_aware_and_cross_model_sanitization(tmp_path, monkeypatch):
+    import os
+    from src.atlas.ui_config import detect_model_family, resolve_v17_assets_for_model, sanitize_settings_for_model
+
+    required_keys = {
+        "atlas_kv_quant",
+        "atlas_usage_path",
+        "atlas_export_json",
+        "atlas_pilot_lookahead",
+        "atlas_coexec_overlap",
+        "atlas_cuda_graph",
+        "atlas_adaptive_draft",
+        "vram_cache",
+        "vram_layer_cap",
+        "prompt_cache_mb",
+        "odmoe_quick_evict",
+        "fp8_kv",
+        "cache_type_k",
+        "cache_type_v",
+    }
+
+    models = [
+        "/models/Qwen3.8-Flash-Next-IQ3_XXS.gguf",
+        "/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
+        "/models/Qwen3.5-122B-A10B-MXFP4.gguf",
+    ]
+    for mpath in models:
+        presets = get_presets(model_path=mpath)
+        assert len(presets) == 6
+        for p in presets:
+            ov = p["overrides"]
+            missing = required_keys - set(ov.keys())
+            assert not missing, f"{mpath} preset {p['id']} missing keys: {missing}"
+            EngineSettingsModel(**ov)
+
+    # OS-aware 35B max_velocity & overdrive_max: POSIX vs Windows
+    m35 = "/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "posix")
+        pos = {p["id"]: p["overrides"] for p in get_presets(model_path=m35)}
+        assert pos["max_velocity"]["atlas_cuda_graph"] is True
+        assert pos["max_velocity"]["atlas_coexec_overlap"] is True
+        assert pos["overdrive_max"]["atlas_cuda_graph"] is True
+        assert pos["overdrive_max"]["atlas_coexec_overlap"] is True
+        assert pos["overdrive_max"]["atlas_kv_quant"] == "turbo4"
+        assert pos["overdrive_max"]["fp8_kv"] is None
+        assert pos["overdrive_max"]["cache_type_k"] is None
+        assert pos["overdrive_max"]["cache_type_v"] is None
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "nt")
+        win = {p["id"]: p["overrides"] for p in get_presets(model_path=m35)}
+        assert win["max_velocity"]["atlas_cuda_graph"] is True
+        assert win["max_velocity"]["atlas_coexec_overlap"] is False
+        assert win["overdrive_max"]["atlas_cuda_graph"] is True
+        assert win["overdrive_max"]["atlas_coexec_overlap"] is False
+        assert win["overdrive_max"]["atlas_kv_quant"] == "auto"
+        assert win["overdrive_max"]["fp8_kv"] is True
+        assert win["overdrive_max"]["cache_type_k"] == "f8_e4m3"
+        assert win["overdrive_max"]["cache_type_v"] == "f8_e4m3"
+
+    # long_context uses turbo4 + lossless.aexp on 38B and keeps fp8_kv=None
+    lc_38 = {p["id"]: p["overrides"] for p in get_presets(model_path="/models/Qwen3.8-Flash-Next-IQ3_XXS.gguf")}["long_context"]
+    assert lc_38["ctx_size"] == 131072
+    assert lc_38["atlas_kv_quant"] == "turbo4"
+    assert lc_38["fp8_kv"] is None
+    assert lc_38["cache_type_k"] is None
+    assert lc_38["aexp_path"] == "models/qwen3.8-gsq-rco-iq3_xxs/Qwen3.8-Flash-Next-lossless.aexp"
+
+    # 122B assets & presets strictly keep MTP OFF
+    assert detect_model_family(None, "122b") == "qwen3.5-122b"
+    a122 = resolve_v17_assets_for_model("/models/Qwen3.5-122B-A10B.gguf", "overdrive_max")
+    assert a122["mtp"] == "off"
+    assert a122["mtp_draft_n"] == 0
+    assert a122["aexp_path"] is None
+    for p in get_presets(model_path="/models/Qwen3.5-122B-A10B.gguf"):
+        assert p["overrides"]["mtp"] == "off"
+        assert p["overrides"]["mtp_draft_n"] == 0
+
+    # 36B overdrive -> 38B sanitization clears unsafe 36B flags & enforces 38B bounds
+    ov_36 = {p["id"]: p["overrides"] for p in get_presets(model_path=m35)}["overdrive_max"]
+    ov_36_leaked = dict(ov_36)
+    ov_36_leaked["aexp_path"] = "models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-opt2a.aexp"
+    ov_36_leaked["atlas_cuda_graph"] = True
+    ov_36_leaked["atlas_coexec_overlap"] = True
+    ov_36_leaked["ctx_size"] = 131072
+    san_38_fp8 = sanitize_settings_for_model(
+        {**ov_36_leaked, "atlas_kv_quant": "auto"},
+        model_path="/models/Qwen3.8-Flash-Next-IQ3_XXS.gguf",
+        previous_model_path=m35,
+    )
+    assert san_38_fp8["atlas_entropy_k1"] is False
+    assert san_38_fp8["atlas_cuda_graph"] is False
+    assert san_38_fp8["atlas_coexec_overlap"] is False
+    assert san_38_fp8["atlas_car_ratio"] <= 2.0
+    assert san_38_fp8["atlas_relax_alpha"] <= 0.15
+    assert san_38_fp8["ctx_size"] == 65536
+
+    # 38B allows 131K when atlas_kv_quant == "turbo4"
+    san_38_t4 = sanitize_settings_for_model(
+        {**ov_36_leaked, "atlas_kv_quant": "turbo4", "ctx_size": 131072},
+        model_path="/models/Qwen3.8-Flash-Next-IQ3_XXS.gguf",
+    )
+    assert san_38_t4["ctx_size"] == 131072
+
+    # 122B sanitization forces mtp="off" and mtp_draft_n=0
+    san_122 = sanitize_settings_for_model(
+        {"mtp": "hybrid", "mtp_mode": "hybrid", "mtp_draft_n": 3, "aexp_path": "models/qwen3.8/x.aexp"},
+        model_path="/models/Qwen3.5-122B-A10B.gguf",
+        previous_model_path="/models/Qwen3.8-Flash-Next-IQ3_XXS.gguf",
+    )
+    assert san_122["mtp"] == "off"
+    assert san_122["mtp_mode"] == "off"
+    assert san_122["mtp_draft_n"] == 0
+    assert san_122["aexp_path"] is None
+    assert san_122["atlas_cuda_graph"] is False
+    assert san_122["atlas_coexec_overlap"] is False
+
+
+def test_resolve_default_engine_path_prefers_version_txt_and_v19(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+    import src.atlas.server as srv
+
+    monkeypatch.delenv("TENDOU_ENGINE_PATH", raising=False)
+
+    # 1. Real repo resolution must pick the VERSION.txt release (tendou-v0.19.0-stable), never v0.18.0-stable
+    expected_ver = (Path(__file__).resolve().parents[2] / "VERSION.txt").read_text(encoding="utf-8").strip()
+    expected_ver_tag = expected_ver[1:] if expected_ver.startswith("v") else expected_ver
+    resolved_real = srv._resolve_default_engine_path().replace("\\", "/")
+    assert f"releases/tendou-v{expected_ver_tag}/bin/tendou-engine" in resolved_real
+    assert "tendou-v0.18.0-stable" not in resolved_real
+
+    # 2. Synthetic repo: dynamic VERSION.txt takes precedence over hardcoded v0.19.0 / v0.18.0
+    fake_repo = tmp_path / "repo"
+    fake_srv_file = fake_repo / "src" / "atlas" / "server.py"
+    fake_srv_file.parent.mkdir(parents=True)
+    fake_srv_file.write_text("", encoding="utf-8")
+
+    bin_name = "tendou-engine.exe" if os.name == "nt" else "tendou-engine"
+    for rel in ("tendou-v0.18.0-stable", "tendou-v0.19.0-stable", "tendou-v0.20.0-stable"):
+        p = fake_repo / "releases" / rel / "bin" / bin_name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.setattr(srv, "__file__", str(fake_srv_file))
+    (fake_repo / "VERSION.txt").write_text("0.19.0-stable\n", encoding="utf-8")
+    res_v19 = srv._resolve_default_engine_path().replace("\\", "/")
+    assert res_v19.endswith(f"releases/tendou-v0.19.0-stable/bin/{bin_name}")
+
+    (fake_repo / "VERSION.txt").write_text("0.20.0-stable\n", encoding="utf-8")
+    res_v20 = srv._resolve_default_engine_path().replace("\\", "/")
+    assert res_v20.endswith(f"releases/tendou-v0.20.0-stable/bin/{bin_name}")
+
+
+
+
 
 
 

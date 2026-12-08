@@ -316,6 +316,7 @@ fn spawn_backend_if_needed() -> ManagedBackend {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
         let mut dll_dirs: Vec<PathBuf> = [
+            root.join("releases").join("tendou-v0.19.0-stable").join("bin"),
             root.join("releases").join("tendou-v0.18.0-stable").join("bin"),
             root.join("releases").join("tendou-v0.17.1-stable").join("bin"),
             root.join("llama.cpp").join("build").join("bin").join("Release"),
@@ -560,7 +561,7 @@ pub fn run() {
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
                 .tooltip(format!(
-                    "Tendou Studio v0.17.1 — Hybrid MoE Inference Engine (127.0.0.1:{})",
+                    "Tendou Studio v0.19.0 — Hybrid MoE Inference Engine (127.0.0.1:{})",
                     backend_port
                 ))
                 .on_menu_event(move |app, event| match event.id.as_ref() {

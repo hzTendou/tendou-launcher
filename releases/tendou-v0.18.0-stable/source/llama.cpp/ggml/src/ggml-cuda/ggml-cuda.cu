@@ -4465,7 +4465,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
         }
         // Launch graph
+        ggml_backend_cuda_atlas_graph_pre_launch((void *) cuda_ctx->stream(), 0);
         CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
+        ggml_backend_cuda_atlas_graph_post_launch((void *) cuda_ctx->stream());
 #else
         GGML_UNUSED(graph_key);
         graph_evaluated_or_captured = true;
