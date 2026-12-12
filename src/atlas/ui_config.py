@@ -140,7 +140,7 @@ class EngineSettingsModel(BaseModel):
 
     # 2. GPU, VRAM & KV Cache
     gpu: bool = Field(default=True, description="Enable GPU-first CUDA acceleration (False = --cpu-only)")
-    gpu_layers: Optional[int] = Field(default=None, ge=0, le=64, description="Full MoE layers in GPU VRAM (None = AutoTune 6-8 for 35B, 2 for 38B)")
+    gpu_layers: Optional[int] = Field(default=None, ge=0, le=128, description="Full MoE layers in GPU VRAM (None = AutoTune 6-8 for 35B, 2 for 38B/120B)")
     ngl: int = Field(default=99, ge=0, le=256, description="Attention/shared expert layers offloaded to GPU")
     vram_cache: int = Field(default=3200, ge=0, le=49152, description="Dynamic VRAM expert cache budget (MiB)")
     vram_layer_cap: Optional[str] = Field(default="auto", description="VRAM MoE layer residency cap ('auto', 'all', or integer)")
@@ -383,19 +383,27 @@ def get_settings_schema(ram_total_gb: float = 16.0, vram_total_mb: float = 8151.
 
 
 def detect_model_family(model_path: Optional[str], model_alias: Optional[str] = None) -> str:
-    """Identifies the model family ('qwen3.8', 'qwen3.6-35b', 'qwen3.5-122b', or 'generic')."""
+    """Identifies the model family ('qwen3.8', 'qwen4-35b', 'qwen3.6-35b', 'nemotron-120b', 'qwen3.5-122b', or 'generic')."""
     alias = (model_alias or "").strip().lower()
     if alias in ("38b", "38", "197b", "qwen3.8", "qwen3.8-flash-next"):
         return "qwen3.8"
+    if alias in ("qwen4", "qwen4-35b", "qwen4-35b-a3b"):
+        return "qwen4-35b"
     if alias in ("35b", "36b", "35", "36", "qwen3.6", "qwen3.6-35b"):
         return "qwen3.6-35b"
+    if alias in ("nemotron", "nemotron-120b", "120b"):
+        return "nemotron-120b"
     if alias in ("122b", "122", "qwen3.5", "qwen3.5-122b", "qwen3.5-122b-a10b"):
         return "qwen3.5-122b"
     raw = (model_path or "").lower()
     if any(k in raw for k in ("qwen3.8", "qwen38", "flash-next", "38b", "197b", "iq3_xxs")):
         return "qwen3.8"
+    if any(k in raw for k in ("qwen4", "qwen4-35b")):
+        return "qwen4-35b"
     if any(k in raw for k in ("qwen3.6", "qwen36", "35b", "36b")):
         return "qwen3.6-35b"
+    if any(k in raw for k in ("nemotron", "120b")):
+        return "nemotron-120b"
     if any(k in raw for k in ("122b", "qwen3.5")):
         return "qwen3.5-122b"
     return "generic"
@@ -412,13 +420,16 @@ def _find_sibling_aexp(model_path: Optional[str], suffixes: Sequence[str]) -> Op
     """Looks next to `model_path` for `<stem><suffix>` (stripping split-shard suffixes)."""
     if not model_path:
         return None
-    p = Path(model_path)
-    if not p.is_absolute():
-        p = REPO_ROOT / p
-    parent = p.parent
-    if not parent.is_dir():
+    try:
+        p = Path(model_path)
+        if not p.is_absolute():
+            p = REPO_ROOT / p
+        parent = p.parent
+        if not parent.is_dir():
+            return None
+        raw_stem = p.stem
+    except (NotImplementedError, OSError):
         return None
-    raw_stem = p.stem
     m = _SHARD_STEM_RE.match(raw_stem)
     stems = [m.group(1), raw_stem] if m else [raw_stem]
     for stem in stems:
@@ -556,6 +567,59 @@ def resolve_v17_assets_for_model(
             aexp_sel = v2_rel or opt2a_rel
         else:
             aexp_sel = opt2a_rel
+        has_emb_mtp = gguf_has_embedded_mtp(model_path)
+        return {
+            "family": family,
+            "aexp_path": aexp_sel,
+            "mtp": ("vram" if has_emb_mtp else "pld") if use_spec else "off",
+            "mtp_loc": "vram" if (use_spec and has_emb_mtp) else None,
+            "mtp_path": None,
+            "mtp_aexp_path": None,
+            "mtp_draft_n": (2 if has_emb_mtp else 3) if use_spec else 0,
+        }
+
+    if family == "qwen4-35b":
+        v2_rel = (
+            _existing_repo_rel("models/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-v2.aexp")
+            or _existing_repo_rel("models/qwen4-35b-a3b/Qwen4-35B-A3B-v2.aexp")
+            or _find_sibling_aexp(model_path, ("-v2.aexp",))
+        )
+        opt2a_rel = (
+            _existing_repo_rel("models/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-opt2a.aexp")
+            or _find_sibling_aexp(model_path, ("-opt2a.aexp",))
+        )
+        lossless_rel = _find_sibling_aexp(model_path, ("-lossless.aexp",))
+        aexp_sel = lossless_rel if is_lossless_profile else ((v2_rel or opt2a_rel) if prefer_v2_profile else opt2a_rel)
+        mtp_ext = _existing_repo_rel("models/qwen4-35b-a3b/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
+        mtp_aexp = _existing_repo_rel("models/qwen4-35b-a3b/MTP/Qwen4-35B-A3B-MTP-q2.aexp")
+        has_emb_mtp = gguf_has_embedded_mtp(model_path)
+        if not use_spec:
+            mtp_mode = "off"
+        elif has_emb_mtp:
+            mtp_mode = "vram"
+        elif mtp_ext:
+            mtp_mode = "hybrid"
+        else:
+            mtp_mode = "pld"
+        return {
+            "family": family,
+            "aexp_path": aexp_sel,
+            "mtp": mtp_mode,
+            "mtp_loc": mtp_mode if mtp_mode in ("vram", "hybrid") else None,
+            "mtp_path": mtp_ext if (use_spec and not has_emb_mtp and mtp_ext) else None,
+            "mtp_aexp_path": mtp_aexp if (use_spec and not has_emb_mtp and mtp_aexp) else None,
+            "mtp_draft_n": (2 if has_emb_mtp else 3) if use_spec else 0,
+        }
+
+    if family == "nemotron-120b":
+        v2_rel = (
+            _existing_repo_rel("models/nemotron-3.5-super-vl-120b-gguf/NVFP4/Nemotron-3.5-120B-v2.aexp")
+            or _existing_repo_rel("models/nemotron-3.5-super-vl-120b-gguf/Nemotron-3.5-120B-v2.aexp")
+            or _find_sibling_aexp(model_path, ("-v2.aexp",))
+        )
+        opt2a_rel = _find_sibling_aexp(model_path, ("-opt2a.aexp",))
+        lossless_rel = _find_sibling_aexp(model_path, ("-lossless.aexp",))
+        aexp_sel = lossless_rel if is_lossless_profile else ((v2_rel or opt2a_rel) if prefer_v2_profile else opt2a_rel)
         has_emb_mtp = gguf_has_embedded_mtp(model_path)
         return {
             "family": family,
@@ -729,6 +793,59 @@ def sanitize_settings_for_model(
     mtp_val = out.get("mtp_path")
     mtp_aexp_val = out.get("mtp_aexp_path")
     phys_map_val = out.get("physical_map")
+
+    if family == "qwen4-35b":
+        v2_rel = (
+            _existing_repo_rel("models/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-v2.aexp")
+            or _existing_repo_rel("models/qwen4-35b-a3b/Qwen4-35B-A3B-v2.aexp")
+            or _find_sibling_aexp(model_path, ("-v2.aexp",))
+        )
+        opt2a_rel = (
+            _existing_repo_rel("models/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-opt2a.aexp")
+            or _find_sibling_aexp(model_path, ("-opt2a.aexp",))
+        )
+        lossless_rel = _find_sibling_aexp(model_path, ("-lossless.aexp",))
+        aexp_sel = lossless_rel if is_lossless_profile else ((v2_rel or opt2a_rel) if prefer_v2_profile else opt2a_rel)
+        mtp_ext = _existing_repo_rel("models/qwen4-35b-a3b/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
+        mtp_aexp = _existing_repo_rel("models/qwen4-35b-a3b/MTP/Qwen4-35B-A3B-MTP-q2.aexp")
+        has_emb_mtp = gguf_has_embedded_mtp(model_path)
+        if not use_spec:
+            mtp_mode = "off"
+        elif has_emb_mtp:
+            mtp_mode = "vram"
+        elif mtp_ext:
+            mtp_mode = "hybrid"
+        else:
+            mtp_mode = "pld"
+        return {
+            "family": family,
+            "aexp_path": aexp_sel,
+            "mtp": mtp_mode,
+            "mtp_loc": mtp_mode if mtp_mode in ("vram", "hybrid") else None,
+            "mtp_path": mtp_ext if (use_spec and not has_emb_mtp and mtp_ext) else None,
+            "mtp_aexp_path": mtp_aexp if (use_spec and not has_emb_mtp and mtp_aexp) else None,
+            "mtp_draft_n": (2 if has_emb_mtp else 3) if use_spec else 0,
+        }
+
+    if family == "nemotron-120b":
+        v2_rel = (
+            _existing_repo_rel("models/nemotron-3.5-super-vl-120b-gguf/NVFP4/Nemotron-3.5-120B-v2.aexp")
+            or _existing_repo_rel("models/nemotron-3.5-super-vl-120b-gguf/Nemotron-3.5-120B-v2.aexp")
+            or _find_sibling_aexp(model_path, ("-v2.aexp",))
+        )
+        opt2a_rel = _find_sibling_aexp(model_path, ("-opt2a.aexp",))
+        lossless_rel = _find_sibling_aexp(model_path, ("-lossless.aexp",))
+        aexp_sel = lossless_rel if is_lossless_profile else ((v2_rel or opt2a_rel) if prefer_v2_profile else opt2a_rel)
+        has_emb_mtp = gguf_has_embedded_mtp(model_path)
+        return {
+            "family": family,
+            "aexp_path": aexp_sel,
+            "mtp": ("vram" if has_emb_mtp else "pld") if use_spec else "off",
+            "mtp_loc": "vram" if (use_spec and has_emb_mtp) else None,
+            "mtp_path": None,
+            "mtp_aexp_path": None,
+            "mtp_draft_n": (2 if has_emb_mtp else 3) if use_spec else 0,
+        }
 
     if family == "qwen3.5-122b":
         leaked_to_122b = (

@@ -32,6 +32,7 @@ Geliştirme sürecinin derinlemesine analizi, mühendislik kararları ve Ar-Ge s
 
 ## 📦 Sürümler ve Denetim Raporları
 - **`releases/`**:
+  - [`release-v0.19.0.md`](releases/release-v0.19.0.md): `v0.19.0-stable` Sürüm Notları (`fast-v2`, Windows + Kubuntu ikilileri ve `v0.20.0` `Qwen4-35B` / `Nemotron-120B` tam destek notu).
   - [`release-phase9.md`](releases/release-phase9.md): Phase 9 Kararlı Sürüm (`v0.9.0-stable`) mimari doğrulaması.
   - [`release-phase6.md`](releases/release-phase6.md): Phase 6 Parite ve Çıkarım Mimarisi.
 - **`audits/`**:

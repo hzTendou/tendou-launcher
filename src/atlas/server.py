@@ -1290,6 +1290,7 @@ class AtlasSubprocessBackend(BaseAtlasBackend):
             os.path.join(repo_root, "releases", "tendou-v0.16.3-stable", "bin"),
             os.path.join(repo_root, "releases", "tendou-v0.16.2-stable", "bin"),
             os.path.join(repo_root, "llama.cpp", "build", "bin", "Release"),
+            os.path.join(repo_root, ".cuda-win", "toolkit", "bin"),
             os.path.join(cuda_path_env, "bin") if cuda_path_env else "",
             os.path.join(sysconfig.get_path("purelib"), "nvidia", "cu13", "bin", "x86_64"),
             os.path.join(repo_root, ".venv-audit", "Lib", "site-packages", "nvidia", "cu13", "bin", "x86_64"),

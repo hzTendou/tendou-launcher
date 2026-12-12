@@ -388,13 +388,21 @@ def inspect_model_topology(model_path: str | Path) -> ModelTopology:
         else:
             quant_type = "Q6_K_P"
             expert_slice_bytes = 7741440
-    elif "35b" in name_lower or "36b" in name_lower or "qwen3.6" in name_lower:
-        arch = "qwen2moe"
+    elif "nemotron" in name_lower or "120b" in name_lower:
+        arch = "nemotron_h_moe"
+        block_count = 89
+        expert_count = 512
+        expert_used_count = 22
+        intermediate_size = 2688
+        quant_type = "NVFP4"
+        expert_slice_bytes = 2200000
+    elif "35b" in name_lower or "36b" in name_lower or "qwen3.6" in name_lower or "qwen4" in name_lower:
+        arch = "qwen4exp" if "qwen4" in name_lower else "qwen2moe"
         block_count = 40
         expert_count = 256
         expert_used_count = 8
         intermediate_size = 512
-        quant_type = "IQ4_XS"
+        quant_type = "Q4_K" if "qwen4" in name_lower else "IQ4_XS"
         expert_slice_bytes = 1458176
     elif "flash" in name_lower or "qwen3.8" in name_lower:
         arch = "qwen2moe"
@@ -406,7 +414,7 @@ def inspect_model_topology(model_path: str | Path) -> ModelTopology:
         expert_slice_bytes = 1253376
 
     # Explicit quant token in filename overrides default heuristic (e.g. Q4_0 MTP draft heads, IQ3_S, Q4_K_M)
-    for _qtok in ("MXFP4_MOE", "IQ4_XS", "IQ4_NL", "IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ2_XXS", "IQ2_XS", "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q4_K_S", "Q4_0", "BF16", "F16"):
+    for _qtok in ("NVFP4", "MXFP4_MOE", "IQ4_XS", "IQ4_NL", "IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ2_XXS", "IQ2_XS", "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_XL", "Q4_K_M", "Q4_K_S", "Q4_0", "BF16", "F16"):
         if _qtok.lower() in name_lower:
             quant_type = _qtok
             break
@@ -807,13 +815,22 @@ def compute_auto_plan(
         if (nextn_layers > 0 and int(model.block_count) > nextn_layers)
         else int(model.block_count)
     )
-    is_122b = (trunk_blocks == 48 and model.expert_count == 256) or ("122b" in name_lower)
+    is_122b = (
+        (trunk_blocks == 48 and model.expert_count == 256)
+        or (trunk_blocks >= 80 and model.expert_count >= 512)
+        or ("122b" in name_lower)
+        or ("nemotron" in name_lower)
+        or ("120b" in name_lower)
+    )
     is_38b = (
-        (trunk_blocks >= 48 and model.expert_count >= 512)
-        or model.file_size_gb > 45.0
-        or "3.8" in name_lower
-        or "qwen38" in name_lower
-        or "flash-next" in name_lower
+        not is_122b
+        and (
+            (trunk_blocks >= 48 and model.expert_count >= 512)
+            or model.file_size_gb > 45.0
+            or "3.8" in name_lower
+            or "qwen38" in name_lower
+            or "flash-next" in name_lower
+        )
     )
     is_35b_class = (
         not is_122b

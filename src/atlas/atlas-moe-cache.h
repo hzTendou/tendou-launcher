@@ -1808,13 +1808,14 @@ public:
             return false;
         }
         const LayerMeta & m = layer_meta_[layer];
-        if (m.gate_expert_bytes == 0 || m.up_expert_bytes == 0 || m.down_expert_bytes == 0) {
+        if (m.up_expert_bytes == 0 || m.down_expert_bytes == 0) {
             return false;
         }
+        const bool has_gate = (m.gate_expert_bytes > 0);
         const int32_t rslot = ram_lut_[layer][expert].load(std::memory_order_acquire);
         if (rslot >= 0 && ram_host_base_) {
             const uint8_t * base = ram_host_base_ + size_t(rslot) * slot_stride_bytes_;
-            out_ptrs[0]  = base;
+            out_ptrs[0]  = has_gate ? base : nullptr;
             out_sizes[0] = m.gate_expert_bytes;
             const size_t off1 = align256(m.gate_expert_bytes);
             out_ptrs[1]  = base + off1;
@@ -1827,7 +1828,7 @@ public:
         if (external_expert_lease_ && external_expert_release_) {
             const int64_t tok = external_expert_lease_(layer, expert, out_ptrs, out_sizes);
             if (tok >= 0) {
-                const bool ok = out_ptrs[0] && out_ptrs[1] && out_ptrs[2] &&
+                const bool ok = (!has_gate || out_ptrs[0]) && out_ptrs[1] && out_ptrs[2] &&
                                 out_sizes[0] == m.gate_expert_bytes &&
                                 out_sizes[1] == m.up_expert_bytes &&
                                 out_sizes[2] == m.down_expert_bytes;
@@ -1841,13 +1842,13 @@ public:
             return false;
         }
         if (external_expert_source_ && external_expert_source_(layer, expert, out_ptrs, out_sizes)) {
-            return out_ptrs[0] && out_ptrs[1] && out_ptrs[2] &&
+            return (!has_gate || out_ptrs[0]) && out_ptrs[1] && out_ptrs[2] &&
                    out_sizes[0] == m.gate_expert_bytes &&
                    out_sizes[1] == m.up_expert_bytes &&
                    out_sizes[2] == m.down_expert_bytes;
         }
-        if (m.gate_base && m.up_base && m.down_base) {
-            out_ptrs[0]  = m.gate_base + size_t(expert) * m.gate_expert_bytes;
+        if ((!has_gate || m.gate_base) && m.up_base && m.down_base) {
+            out_ptrs[0]  = has_gate ? (m.gate_base + size_t(expert) * m.gate_expert_bytes) : nullptr;
             out_sizes[0] = m.gate_expert_bytes;
             out_ptrs[1]  = m.up_base + size_t(expert) * m.up_expert_bytes;
             out_sizes[1] = m.up_expert_bytes;
@@ -1870,13 +1871,14 @@ public:
             return false;
         }
         const LayerMeta & m = layer_meta_[layer];
-        if (m.gate_expert_bytes == 0 || m.up_expert_bytes == 0 || m.down_expert_bytes == 0) {
+        if (m.up_expert_bytes == 0 || m.down_expert_bytes == 0) {
             return false;
         }
+        const bool has_gate = (m.gate_expert_bytes > 0);
         const int32_t rslot = ram_lut_[layer][expert].load(std::memory_order_acquire);
         if (rslot >= 0 && ram_host_base_) {
             const uint8_t * base = ram_host_base_ + size_t(rslot) * slot_stride_bytes_;
-            out_ptrs[0]  = base;
+            out_ptrs[0]  = has_gate ? base : nullptr;
             out_sizes[0] = m.gate_expert_bytes;
             const size_t off1 = align256(m.gate_expert_bytes);
             out_ptrs[1]  = base + off1;
@@ -1887,11 +1889,11 @@ public:
             return true;
         }
         if (external_expert_source_ && external_expert_source_(layer, expert, out_ptrs, out_sizes)) {
-            return out_ptrs[0] && out_ptrs[1] && out_ptrs[2] &&
-                   out_sizes[0] > 0 && out_sizes[1] > 0 && out_sizes[2] > 0;
+            return (!has_gate || out_ptrs[0]) && out_ptrs[1] && out_ptrs[2] &&
+                   (!has_gate || out_sizes[0] > 0) && out_sizes[1] > 0 && out_sizes[2] > 0;
         }
-        if (m.gate_base && m.up_base && m.down_base) {
-            out_ptrs[0]  = m.gate_base + size_t(expert) * m.gate_expert_bytes;
+        if ((!has_gate || m.gate_base) && m.up_base && m.down_base) {
+            out_ptrs[0]  = has_gate ? (m.gate_base + size_t(expert) * m.gate_expert_bytes) : nullptr;
             out_sizes[0] = m.gate_expert_bytes;
             out_ptrs[1]  = m.up_base + size_t(expert) * m.up_expert_bytes;
             out_sizes[1] = m.up_expert_bytes;

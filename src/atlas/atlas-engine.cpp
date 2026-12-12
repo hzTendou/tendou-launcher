@@ -6482,6 +6482,7 @@ int main(int argc, char ** argv) {
             struct ggml_tensor * ten = kv.second;
             if (ten && discovered_n_experts == 0 &&
                 (tname.find("ffn_gate_exps.weight") != std::string::npos ||
+                 tname.find("ffn_up_exps.weight") != std::string::npos ||
                  tname.find("ffn_gate_up_exps.weight") != std::string::npos) &&
                 ten->ne[2] > 0) {
                 discovered_n_experts = int(ten->ne[2]);
@@ -6505,9 +6506,13 @@ int main(int argc, char ** argv) {
                 cpu_moe_layer_spans[size_t(layer)].push_back({ten->data, nb_ten});
                 total_cpu_moe_bytes += nb_ten;
             } else if (suffix == "ffn_up_exps.weight") {
+                if (n_model_experts == 0 && ten->ne[2] > 0) n_model_experts = int(ten->ne[2]);
                 layer_metas[size_t(layer)].up_base = static_cast<const uint8_t *>(ten->data);
                 layer_metas[size_t(layer)].up_expert_bytes = ten->nb[2];
                 layer_metas[size_t(layer)].up_type = (int32_t)ten->type;
+                if (layer_metas[size_t(layer)].n_embd == 0) layer_metas[size_t(layer)].n_embd = ten->ne[0];
+                if (layer_metas[size_t(layer)].n_ff == 0)   layer_metas[size_t(layer)].n_ff = ten->ne[1];
+                if (host_moe_type < 0) { host_moe_type = (int)ten->type; host_moe_ncols = ten->ne[0]; }
                 const size_t nb_ten = ggml_nbytes(ten);
                 cpu_moe_layer_spans[size_t(layer)].push_back({ten->data, nb_ten});
                 total_cpu_moe_bytes += nb_ten;
@@ -6569,6 +6574,16 @@ int main(int argc, char ** argv) {
             }
 #endif
             if (atlas_global_direct_arena().init(cfg.aexp_path.c_str(), cfg.aexp_ram_mib, 0, n_model_layers, n_model_experts)) {
+                {
+                    std::vector<int> moe_layers;
+                    moe_layers.reserve(layer_metas.size());
+                    for (int l = 0; l < (int)layer_metas.size(); ++l) {
+                        if (layer_metas[size_t(l)].slot_bytes() > 0) moe_layers.push_back(l);
+                    }
+                    if (int(moe_layers.size()) == atlas_global_direct_arena().n_layers()) {
+                        atlas_global_direct_arena().set_sparse_layer_map(moe_layers);
+                    }
+                }
                 ggml_atlas_set_aexp_hooks(atlas_aexp_acquire_hook, atlas_aexp_prefetch_hook);
                 ggml_atlas_set_aexp_is_resident_hook(atlas_aexp_is_resident_hook);
                 ggml_atlas_set_ram_bitmap_ptr(atlas_global_direct_arena().resident_bits_flat());
@@ -6600,6 +6615,7 @@ int main(int argc, char ** argv) {
                             if (lm.n_embd > 0 && lm.n_ff > 0) {
                                 const int64_t ne = lm.n_embd * lm.n_ff;
                                 for (int k = 0; k < 3; ++k) {
+                                    if (k == 0 && es[0] == 0 && lm.gate_expert_bytes == 0) continue;
                                     const auto gt = static_cast<ggml_type>(et[k]);
                                     const int64_t bs = ggml_blck_size(gt);
                                     const size_t  ts = ggml_type_size(gt);
@@ -6622,7 +6638,7 @@ int main(int argc, char ** argv) {
                             if (es[2] > max_d) max_d = es[2];
                         }
                         if (!aexp_size_ok) break;
-                        layer_metas[l].gate_type         = layer_mixed ? -1 : aexp_types[0];
+                        layer_metas[l].gate_type         = (max_g == 0) ? -1 : (layer_mixed ? -1 : aexp_types[0]);
                         layer_metas[l].gate_expert_bytes = max_g;
                         layer_metas[l].up_type           = layer_mixed ? -1 : aexp_types[1];
                         layer_metas[l].up_expert_bytes   = max_u;
@@ -7204,8 +7220,10 @@ int main(int argc, char ** argv) {
                 if (cuda_arena_ok) {
                     for (int l = 0; l < (int)layer_metas.size(); ++l) {
                         const auto & lm = layer_metas[size_t(l)];
+                        const bool non_gated_valid = (lm.gate_expert_bytes == 0 && lm.up_type >= 0 && lm.down_type >= 0);
                         const bool has_valid_or_mixed_types =
                             (lm.gate_type >= 0 && lm.up_type >= 0 && lm.down_type >= 0) ||
+                            non_gated_valid ||
                             (lm.gate_type < 0  && lm.up_type < 0  && lm.down_type < 0);
                         if (lm.slot_bytes() > 0 && has_valid_or_mixed_types) {
                             if (ggml_backend_cuda_atlas_moe_set_layer_meta(

@@ -1284,6 +1284,32 @@ def test_resolve_default_engine_path_prefers_version_txt_and_v19(tmp_path, monke
     assert res_v20.endswith(f"releases/tendou-v0.20.0-stable/bin/{bin_name}")
 
 
+def test_qwen4_and_nemotron_model_family_adapters():
+    from src.atlas import ui_config
+
+    assert ui_config.detect_model_family("models/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf") == "qwen4-35b"
+    assert ui_config.detect_model_family(None, "qwen4") == "qwen4-35b"
+    assert ui_config.detect_model_family("models/nemotron-3.5-super-vl-120b-gguf/NVFP4/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-00001-of-00003.gguf") == "nemotron-120b"
+    assert ui_config.detect_model_family(None, "nemotron") == "nemotron-120b"
+
+    q4_assets = ui_config.resolve_v17_assets_for_model(
+        "models/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "overdrive_max",
+    )
+    assert q4_assets["family"] == "qwen4-35b"
+    assert q4_assets["mtp"] in ("vram", "hybrid")
+
+    nem_assets = ui_config.resolve_v17_assets_for_model(
+        "models/nemotron-3.5-super-vl-120b-gguf/NVFP4/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-00001-of-00003.gguf",
+        "overdrive_max",
+    )
+    assert nem_assets["family"] == "nemotron-120b"
+    # EngineSettingsModel gpu_layers allows 89-layer Nemotron models
+    s = ui_config.EngineSettingsModel(gpu_layers=89)
+    assert s.gpu_layers == 89
+
+
+
 
 
 

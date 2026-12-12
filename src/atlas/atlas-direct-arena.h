@@ -368,7 +368,7 @@ public:
                 return false;
             }
             const uint64_t sp = uint64_t(e.span_4k);
-            if (e.gate_len == 0 || e.up_len == 0 || e.down_len == 0 ||
+            if (e.up_len == 0 || e.down_len == 0 ||
                 uint64_t(e.gate_off) + uint64_t(e.gate_len) > sp ||
                 uint64_t(e.up_off)   + uint64_t(e.up_len)   > sp ||
                 uint64_t(e.down_off) + uint64_t(e.down_len) > sp) {
@@ -409,6 +409,10 @@ public:
             }
         }
         has_intra_layer_mixed_ = any_intra_mixed;
+
+        for (int i = 0; i < 128; ++i) {
+            layer_to_loc_[i] = -1;
+        }
 
         auto align_4k = [](size_t v) noexcept -> size_t {
             return (v + kAlign4K - 1ULL) & ~(kAlign4K - 1ULL);
@@ -858,7 +862,7 @@ public:
                     const int layer  = ranked_experts[idx].first;
                     const int expert = ranked_experts[idx].second;
                     ++idx;
-                    const int loc_l = layer - layer_offset_;
+                    const int loc_l = resolve_loc_layer(layer);
                     if (loc_l < 0 || loc_l >= n_layers_ || expert < 0 || expert >= n_experts_) continue;
                     if (lut_[loc_l][expert].load(std::memory_order_relaxed) >= 0) continue;
 
@@ -902,7 +906,7 @@ public:
     // Phase 2 PILOT-Next deduplicated non-blocking prefetch with SLRU pollution guard and auto-throttle.
     bool prefetch_layer_experts_pilot(int layer, const int32_t * expert_ids, int n_ids, bool auto_throttle = true) {
         if (!active_.load(std::memory_order_acquire) || !expert_ids || n_ids <= 0) return false;
-        const int loc_l = layer - layer_offset_;
+        const int loc_l = resolve_loc_layer(layer);
         if (loc_l < 0 || loc_l >= n_layers_) return false;
 
         int eff_n = std::min(n_ids, std::max(1, n_slots_));
@@ -963,7 +967,7 @@ public:
     // Async batch prefetch for all missing active experts of a layer
     void prefetch_layer_experts(int layer, const int32_t * expert_ids, int n_ids) {
         if (!active_.load(std::memory_order_acquire) || !expert_ids || n_ids <= 0) return;
-        const int loc_l = layer - layer_offset_;
+        const int loc_l = resolve_loc_layer(layer);
         if (loc_l < 0 || loc_l >= n_layers_) return;
 
         std::lock_guard<std::mutex> lk(mtx_);
@@ -1037,7 +1041,7 @@ public:
 
     bool get_resident_ptrs(int layer, int expert, const void * out_ptrs[3], size_t out_sizes[3]) const {
         if (!active_.load(std::memory_order_acquire)) return false;
-        const int loc_l = layer - layer_offset_;
+        const int loc_l = resolve_loc_layer(layer);
         if (loc_l < 0 || loc_l >= n_layers_ || expert < 0 || expert >= n_experts_) return false;
         const int32_t slot = lut_[loc_l][expert].load(std::memory_order_acquire);
         if (slot < 0 || slot >= n_slots_) return false;
@@ -1056,7 +1060,7 @@ public:
     // Returns slot (>= 0) on success; caller MUST invoke release_slot(slot) after DMA completes.
     int acquire_resident_lease(int layer, int expert, const void * out_ptrs[3], size_t out_sizes[3]) {
         if (!active_.load(std::memory_order_acquire) || shutting_down_.load(std::memory_order_acquire)) return -1;
-        const int loc_l = layer - layer_offset_;
+        const int loc_l = resolve_loc_layer(layer);
         if (loc_l < 0 || loc_l >= n_layers_ || expert < 0 || expert >= n_experts_) return -1;
         const int32_t slot = lut_[loc_l][expert].load(std::memory_order_acquire);
         if (slot < 0 || slot >= n_slots_) return -1;
@@ -1095,7 +1099,7 @@ public:
         if (out_host_pinned) *out_host_pinned = false;
         const int slot = acquire_resident_lease(layer, expert, out_ptrs, out_sizes);
         if (slot < 0) return -1;
-        const int loc_l = layer - layer_offset_;
+        const int loc_l = resolve_loc_layer(layer);
         const AexpEntry & ent = entries_[size_t(loc_l) * size_t(n_experts_) + size_t(expert)];
         if (out_types) {
             out_types[0] = int32_t(ent.gate_type);
@@ -1130,10 +1134,10 @@ public:
 
     bool get_expert_types_and_sizes(int layer, int expert, int32_t out_types[3], size_t out_sizes[3]) const noexcept {
         if (!active_.load(std::memory_order_acquire) || n_experts_ <= 0) return false;
-        const int loc_l = layer - layer_offset_;
+        const int loc_l = resolve_loc_layer(layer);
         if (loc_l < 0 || loc_l >= n_layers_ || expert < 0 || expert >= n_experts_) return false;
         const AexpEntry & ent = entries_[size_t(loc_l) * size_t(n_experts_) + size_t(expert)];
-        if (ent.gate_len == 0 || ent.up_len == 0 || ent.down_len == 0) return false;
+        if (ent.up_len == 0 || ent.down_len == 0) return false;
         out_types[0] = int32_t(ent.gate_type); out_sizes[0] = size_t(ent.gate_len);
         out_types[1] = int32_t(ent.up_type);   out_sizes[1] = size_t(ent.up_len);
         out_types[2] = int32_t(ent.down_type); out_sizes[2] = size_t(ent.down_len);
@@ -1149,7 +1153,7 @@ public:
     // few large hot experts do not halve cuda_layers.
     bool get_layer_median_sizes(int layer, size_t out_sizes[3]) const noexcept {
         if (!active_.load(std::memory_order_acquire) || n_experts_ <= 0) return false;
-        const int loc_l = layer - layer_offset_;
+        const int loc_l = resolve_loc_layer(layer);
         if (loc_l < 0 || loc_l >= n_layers_) return false;
         const size_t base_idx = size_t(loc_l) * size_t(n_experts_);
         std::vector<std::pair<size_t, int>> ranked;
@@ -1248,7 +1252,7 @@ public:
 
     bool is_expert_hot(int layer, int expert) const noexcept {
         if (!active_.load(std::memory_order_acquire)) return false;
-        const int loc_l = layer - layer_offset_;
+        const int loc_l = resolve_loc_layer(layer);
         if (loc_l < 0 || loc_l >= n_layers_ || expert < 0 || expert >= n_experts_) return false;
         return (entries_[size_t(loc_l) * size_t(n_experts_) + size_t(expert)].reserved_u16 & AEXP_ENTRY_HOT) != 0u;
     }
@@ -1262,7 +1266,7 @@ public:
     }
 
     bool is_resident_fast(int layer, int expert) const noexcept {
-        const int loc_l = layer - layer_offset_;
+        const int loc_l = resolve_loc_layer(layer);
         if (loc_l < 0 || loc_l >= n_layers_ || expert < 0 || expert >= n_experts_) return false;
         const int32_t s = lut_[loc_l][expert].load(std::memory_order_acquire);
         return s >= 0 && slots_[size_t(s)].state.load(std::memory_order_acquire) == 2;
@@ -1303,6 +1307,15 @@ public:
     size_t   slot_stride()  const noexcept { return slot_stride_; }
     int      layer_offset() const noexcept { return layer_offset_; }
     int      n_layers()     const noexcept { return n_layers_; }
+    void     set_sparse_layer_map(const std::vector<int> & moe_layers) noexcept {
+        for (int i = 0; i < 128; ++i) layer_to_loc_[i] = -1;
+        if (int(moe_layers.size()) == n_layers_) {
+            for (int loc = 0; loc < n_layers_; ++loc) {
+                const int l = moe_layers[size_t(loc)];
+                if (l >= 0 && l < 128) layer_to_loc_[l] = loc;
+            }
+        }
+    }
     bool     is_unbuffered() const noexcept { return unbuffered_.load(std::memory_order_acquire); }
     bool     is_dual_pool() const noexcept { return dual_pool_; }
     int      small_slots()  const noexcept { return pools_[0].n_slots; }
@@ -1328,6 +1341,15 @@ private:
     int pool_index_for_slot(int slot) const noexcept {
         return (dual_pool_ && slot >= pools_[1].slot_begin) ? 1 : 0;
     }
+
+    int resolve_loc_layer(int layer) const noexcept {
+        if (layer >= 0 && layer < 128 && layer_to_loc_[layer] >= 0) {
+            return layer_to_loc_[layer];
+        }
+        return layer - layer_offset_;
+    }
+
+    int32_t layer_to_loc_[128] = {};
 
     uint8_t * slot_ptr(int slot) const noexcept {
         const PoolClass & pc = pools_[pool_index_for_slot(slot)];
@@ -1384,7 +1406,7 @@ private:
                                  int * out_pinned_slot) {
         if (out_pinned_slot) *out_pinned_slot = -1;
         if (!active_.load(std::memory_order_acquire)) return false;
-        const int loc_l = layer - layer_offset_;
+        const int loc_l = resolve_loc_layer(layer);
         if (loc_l < 0 || loc_l >= n_layers_ || expert < 0 || expert >= n_experts_) return false;
         if (kind < 0 || kind > 2) return false;
 

@@ -124,6 +124,7 @@ GGML_TYPE_TRAITS_FALLBACK: Dict[int, Tuple[int, int]] = {
     22: (256, 82),  # IQ2_S
     23: (256, 136), # IQ4_XS
     39: (32, 17),   # MXFP4
+    40: (64, 36),   # NVFP4
     42: (64, 18),   # Q2_0
 }
 
@@ -134,6 +135,7 @@ HEAVY_TYPES_OPT2A = {
     GGML_TYPE_IQ3_S,
     GGML_TYPE_IQ3_XXS,
     GGML_TYPE_MXFP4,
+    GGML_TYPE_NVFP4,
 }
 
 # Source types whose CPU vec_dot_type is GGML_TYPE_Q8_0: cold tensors must use Q2_0
@@ -704,6 +706,7 @@ def parse_gguf_moe_tensors(path: Path, codec: Optional[GgmlCodec] = None) -> Tup
                 skip_val(vtype)
 
         pat = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
+        scale_pat = re.compile(r"^blk\.(\d+)\.ffn_(up|down)_exps\.scale$")
         moe: Dict[Tuple[int, str], Dict[str, Any]] = {}
         max_layer = -1
         n_experts = 0
@@ -713,6 +716,7 @@ def parse_gguf_moe_tensors(path: Path, codec: Optional[GgmlCodec] = None) -> Tup
             dims = struct.unpack(f"<{nd}Q", f.read(8 * nd))
             ttype, off = struct.unpack("<IQ", f.read(12))
             m = pat.match(name)
+            ms = scale_pat.match(name) if not m else None
             if m and len(dims) == 3:
                 layer = int(m.group(1))
                 kind = m.group(2)
@@ -734,6 +738,19 @@ def parse_gguf_moe_tensors(path: Path, codec: Optional[GgmlCodec] = None) -> Tup
                 }
                 max_layer = max(max_layer, layer)
                 n_experts = max(n_experts, ne2)
+            elif ms and len(dims) == 1:
+                layer = int(ms.group(1))
+                kind = f"{ms.group(2)}_scale"
+                moe[(layer, kind)] = {
+                    "name": name,
+                    "layer": layer,
+                    "kind": kind,
+                    "dims": dims,
+                    "type": ttype,
+                    "rel_off": off,
+                    "shard_path": path,
+                    "n_experts": int(dims[0]),
+                }
 
         data_off = align_up(f.tell(), alignment)
         for info in moe.values():
@@ -1105,7 +1122,7 @@ def pack_aexp(
 
     shard_paths = discover_gguf_shards(gguf_path, auto_shards=auto_shards)
     _data_off, moe, _n_layers_raw, n_experts = parse_gguf_moe_tensors_multi(shard_paths, codec=codec)
-    layers = sorted({k[0] for k in moe.keys() if (k[0], "gate") in moe and (k[0], "up") in moe and (k[0], "down") in moe})
+    layers = sorted({k[0] for k in moe.keys() if (k[0], "up") in moe and (k[0], "down") in moe})
     trunk_layers, nextn_layers = detect_gguf_mtp_layers(shard_paths[0])
     if nextn_layers > 0 and trunk_layers > 0 and layers and layers[0] < trunk_layers:
         if mode == "mtp-q2":
@@ -1206,10 +1223,11 @@ def pack_aexp(
     ggml_quant_types_needed: Set[int] = set()
 
     for l_idx, layer in enumerate(layers):
-        g_meta = moe[(layer, "gate")]
+        g_meta = moe.get((layer, "gate"))
         u_meta = moe[(layer, "up")]
         d_meta = moe[(layer, "down")]
-        g_src, u_src, d_src = g_meta["type"], u_meta["type"], d_meta["type"]
+        g_src = g_meta["type"] if g_meta is not None else u_meta["type"]
+        u_src, d_src = u_meta["type"], d_meta["type"]
 
         is_edge_layer = bool(
             protect_edges
@@ -1224,7 +1242,7 @@ def pack_aexp(
             atlas_l = layer if (usage_atlas_data is not None and layer < usage_atlas_data["n_layers"]) else l_idx
             hot_set, warm_set = classify_layer_experts(n_experts, usage_atlas_data, atlas_l, hot_ratio)
 
-        cold_g = resolve_cold_type(g_src, cold_type_norm, g_meta["ne0"]) if mode == "atlas-mixed" else g_src
+        cold_g = resolve_cold_type(g_src, cold_type_norm, g_meta["ne0"]) if (mode == "atlas-mixed" and g_meta is not None) else g_src
         cold_u = resolve_cold_type(u_src, cold_type_norm, u_meta["ne0"]) if mode == "atlas-mixed" else u_src
         cold_d = resolve_cold_type(d_src, cold_type_norm, d_meta["ne0"]) if mode == "atlas-mixed" else d_src
 
@@ -1340,15 +1358,26 @@ def pack_aexp(
             fout.seek(cur_data_off)
 
             for l_idx, layer in enumerate(layers):
-                g_meta = moe[(layer, "gate")]
+                g_meta = moe.get((layer, "gate"))
                 u_meta = moe[(layer, "up")]
                 d_meta = moe[(layer, "down")]
-                g_fin = shard_handles[g_meta["shard_path"]]
+                g_fin = shard_handles[g_meta["shard_path"]] if g_meta is not None else None
                 u_fin = shard_handles[u_meta["shard_path"]]
                 d_fin = shard_handles[d_meta["shard_path"]]
                 e_plan = layer_plans[l_idx]
 
-                total_src_bytes += (g_meta["expert_bytes"] + u_meta["expert_bytes"] + d_meta["expert_bytes"]) * n_experts
+                def _load_scale_vec(skind: str) -> Optional[np.ndarray]:
+                    sm = moe.get((layer, skind))
+                    if sm is None or sm.get("type") != 0:
+                        return None
+                    sf = shard_handles[sm["shard_path"]]
+                    sf.seek(sm["abs_off"])
+                    return np.frombuffer(sf.read(4 * sm["n_experts"]), dtype=np.float32).copy()
+
+                u_scale_vec = _load_scale_vec("up_scale")
+                d_scale_vec = _load_scale_vec("down_scale")
+
+                total_src_bytes += ((g_meta["expert_bytes"] if g_meta is not None else 0) + u_meta["expert_bytes"] + d_meta["expert_bytes"]) * n_experts
 
                 g_reused: Optional[List[bytes]] = None
                 u_reused: Optional[List[bytes]] = None
@@ -1394,12 +1423,12 @@ def pack_aexp(
                             )
                         return slices
 
-                    g_reused = _try_reuse(0, g_meta, g_fin, gt_dst_l)
+                    g_reused = _try_reuse(0, g_meta, g_fin, gt_dst_l) if (g_meta is not None and g_fin is not None) else None
                     u_reused = _try_reuse(1, u_meta, u_fin, ut_dst_l)
                     d_reused = _try_reuse(2, d_meta, d_fin, dt_dst_l)
 
                 need_quant = any(
-                    (gt_e != g_meta["type"] and g_reused is None)
+                    (g_meta is not None and gt_e != g_meta["type"] and g_reused is None)
                     or (ut_e != u_meta["type"] and u_reused is None)
                     or (dt_e != d_meta["type"] and d_reused is None)
                     for gt_e, ut_e, dt_e, _ in e_plan
@@ -1410,7 +1439,7 @@ def pack_aexp(
                 if verify_samples > 0 and sum(len(v) for v in cos_samples_by_type.values()) < verify_samples:
                     for e in range(n_experts):
                         gt_e, ut_e, dt_e, _ = e_plan[e]
-                        if gt_e != g_meta["type"] or ut_e != u_meta["type"] or dt_e != d_meta["type"]:
+                        if (g_meta is not None and gt_e != g_meta["type"]) or ut_e != u_meta["type"] or dt_e != d_meta["type"]:
                             sample_experts.add(e)
                             if len(sample_experts) >= 2:
                                 break
@@ -1425,8 +1454,11 @@ def pack_aexp(
 
                     if expert_order is None:
                         chunk_e: Sequence[int] = range(e_start, e_end)
-                        g_fin.seek(g_meta["abs_off"] + e_start * g_meta["expert_bytes"])
-                        g_buf = g_fin.read(g_meta["expert_bytes"] * cnt)
+                        if g_meta is not None and g_fin is not None:
+                            g_fin.seek(g_meta["abs_off"] + e_start * g_meta["expert_bytes"])
+                            g_buf = g_fin.read(g_meta["expert_bytes"] * cnt)
+                        else:
+                            g_buf = b""
                         u_fin.seek(u_meta["abs_off"] + e_start * u_meta["expert_bytes"])
                         u_buf = u_fin.read(u_meta["expert_bytes"] * cnt)
                         d_fin.seek(d_meta["abs_off"] + e_start * d_meta["expert_bytes"])
@@ -1436,17 +1468,18 @@ def pack_aexp(
                         g_chunks: List[bytes] = []
                         u_chunks: List[bytes] = []
                         d_chunks: List[bytes] = []
-                        g_eb = g_meta["expert_bytes"]
+                        g_eb = g_meta["expert_bytes"] if g_meta is not None else 0
                         u_eb = u_meta["expert_bytes"]
                         d_eb = d_meta["expert_bytes"]
                         for e in chunk_e:
-                            g_fin.seek(g_meta["abs_off"] + e * g_eb)
-                            g_chunks.append(g_fin.read(g_eb))
+                            if g_meta is not None and g_fin is not None:
+                                g_fin.seek(g_meta["abs_off"] + e * g_eb)
+                                g_chunks.append(g_fin.read(g_eb))
                             u_fin.seek(u_meta["abs_off"] + e * u_eb)
                             u_chunks.append(u_fin.read(u_eb))
                             d_fin.seek(d_meta["abs_off"] + e * d_eb)
                             d_chunks.append(d_fin.read(d_eb))
-                        g_buf = b"".join(g_chunks)
+                        g_buf = b"".join(g_chunks) if g_meta is not None else b""
                         u_buf = b"".join(u_chunks)
                         d_buf = b"".join(d_chunks)
 
@@ -1462,20 +1495,25 @@ def pack_aexp(
                         e_idx: int,
                         kind: str,
                         want_cos: bool,
+                        scale_vec: Optional[np.ndarray] = None,
                     ) -> Tuple[Union[bytes, memoryview], Optional[Tuple[int, float]]]:
                         if reused_list is not None:
                             out_b: Union[bytes, memoryview] = reused_list[e_idx]
                             if want_cos:
                                 f_arr = codec.dequantize(raw_slice, meta["type"], meta["ne_per_expert"])  # type: ignore[union-attr]
+                                if scale_vec is not None:
+                                    f_arr = f_arr * float(scale_vec[e_idx])
                                 rec = codec.dequantize(out_b, dst_type, meta["ne_per_expert"])  # type: ignore[union-attr]
                                 cos = float(np.dot(f_arr, rec) / (np.linalg.norm(f_arr) * np.linalg.norm(rec) + 1e-12))
                                 return out_b, (dst_type, cos)
                             return out_b, None
 
-                        if dst_type == meta["type"]:
+                        if dst_type == meta["type"] and scale_vec is None:
                             return raw_slice, None
 
                         f_arr = codec.dequantize(raw_slice, meta["type"], meta["ne_per_expert"])  # type: ignore[union-attr]
+                        if scale_vec is not None:
+                            f_arr = f_arr * float(scale_vec[e_idx])
                         if dst_type == GGML_TYPE_Q2_0:
                             out_b = quantize_q2_0_mse_numpy(f_arr)
                         else:
@@ -1495,18 +1533,21 @@ def pack_aexp(
                         return out_b, None
 
                     def _process_one(local_i: int, e: int):
-                        g_raw = g_mv[local_i * g_meta["expert_bytes"] : (local_i + 1) * g_meta["expert_bytes"]]
                         u_raw = u_mv[local_i * u_meta["expert_bytes"] : (local_i + 1) * u_meta["expert_bytes"]]
                         d_raw = d_mv[local_i * d_meta["expert_bytes"] : (local_i + 1) * d_meta["expert_bytes"]]
                         gt_e, ut_e, dt_e, is_hot_e = e_plan[e]
                         want_cos = e in sample_experts
                         cos_vals: List[Tuple[int, float]] = []
 
-                        g_out, c_g = _quantize_proj(g_raw, g_meta, gt_e, g_reused, e, "gate", want_cos)
-                        if c_g is not None:
-                            cos_vals.append(c_g)
-                        u_out, _ = _quantize_proj(u_raw, u_meta, ut_e, u_reused, e, "up", False)
-                        d_out, c_d = _quantize_proj(d_raw, d_meta, dt_e, d_reused, e, "down", want_cos)
+                        if g_meta is not None:
+                            g_raw = g_mv[local_i * g_meta["expert_bytes"] : (local_i + 1) * g_meta["expert_bytes"]]
+                            g_out, c_g = _quantize_proj(g_raw, g_meta, gt_e, g_reused, e, "gate", want_cos)
+                            if c_g is not None:
+                                cos_vals.append(c_g)
+                        else:
+                            g_out = b""
+                        u_out, _ = _quantize_proj(u_raw, u_meta, ut_e, u_reused, e, "up", False, u_scale_vec)
+                        d_out, c_d = _quantize_proj(d_raw, d_meta, dt_e, d_reused, e, "down", want_cos, d_scale_vec)
                         if c_d is not None:
                             cos_vals.append(c_d)
 
@@ -1520,7 +1561,8 @@ def pack_aexp(
                         span_4k = align_up(raw_span, 4096)
 
                         payload = bytearray(span_4k)
-                        payload[g_off : g_off + g_len] = g_out
+                        if g_len > 0:
+                            payload[g_off : g_off + g_len] = g_out
                         payload[u_off : u_off + u_len] = u_out
                         payload[d_off : d_off + d_len] = d_out
                         return (
@@ -1583,7 +1625,7 @@ def pack_aexp(
                 elapsed = time.perf_counter() - t0
                 dst_summary = ",".join(GGML_TYPE_NAMES.get(t, str(t)) for t in sorted(layer_dst_types))
                 print(
-                    f"  Layer {layer:2d} ({l_idx+1}/{n_layers}) src=({g_meta['type']},{u_meta['type']},{d_meta['type']}) "
+                    f"  Layer {layer:2d} ({l_idx+1}/{n_layers}) src=({g_meta['type'] if g_meta is not None else -1},{u_meta['type']},{d_meta['type']}) "
                     f"dst=[{dst_summary}] file={cur_data_off/(1024**3):.2f} GiB elapsed={elapsed:.1f}s",
                     flush=True,
                 )
